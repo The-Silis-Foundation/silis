@@ -963,6 +963,7 @@ class SilisMCPContext:
                 trunk_layer=args.get("trunk_layer"),
                 trunk_width=float(args.get("trunk_width", 3.2)),
                 domain_pdn=args.get("domain_pdn"),
+                macro_pdn=args.get("macro_pdn"),
             )
             prev_taps = getattr(pipe, "_spec_fps", {}).get("tapcells", {})
             dom_taps = dict(prev_taps.get("domain_tapcells") or {})
