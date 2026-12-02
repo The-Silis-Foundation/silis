@@ -2855,36 +2855,119 @@ class Pipeline:
         _mpdn_mode = _mpdn.get("mode", "auto") if isinstance(_mpdn, dict) else getattr(_mpdn, "mode", "auto")
         _h_l_chk = pdn_spec.get("h_stripe_layer") or ic_cfg.get("h_stripe_layer") or ring_h
         _v_l_chk = pdn_spec.get("stripe_layer") or ic_cfg.get("v_stripe_layer") or ring_v
-        if _mpdn_mode == "strap_over_macros":
-            for _m in (macros or []):
-                _m_lef = _m.get("lef") if isinstance(_m, dict) else getattr(_m, "lef", None)
-                if _m_lef and os.path.isfile(_m_lef):
-                    _ltxt = open(_m_lef).read()
-                    if "OBS" in _ltxt and f"LAYER {_h_l_chk}" in _ltxt:
-                        raise PowerGridSynthesisError(
-                            f"Macro '{_m.get('master', _m.get('name', 'macro'))}' declares OBS on {_h_l_chk}; cannot use macro_pdn.mode='strap_over_macros'."
-                        )
-        if _mpdn_mode in ("auto", "block_over_macros", "strap_over_macros", "macro_ring_only") and macros:
-            _obs_lyrs = list(_mpdn.get("obstruct_layers") or []) if isinstance(_mpdn, dict) else []
-            if _mpdn_mode == "block_over_macros" and _h_l_chk not in _obs_lyrs:
-                _obs_lyrs.append(_h_l_chk)
-            _obs_clause = f"-obstructions {{{' '.join(_obs_lyrs)}}}" if _obs_lyrs else ""
-            if _mpdn_mode == "macro_ring_only":
+        _obs_base = list(_mpdn.get("obstruct_layers") or []) if isinstance(_mpdn, dict) else []
+        _overrides = list(_mpdn.get("overrides") or []) if isinstance(_mpdn, dict) else []
+        _pg_rx = re.compile(SSAForge.get(pdk_name, "macro_pg_pin_regex", default="^(VPWR|VGND|VDD|VSS|vccd.*|vssd.*)$"), re.IGNORECASE)
+
+        def _inspect_macro_lef(_m_obj):
+            _m_lef = _m_obj.get("lef") if isinstance(_m_obj, dict) else getattr(_m_obj, "lef", None)
+            _m_master = (_m_obj.get("master") or _m_obj.get("macro") or _m_obj.get("cell") or "") if isinstance(_m_obj, dict) else (getattr(_m_obj, "master", "") or "")
+            if (not _m_lef or not os.path.isfile(_m_lef)) and _m_master:
+                _macros_dir = getattr(self.project, "macros_dir", "") or ""
+                _cands = [
+                    os.path.join(os.path.expanduser("~"), ".silis", "macrocache", pdk_name or "sky130", _m_master, f"{_m_master}.lef"),
+                ]
+                if _macros_dir:
+                    _cands.append(os.path.join(_macros_dir, f"{_m_master}.lef"))
+                _m_lef = next((c for c in _cands if os.path.isfile(c)), None)
+            obs_layers, pg_layers = set(), set()
+            if _m_lef and os.path.isfile(_m_lef):
+                _in_obs = False
+                _cur_pin = None
+                _cur_is_pg = False
+                with open(_m_lef, "r", errors="ignore") as _lf:
+                    for _ln in _lf:
+                        _st = _ln.strip()
+                        if _st.startswith("PIN "):
+                            _cur_pin = _st.split()[1]
+                            _cur_is_pg = bool(_pg_rx.match(_cur_pin))
+                            _in_obs = False
+                        elif _st.startswith("END ") and _cur_pin and _st.split()[1] == _cur_pin:
+                            _cur_pin = None
+                            _cur_is_pg = False
+                        elif _st.startswith("USE POWER") or _st.startswith("USE GROUND"):
+                            _cur_is_pg = True
+                        elif _st == "OBS":
+                            _in_obs = True
+                        elif _st == "END" and _in_obs:
+                            _in_obs = False
+                        elif _st.startswith("LAYER "):
+                            _ly = _st.split()[1].rstrip(";")
+                            if _in_obs:
+                                obs_layers.add(_ly)
+                            elif _cur_is_pg:
+                                pg_layers.add(_ly)
+            return obs_layers, pg_layers
+
+        def _emit_macro_grid(_gname, _sel_clause, _mode, _obs_set, _pg_set, _extra_obs):
+            _obs = list(dict.fromkeys(list(_extra_obs)))
+            if _mode == "block_over_macros" and _h_l_chk not in _obs:
+                _obs.append(_h_l_chk)
+            elif _mode == "auto" and _h_l_chk in _obs_set and _h_l_chk not in _obs:
+                _obs.append(_h_l_chk)
+            elif _mode == "macro_ring_only":
+                for _ml in (_v_l_chk, _h_l_chk):
+                    if _ml not in _obs:
+                        _obs.append(_ml)
+            _obs_cl = f"-obstructions {{{' '.join(_obs)}}}" if _obs else ""
+            _pg_top = next((l for l in (_h_l_chk, _v_l_chk, ic_cfg.get("pin_hor_layer", "met3"), ic_cfg.get("pin_ver_layer", "met2")) if l in _pg_set), None)
+            if _mode == "macro_ring_only" or (_mode == "auto" and _h_l_chk in _obs_set):
                 lines.extend([
-                    f'define_pdn_grid -name {{grid_macros}} -macro -default -halo {{2.0 2.0 2.0 2.0}} {_obs_clause}',
-                    f'add_pdn_ring -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
-                    f'add_pdn_connect -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}"',
+                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
+                    f'add_pdn_ring -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
+                    f'add_pdn_connect -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}"',
                 ])
-            elif _mpdn_mode == "block_over_macros":
+                if _pg_top and _pg_top not in (_v_l_chk, _h_l_chk):
+                    lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_pg_top} {_v_l_chk}"')
+            elif _mode == "block_over_macros":
                 lines.extend([
-                    f'define_pdn_grid -name {{grid_macros}} -macro -default -halo {{2.0 2.0 2.0 2.0}} {_obs_clause}',
-                    f'add_pdn_connect -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}"',
+                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -grid_over_pg_pins -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
+                    f'add_pdn_connect -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}"',
                 ])
+                if _pg_top and _pg_top not in (_v_l_chk, _h_l_chk):
+                    lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_pg_top} {_v_l_chk}"')
             else:
                 lines.extend([
-                    f'define_pdn_grid -name {{grid_macros}} -macro -default -grid_over_pg_pins -halo {{2.0 2.0 2.0 2.0}} {_obs_clause}',
-                    f'add_pdn_connect -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}"',
+                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -grid_over_pg_pins -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
+                    f'add_pdn_connect -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}"',
                 ])
+                if _pg_top and _pg_top not in (_v_l_chk, _h_l_chk):
+                    lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_pg_top} {_v_l_chk}"')
+
+        if macros:
+            _inst_ov_names = set()
+            for _oi, _ov in enumerate(_overrides):
+                _ov_d = _ov if isinstance(_ov, dict) else vars(_ov)
+                _ov_insts = _ov_d.get("instances") or []
+                _ov_cells = _ov_d.get("cells") or []
+                _ov_mode = _ov_d.get("mode") or _mpdn_mode
+                _ov_obs = list(_ov_d.get("obstruct_layers") or _obs_base)
+                for _m in macros:
+                    _mn = _m.get("name") if isinstance(_m, dict) else getattr(_m, "name", "")
+                    _mm = _m.get("master") if isinstance(_m, dict) else getattr(_m, "master", "")
+                    if (_ov_insts and _mn in _ov_insts) or (_ov_cells and _mm in _ov_cells):
+                        _o_s, _p_s = _inspect_macro_lef(_m)
+                        if _ov_mode == "strap_over_macros" and _h_l_chk in _o_s:
+                            raise PowerGridSynthesisError(f"Macro '{_mn}' ({_mm}) declares OBS on {_h_l_chk}; cannot use strap_over_macros.")
+                if _ov_insts:
+                    _inst_ov_names.update(_ov_insts)
+                    _o_s, _p_s = _inspect_macro_lef(next((m for m in macros if (m.get("name") if isinstance(m, dict) else getattr(m, "name", "")) in _ov_insts), macros[0]))
+                    _emit_macro_grid(f"grid_macro_ov_{_oi}", f"-instances {{{' '.join(_ov_insts)}}}", _ov_mode, _o_s, _p_s, _ov_obs)
+                elif _ov_cells:
+                    _o_s, _p_s = _inspect_macro_lef(next((m for m in macros if (m.get("master") if isinstance(m, dict) else getattr(m, "master", "")) in _ov_cells), macros[0]))
+                    _emit_macro_grid(f"grid_macro_cell_{_oi}", f"-cells {{{' '.join(_ov_cells)}}}", _ov_mode, _o_s, _p_s, _ov_obs)
+
+            _rem_macros = [m for m in macros if (m.get("name") if isinstance(m, dict) else getattr(m, "name", "")) not in _inst_ov_names]
+            if _rem_macros:
+                _all_obs, _all_pg = set(), set()
+                for _m in _rem_macros:
+                    _o_s, _p_s = _inspect_macro_lef(_m)
+                    _all_obs.update(_o_s)
+                    _all_pg.update(_p_s)
+                    if _mpdn_mode == "strap_over_macros" and _h_l_chk in _o_s:
+                        _mm = _m.get("master") if isinstance(_m, dict) else getattr(_m, "master", "macro")
+                        raise PowerGridSynthesisError(f"Macro '{_mm}' declares OBS on {_h_l_chk}; cannot use macro_pdn.mode='strap_over_macros'.")
+                _emit_macro_grid("grid_macros", "-default", _mpdn_mode, _all_obs, _all_pg, _obs_base)
 
         lines.extend([
             "",
