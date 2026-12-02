@@ -920,6 +920,7 @@ class Pipeline:
         h_stripe_pitch: Optional[float] = None,
         h_stripe_offset: Optional[float] = None,
         domain_pdn: Optional[Dict[str, Dict[str, Any]]] = None,
+        macro_pdn: Optional[Dict[str, Any]] = None,
     ) -> "Pipeline":
         """
         Declaratively specifies the PDN mesh, core power rings, and dedicated pad trunk synthesis parameters.
@@ -948,6 +949,7 @@ class Pipeline:
             "h_stripe_pitch": h_stripe_pitch,
             "h_stripe_offset": h_stripe_offset,
             "domain_pdn": domain_pdn or {},
+            "macro_pdn": macro_pdn or {"mode": "auto"},
         }
         return self
 
@@ -2815,6 +2817,41 @@ class Pipeline:
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset + (s_pitch / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
                     f'add_pdn_connect -grid {{{grid_n}}} -layers "$_pdn_bot $_pdn_top"',
                     f'add_pdn_connect -grid {{{grid_n}}} -layers "{ring_v} {ring_h}"',
+                ])
+
+        _mpdn = pdn_spec.get("macro_pdn") or {"mode": "auto"}
+        _mpdn_mode = _mpdn.get("mode", "auto") if isinstance(_mpdn, dict) else getattr(_mpdn, "mode", "auto")
+        _h_l_chk = pdn_spec.get("h_stripe_layer") or ic_cfg.get("h_stripe_layer") or ring_h
+        _v_l_chk = pdn_spec.get("stripe_layer") or ic_cfg.get("v_stripe_layer") or ring_v
+        if _mpdn_mode == "strap_over_macros":
+            for _m in (macros or []):
+                _m_lef = _m.get("lef") if isinstance(_m, dict) else getattr(_m, "lef", None)
+                if _m_lef and os.path.isfile(_m_lef):
+                    _ltxt = open(_m_lef).read()
+                    if "OBS" in _ltxt and f"LAYER {_h_l_chk}" in _ltxt:
+                        raise PowerGridSynthesisError(
+                            f"Macro '{_m.get('master', _m.get('name', 'macro'))}' declares OBS on {_h_l_chk}; cannot use macro_pdn.mode='strap_over_macros'."
+                        )
+        if _mpdn_mode in ("auto", "block_over_macros", "strap_over_macros", "macro_ring_only") and macros:
+            _obs_lyrs = list(_mpdn.get("obstruct_layers") or []) if isinstance(_mpdn, dict) else []
+            if _mpdn_mode == "block_over_macros" and _h_l_chk not in _obs_lyrs:
+                _obs_lyrs.append(_h_l_chk)
+            _obs_clause = f"-obstructions {{{' '.join(_obs_lyrs)}}}" if _obs_lyrs else ""
+            if _mpdn_mode == "macro_ring_only":
+                lines.extend([
+                    f'define_pdn_grid -name {{grid_macros}} -macro -default -halo {{2.0 2.0 2.0 2.0}} {_obs_clause}',
+                    f'add_pdn_ring -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
+                    f'add_pdn_connect -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}"',
+                ])
+            elif _mpdn_mode == "block_over_macros":
+                lines.extend([
+                    f'define_pdn_grid -name {{grid_macros}} -macro -default -halo {{2.0 2.0 2.0 2.0}} {_obs_clause}',
+                    f'add_pdn_connect -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}"',
+                ])
+            else:
+                lines.extend([
+                    f'define_pdn_grid -name {{grid_macros}} -macro -default -grid_over_pg_pins -halo {{2.0 2.0 2.0 2.0}} {_obs_clause}',
+                    f'add_pdn_connect -grid {{grid_macros}} -layers "{_v_l_chk} {_h_l_chk}"',
                 ])
 
         lines.extend([
