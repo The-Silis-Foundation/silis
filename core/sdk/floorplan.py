@@ -665,7 +665,7 @@ class Floorplan:
         """Adds an MBIST collar scan register adjacent to a memory macro."""
         if not master:
             from pdkmanagers.pdk.manager import SSAForge
-            master = SSAForge.get(getattr(self.project, "pdk", None), "dff_cell", default="sky130_fd_sc_hd__dfxtp_1" if False else "dfxtp_1")
+            master = SSAForge.get(getattr(self.project, "pdk", None), "dff_cell", default="dfxtp_1")
         _, row_origin_y, _, rh = self._get_site_grid_origin()
         r_idx = int(round((y - row_origin_y) / rh))
         orient = Orientation.MX if (r_idx % 2 == 1) else Orientation.R0
@@ -699,6 +699,39 @@ class Floorplan:
 
     def get_regions(self) -> Dict[str, Dict[str, Any]]:
         return dict(self.regions)
+
+    def add_routing_blockage(
+        self,
+        box: Union[Tuple[float, float, float, float], List[float]],
+        layers: List[str],
+    ) -> Dict[str, Any]:
+        """Adds a multi-layer routing blockage with grid legalization."""
+        if len(box) != 4:
+            raise ValueError(f"Routing blockage box must have 4 coordinates [x1, y1, x2, y2], got {box}")
+        x1, y1, x2, y2 = [legalize_coord(float(c), self.manufacturing_grid) for c in box]
+        rb = {"box": [min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)], "layers": list(layers)}
+        if not hasattr(self, "routing_blockages"):
+            self.routing_blockages = []
+        self.routing_blockages.append(rb)
+        return rb
+
+    def to_spec(self) -> Dict[str, Any]:
+        """Exports Floorplan into a canonical FloorplanSpec-compatible dictionary."""
+        return {
+            "die_area": [0.0, 0.0, self.die_width, self.die_height],
+            "core_margin": list(self.core_margins) if hasattr(self, "core_margins") else [20.0, 20.0, 20.0, 20.0],
+            "site": getattr(self, "site", None),
+            "macros": [
+                {"name": m.name, "master": m.master, "x": m.x, "y": m.y, "orient": m.orientation.value, "halo": m.halo.as_tuple()}
+                for m in self.get_macros()
+            ],
+            "regions": [
+                {"name": r.name, "module": r.module, "box": list(r.box), "halo": list(r.halo)}
+                for r in self.get_regions()
+            ],
+            "blockages": list(getattr(self, "blockages", [])),
+            "routing_blockages": list(getattr(self, "routing_blockages", [])),
+        }
 
     def add_blockage(
         self,

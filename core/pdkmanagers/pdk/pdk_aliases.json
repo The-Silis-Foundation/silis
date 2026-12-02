@@ -192,7 +192,10 @@
     ],
     "antenna_diodes": [
       "sky130_fd_sc_hd__diode_2"
-    ]
+    ],
+    "dff_cell": "sky130_fd_sc_hd__dfxtp_1",
+    "nominal_voltage": 1.8,
+    "macro_pg_pin_regex": "^(VPWR|VGND|VDD|VSS|vccd.*|vssd.*)$"
   },
   "gf180mcu_fd_sc_mcu9t5v0": {
     "desc": "GlobalFoundries 180nm MCU 9-Track 5V",
@@ -356,7 +359,10 @@
     ],
     "antenna_diodes": [
       "gf180mcu_fd_sc_mcu9t5v0__antenna"
-    ]
+    ],
+    "dff_cell": "gf180mcu_fd_sc_mcu9t5v0__dffq_1",
+    "nominal_voltage": 5.0,
+    "macro_pg_pin_regex": "^(VDD|VSS|VPWR|VGND)$"
   },
   "gf180mcu_fd_sc_mcu7t5v0": {
     "desc": "GlobalFoundries 180nm MCU 7-Track 5V",
@@ -520,7 +526,10 @@
     ],
     "antenna_diodes": [
       "gf180mcu_fd_sc_mcu9t5v0__antenna"
-    ]
+    ],
+    "dff_cell": "gf180mcu_fd_sc_mcu9t5v0__dffq_1",
+    "nominal_voltage": 5.0,
+    "macro_pg_pin_regex": "^(VDD|VSS|VPWR|VGND)$"
   },
   "sky130a": {
     "desc": "SkyWater 130nm High-Density (Sky130A)",
@@ -715,7 +724,10 @@
     ],
     "antenna_diodes": [
       "sky130_fd_sc_hd__diode_2"
-    ]
+    ],
+    "dff_cell": "sky130_fd_sc_hd__dfxtp_1",
+    "nominal_voltage": 1.8,
+    "macro_pg_pin_regex": "^(VPWR|VGND|VDD|VSS|vccd.*|vssd.*)$"
   },
   "sky130": {
     "desc": "SkyWater 130nm High-Density (Sky130A)",
@@ -910,7 +922,10 @@
     ],
     "antenna_diodes": [
       "sky130_fd_sc_hd__diode_2"
-    ]
+    ],
+    "dff_cell": "sky130_fd_sc_hd__dfxtp_1",
+    "nominal_voltage": 1.8,
+    "macro_pg_pin_regex": "^(VPWR|VGND|VDD|VSS|vccd.*|vssd.*)$"
   },
   "sky130b": {
     "desc": "SkyWater 130nm High-Density (Sky130A)",
@@ -1105,7 +1120,10 @@
     ],
     "antenna_diodes": [
       "sky130_fd_sc_hd__diode_2"
-    ]
+    ],
+    "dff_cell": "sky130_fd_sc_hd__dfxtp_1",
+    "nominal_voltage": 1.8,
+    "macro_pg_pin_regex": "^(VPWR|VGND|VDD|VSS|vccd.*|vssd.*)$"
   },
   "bundled_sky130": {
     "desc": "SkyWater 130nm High-Density (Sky130A)",
@@ -1359,7 +1377,10 @@
     ],
     "antenna_diodes": [
       "gf180mcu_fd_sc_mcu9t5v0__antenna"
-    ]
+    ],
+    "dff_cell": "gf180mcu_fd_sc_mcu9t5v0__dffq_1",
+    "nominal_voltage": 5.0,
+    "macro_pg_pin_regex": "^(VDD|VSS|VPWR|VGND)$"
   },
   "gf180": {
     "desc": "GlobalFoundries 180nm MCU (GF180MCU)",
@@ -1523,7 +1544,10 @@
     ],
     "antenna_diodes": [
       "gf180mcu_fd_sc_mcu9t5v0__antenna"
-    ]
+    ],
+    "dff_cell": "gf180mcu_fd_sc_mcu9t5v0__dffq_1",
+    "nominal_voltage": 5.0,
+    "macro_pg_pin_regex": "^(VDD|VSS|VPWR|VGND)$"
   },
   "gf180mcuc": {
     "desc": "GlobalFoundries 180nm MCU (GF180MCU)",
@@ -1687,6 +1711,9 @@
     ],
     "antenna_diodes": [
       "gf180mcu_fd_sc_mcu9t5v0__antenna"
-    ]
+    ],
+    "dff_cell": "gf180mcu_fd_sc_mcu9t5v0__dffq_1",
+    "nominal_voltage": 5.0,
+    "macro_pg_pin_regex": "^(VDD|VSS|VPWR|VGND)$"
   }
 }
