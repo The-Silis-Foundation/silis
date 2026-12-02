@@ -946,10 +946,23 @@ class SilisMCPContext:
                 enable_ring=bool(args.get("enable_ring", True)),
                 ring_width=float(args.get("ring_width", 5.0)),
                 ring_spacing=float(args.get("ring_spacing", 2.0)),
-                ring_offset=float(args.get("ring_offset", 5.0)),
+                ring_offset=float(args["ring_offset"]) if args.get("ring_offset") is not None else None,
+                ring_v_layer=args.get("ring_v_layer"),
+                ring_h_layer=args.get("ring_h_layer"),
+                rail_layer=args.get("rail_layer"),
+                rail_width=float(args["rail_width"]) if args.get("rail_width") is not None else None,
+                stripe_layer=args.get("stripe_layer"),
+                stripe_width=float(args["stripe_width"]) if args.get("stripe_width") is not None else None,
+                stripe_pitch=float(args["stripe_pitch"]) if args.get("stripe_pitch") is not None else None,
+                enable_h_stripes=bool(args.get("enable_h_stripes", True)),
+                h_stripe_layer=args.get("h_stripe_layer"),
+                h_stripe_width=float(args["h_stripe_width"]) if args.get("h_stripe_width") is not None else None,
+                h_stripe_pitch=float(args["h_stripe_pitch"]) if args.get("h_stripe_pitch") is not None else None,
+                h_stripe_offset=float(args["h_stripe_offset"]) if args.get("h_stripe_offset") is not None else None,
                 enable_trunks=bool(args.get("enable_trunks", True)),
                 trunk_layer=args.get("trunk_layer"),
                 trunk_width=float(args.get("trunk_width", 3.2)),
+                domain_pdn=args.get("domain_pdn"),
             )
             prev_taps = getattr(pipe, "_spec_fps", {}).get("tapcells", {})
             dom_taps = dict(prev_taps.get("domain_tapcells") or {})
@@ -995,10 +1008,12 @@ class SilisMCPContext:
                     return self._route_gui(1, "layout", artifact_path=proj.get_def())
                 return self._route_gui(1, "layout", artifact_path=proj.get_def())
 
+            step_options = args.get("step_options") or {}
             for idx, step in enumerate(steps):
                 if cancel.is_set():
                     break
                 prog((idx / n) * 100.0, f"Running step '{step}'")
+                s_opts = dict(step_options.get(step, {}) or step_options.get(step.lower(), {}) or {})
                 if step.lower() == "export_macro":
                     pkg = pipe.export_macro(macro_name=args.get("macro_name") or proj.top_module)
                     extra["export_macro"] = pkg
@@ -1020,7 +1035,7 @@ class SilisMCPContext:
                 elif step.lower() in ("drc", "antenna"):
                     self._run_qt_backend(lambda s=step.lower(): pipe.signoff(s))
                 elif step.lower() == "dft":
-                    self._run_qt_backend(lambda: pipe.dft())
+                    self._run_qt_backend(lambda kw=s_opts: pipe.dft(**kw))
                 elif step.lower() == "lvs":
                     self._run_qt_backend(lambda: pipe.lvs())
                 elif step.lower() == "gls":
@@ -1417,16 +1432,21 @@ class SilisMCPContext:
             "floorplan_patch": ("Stage die/margin/macro/region/blockage mutations into FloorplanSpec (`action='inspect'` reads `_spec_fps`, `dry_run=True` checks collisions, `dry_run=False` saves session + preview DEF for `flow_run(['fps'])`).", _obj({
                 "action": {"type": "string", "enum": ["patch", "inspect"]},
                 "dry_run": {"type": "boolean"}, "die_width": {"type": "number"}, "die_height": {"type": "number"},
-                "margins": {},
+                "margins": {}, "site": {"type": "string"}, "macro_halo": {"type": "number"},
+                "macro_channel": {"type": "number"}, "auto_macro_placer": {"type": "boolean"},
                 "macros": {"type": "array", "items": _obj({"name": {"type": "string"}, "master": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "orient": {"type": "string"}, "halo": {}}, ["name", "x", "y"])},
                 "regions": {"type": "array", "items": _obj({"name": {"type": "string"}, "module": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}}, "halo": {}}, ["name", "box"])},
-                "blockages": {"type": "array", "items": _obj({"box": {"type": "array", "items": {"type": "number"}}, "soft": {"type": "boolean"}, "max_density": {"type": "number"}, "name": {"type": "string"}}, ["box"])},
+                "blockages": {"type": "array", "items": _obj({"box": {"type": "array", "items": {"type": "number"}}, "soft": {"type": "boolean"}, "max_density": {"type": "number"}, "name": {"type": "string"}, "layers": {"type": "array", "items": {"type": "string"}}}, ["box"])},
+                "routing_blockages": {"type": "array", "items": _obj({"box": {"type": "array", "items": {"type": "number"}}, "layers": {"type": "array", "items": {"type": "string"}}}, ["box", "layers"])},
                 "auto_place": {"type": "boolean"},
             }), self._t_floorplan_patch),
             "io_configure": ("Stage single/staggered IO bond-pad ring or block pins into FloorplanSpec (then run `flow_run(['fps'])`).", _obj({
                 "mode": {"type": "string", "enum": ["chip", "block"]}, "pad_strategy": {"type": "string"}, "pad_ring_margin": {"type": "number"},
                 "upf_aware": {"type": "boolean"}, "supply_pairs_per_edge": {"type": "integer"},
                 "edge_assignments": {"type": "object"}, "pin_constraints": {"type": "array", "items": {"type": "object"}},
+                "pin_target": {"type": "string"}, "hor_layers": {"type": "string"}, "ver_layers": {"type": "string"},
+                "corner_avoidance": {"type": "number"}, "min_distance": {"type": "number"}, "pin_order_file": {"type": "string"},
+                "explicit_pin_coords": {"type": "object"},
                 "execute": {"type": "boolean"}, "wait_seconds": {"type": "number"},
             }), self._t_io_configure),
             "power_intent": ("Configure IEEE 1801 UPF domains, isolation, level shifters, power switches, per-domain tapcells (aliases: tap1, tap2, sw1, ls_lh, ls_hl), and PST.", _obj({
@@ -1443,13 +1463,21 @@ class SilisMCPContext:
             }), self._t_power_intent),
             "pdn_configure": ("Stage dual-layer PDN power rings, trunks, rails, and tapcells into FloorplanSpec (then run `flow_run(['fps'])`).", _obj({
                 "enable_ring": {"type": "boolean"}, "ring_width": {"type": "number"}, "ring_spacing": {"type": "number"},
-                "ring_offset": {"type": "number"}, "enable_trunks": {"type": "boolean"}, "trunk_layer": {"type": "string"},
-                "trunk_width": {"type": "number"}, "tapcells": {"type": "boolean"}, "tap_distance": {"type": "number"},
+                "ring_offset": {"type": "number"}, "ring_v_layer": {"type": "string"}, "ring_h_layer": {"type": "string"},
+                "rail_layer": {"type": "string"}, "rail_width": {"type": "number"},
+                "stripe_layer": {"type": "string"}, "stripe_width": {"type": "number"}, "stripe_pitch": {"type": "number"},
+                "enable_h_stripes": {"type": "boolean"}, "h_stripe_layer": {"type": "string"},
+                "h_stripe_width": {"type": "number"}, "h_stripe_pitch": {"type": "number"}, "h_stripe_offset": {"type": "number"},
+                "enable_trunks": {"type": "boolean"}, "trunk_layer": {"type": "string"}, "trunk_width": {"type": "number"},
+                "domain_pdn": {"type": "object"},
+                "tapcells": {"type": "boolean"}, "tap_distance": {"type": "number"},
                 "tapcell_master": {"type": "string"}, "domain_tapcells": {"type": "object"},
+                "endcap_cpp": {"type": "integer"}, "endcap_master": {"type": "string"},
                 "execute": {"type": "boolean"}, "wait_seconds": {"type": "number"},
             }), self._t_pdn_configure),
             "flow_run": ("Execute PnR & signoff stages (`synth`, `fps`, `place`, `cts`, `route`, `fill`, `gds`, `sta`, `drc`, `antenna`, `dft`, `lvs`, `gls`, `tapeout`, `signoff_all`, `compile_openram`, `export_macro`).", _obj({
                 "steps": {"type": "array", "items": {"type": "string"}}, "wait_seconds": {"type": "number"},
+                "step_options": {"type": "object"},
                 "macro_name": {"type": "string"}, "word_size": {"type": "integer"}, "num_words": {"type": "integer"},
                 "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"}, "num_r_ports": {"type": "integer"},
                 "num_w_ports": {"type": "integer"},
