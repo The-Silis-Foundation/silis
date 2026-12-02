@@ -2694,11 +2694,35 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sp_ring_offset.setValue(5.0)
         self.sp_ring_offset.setSuffix(" µm")
 
+        from pdkmanagers.pdk.manager import SSAForge
+        _pdk_n = getattr(getattr(self, "project", None), "pdk", None)
+        _mstack = SSAForge.get_metal_stack(_pdk_n)
+        _ic_cfg = SSAForge.get_interconnect(_pdk_n)
+        _h_layers = [l["name"] for l in reversed(_mstack) if l.get("direction", "").upper() == "H"] or [l["name"] for l in reversed(_mstack)]
+        _v_layers = [l["name"] for l in reversed(_mstack) if l.get("direction", "").upper() == "V"] or [l["name"] for l in reversed(_mstack)]
+
         self.cmb_ring_h_layer = QComboBox()
-        self.cmb_ring_h_layer.addItems(["met5", "met4", "met3"])
+        self.cmb_ring_h_layer.addItems(_h_layers)
+        if _ic_cfg.get("ring_h_layer") in _h_layers:
+            self.cmb_ring_h_layer.setCurrentText(_ic_cfg["ring_h_layer"])
 
         self.cmb_ring_v_layer = QComboBox()
-        self.cmb_ring_v_layer.addItems(["met4", "met5", "met3"])
+        self.cmb_ring_v_layer.addItems(_v_layers)
+        if _ic_cfg.get("ring_v_layer") in _v_layers:
+            self.cmb_ring_v_layer.setCurrentText(_ic_cfg["ring_v_layer"])
+
+        self.chk_enable_h_stripes = QCheckBox("Enable Interior Horizontal Mesh Stripes")
+        self.chk_enable_h_stripes.setChecked(True)
+        self.cmb_h_stripe_layer = QComboBox()
+        self.cmb_h_stripe_layer.addItems(_h_layers)
+        if _ic_cfg.get("h_stripe_layer") in _h_layers:
+            self.cmb_h_stripe_layer.setCurrentText(_ic_cfg["h_stripe_layer"])
+        self.sp_h_stripe_width = QDoubleSpinBox()
+        self.sp_h_stripe_width.setRange(0.2, 20.0)
+        self.sp_h_stripe_width.setValue(1.6)
+        self.sp_h_stripe_pitch = QDoubleSpinBox()
+        self.sp_h_stripe_pitch.setRange(5.0, 500.0)
+        self.sp_h_stripe_pitch.setValue(54.4)
 
         # Dedicated Pad Trunk Bridges
         self.chk_enable_trunks = QCheckBox("Enable Low-Impedance Power Pad Trunk Straps")
@@ -2706,7 +2730,9 @@ class InteractiveFloorplannerWidget(QDialog):
         self.chk_enable_trunks.toggled.connect(self._on_pdn_trunk_controls_toggled)
 
         self.cmb_trunk_layer = QComboBox()
-        self.cmb_trunk_layer.addItems(["met4", "met5", "met3"])
+        self.cmb_trunk_layer.addItems(_v_layers)
+        if _ic_cfg.get("trunk_layer") in _v_layers:
+            self.cmb_trunk_layer.setCurrentText(_ic_cfg["trunk_layer"])
 
         self.sp_trunk_width = QDoubleSpinBox()
         self.sp_trunk_width.setRange(0.5, 30.0)
@@ -2725,6 +2751,12 @@ class InteractiveFloorplannerWidget(QDialog):
         fl_ring.addRow("Ring Core Offset (µm):", self.sp_ring_offset)
         fl_ring.addRow("Ring Horiz Layer:", self.cmb_ring_h_layer)
         fl_ring.addRow("Ring Vert Layer:", self.cmb_ring_v_layer)
+        fl_ring.addRow(self.chk_enable_h_stripes)
+        _h_row = QHBoxLayout()
+        _h_row.addWidget(self.cmb_h_stripe_layer)
+        _h_row.addWidget(self.sp_h_stripe_width)
+        _h_row.addWidget(self.sp_h_stripe_pitch)
+        fl_ring.addRow("H-Stripes (L/W/P):", _h_row)
         fl_ring.addRow(self.chk_enable_trunks)
         fl_ring.addRow("Trunk Route Layer:", self.cmb_trunk_layer)
         fl_ring.addRow("Trunk Width (µm):", self.sp_trunk_width)
