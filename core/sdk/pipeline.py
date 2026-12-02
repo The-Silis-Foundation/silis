@@ -996,6 +996,38 @@ class Pipeline:
         self._spec_flow["dft"] = {**self._spec_flow.get("dft", {}), **kwargs}
         return self
 
+    def power_builder(self):
+        from .builders import PowerBuilder
+        return PowerBuilder(self)
+
+    def pdn_builder(self):
+        from .builders import PDNBuilder
+        return PDNBuilder(self)
+
+    def io_builder(self):
+        from .builders import IOBuilder
+        return IOBuilder(self)
+
+    def flow_builder(self):
+        from .builders import FlowBuilder
+        return FlowBuilder(self)
+
+    def export_flow_config(self, path: str) -> str:
+        import json
+        payload = {"fps": getattr(self, "_spec_fps", {}), "flow": getattr(self, "_spec_flow", {})}
+        with open(path, "w") as f:
+            json.dump(payload, f, indent=2)
+        return path
+
+    def load_flow_config(self, path_or_dict: Union[str, Dict[str, Any]]) -> "Pipeline":
+        import json
+        data = json.load(open(path_or_dict)) if isinstance(path_or_dict, str) else dict(path_or_dict)
+        if "fps" in data:
+            self._spec_fps = dict(data["fps"])
+        if "flow" in data:
+            self._spec_flow = dict(data["flow"])
+        return self
+
     def spec_tapcells(
         self,
         distance: float = 14.0,
