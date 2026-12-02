@@ -2401,17 +2401,49 @@ class Pipeline:
                 f"{ov_hits[0]['a']} vs {ov_hits[0]['b']} at {box_um} um."
             )
 
-    def run_fps(self, tcl_out_path: Optional[str] = None, fresh: bool = True) -> bool:
-        """
-        Unified FloorPlan Synthesis (FPS) Orchestrator.
-        Synthesizes all declared physical specifications (spec_floorplan, spec_iopins, spec_pdn, spec_tapcells)
-        into a single, highly optimized, non-caught run_floorplan.tcl script, and executes OpenROAD in one holistic pass.
-        Zero error-swallowing catch {} blocks: any illegal coordinate, missing LEF cell, or failed via connection fails fast.
+    def load_fps_session(self, state: Dict[str, Any]) -> "Pipeline":
+        """Load a serialized .silis_fp_session.json dictionary into Pipeline._spec_fps and _spec_power."""
+        if not isinstance(state, dict):
+            return self
+        fp_blk = dict(state.get("floorplan") or {})
+        raw_blockages = list(state.get("blockages") or [])
+        regions = list(state.get("regions") or [])
+        fp_blockages = []
+        for blk in raw_blockages:
+            if isinstance(blk, dict) and blk.get("is_region"):
+                regions.append(blk)
+            else:
+                fp_blockages.append(blk)
+        if state.get("site") and "site" not in fp_blk:
+            fp_blk["site"] = state["site"]
+        if state.get("macros") is not None and "macros" not in fp_blk:
+            fp_blk["macros"] = list(state.get("macros") or [])
+        if regions and "regions" not in fp_blk:
+            fp_blk["regions"] = regions
+        if fp_blockages and "blockages" not in fp_blk:
+            fp_blk["blockages"] = fp_blockages
+        self._spec_fps = {
+            "floorplan": fp_blk,
+            "iopins": dict(state.get("io_config") or state.get("iopins") or {"mode": "chip"}),
+            "pdn": dict(state.get("pdn_config") or state.get("pdn") or {"enable_ring": True, "enable_trunks": True, "trunk_width": 3.2}),
+            "tapcells": dict(state.get("tapcells") or {}),
+        }
+        if state.get("power_domains") is not None or state.get("power_switches") is not None:
+            self._spec_power = {
+                "domains": list(state.get("power_domains") or []),
+                "power_switches": dict(state.get("power_switches") or {}),
+                "level_shifters": dict(state.get("level_shifters") or {}),
+                "domain_pdn": dict(state.get("domain_pdn") or {}),
+            }
+        return self
 
-        :param tcl_out_path: Optional file path to output run_floorplan.tcl
-        :param fresh: If True, resets backend OpenROAD session to guarantee clean initialization
-                      from the gate-level netlist without FIRM instance collision or stale state.
+    def render_fps_tcl(self, explicit_pin_coords: Optional[Dict[str, Tuple[float, float]]] = None) -> str:
         """
+        Pure FloorPlan Synthesis (FPS) Tcl emitter.
+        Synthesizes all declared physical specifications into a single run_floorplan.tcl string
+        without invoking OpenROAD.
+        """
+        _ = explicit_pin_coords  # reserved for WYSIWYG pin overrides
         spec = getattr(self, "_spec_fps", {})
         fp_spec = spec.get("floorplan", {})
         io_spec = spec.get("iopins", {"mode": "chip"})
@@ -3195,9 +3227,35 @@ class Pipeline:
         ])
 
         tcl_script = "\n".join(lines) + "\n"
+        return tcl_script
+
+    def run_fps(self, tcl_out_path: Optional[str] = None, fresh: bool = True) -> bool:
+        """
+        Unified FloorPlan Synthesis (FPS) Orchestrator.
+        Synthesizes all declared physical specifications into a single run_floorplan.tcl script,
+        and executes OpenROAD in one holistic pass.
+        """
+        tcl_script = self.render_fps_tcl()
         out_script = tcl_out_path or os.path.join(self.project.root_dir, "run_floorplan.tcl")
         with open(out_script, "w") as f:
             f.write(tcl_script)
+
+        spec = getattr(self, "_spec_fps", {})
+        fp_spec = spec.get("floorplan", {})
+        macros = fp_spec.get("macros", [])
+        fp_blockages = fp_spec.get("blockages", [])
+        resolved = self._resolve_power_and_shifter_config()
+        regions = resolved["regions"]
+        pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
+        stage_def = os.path.join(self.project.results_dir, f"{self.project.top_module}_floorplan.def").replace("\\", "/")
+        die_w = float(fp_spec.get("die_w", 1000.0))
+        die_h = float(fp_spec.get("die_h", 1000.0))
+        core_x1 = float(fp_spec.get("core_x1", fp_spec.get("core_margin", 20.0)))
+        core_y1 = float(fp_spec.get("core_y1", fp_spec.get("core_margin", 20.0)))
+        core_x2 = float(fp_spec.get("core_x2", die_w - fp_spec.get("core_margin", 20.0)))
+        core_y2 = float(fp_spec.get("core_y2", die_h - fp_spec.get("core_margin", 20.0)))
 
         # Pre-FPS integer-DBU geometric validator (pad-ring capacity, grid alignment, halo+channel, rectilinear domains)
         self._validate_fps_geometry(macros, regions, fp_blockages, [core_x1, core_y1, core_x2, core_y2], [0.0, 0.0, die_w, die_h], self._spec_fps.get("iopins", {}).get("mode", "macro"), self._spec_fps.get("floorplan", {}))

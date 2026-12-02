@@ -255,6 +255,7 @@ class BackendWidget(QWidget):
             ],
             "CTS": [
                 ("Apply Clock NDR (2W2S Shielding)", self.apply_clock_ndr),
+                ("Stage Settings...", self.open_stage_settings_dialog),
                 ("Repair Clock Buffers / Inverters", self.repair_clock_buffers)
             ],
             "Route": [
@@ -566,6 +567,95 @@ class BackendWidget(QWidget):
             'puts "SILIS_BONDPAD_DONE"'
         )
         self.send_command_internal(cmd)
+
+    def open_stage_settings_dialog(self, headless_test: bool = False):
+        """Open a 5-tab modal Stage Settings dialog (Place, CTS & Clock NDR, Route & Layers, Fill, DFT) backed by FlowStageSpec."""
+        from sdk.flow_schema import FlowStageSpec
+        from pdkmanagers.pdk.manager import SSAForge
+        pdk_name = getattr(self.parent_ide, "active_pdk", {}).get("name", "sky130") if getattr(self, "parent_ide", None) else "sky130"
+        spec = getattr(self, "_flow_stage_spec", None) or FlowStageSpec().resolve_defaults(pdk_name)
+        mstack = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in SSAForge.get_metal_stack(pdk_name)]
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Backend Flow Stage Settings")
+        dlg.resize(540, 420)
+        lay = QVBoxLayout(dlg)
+        tabs = QTabWidget(dlg)
+
+        # Tab 1: Place
+        t_place = QWidget(); fl_p = QFormLayout(t_place)
+        sp_place_dens = QDoubleSpinBox(); sp_place_dens.setRange(0.05, 0.99); sp_place_dens.setSingleStep(0.05); sp_place_dens.setValue(float(getattr(spec, "place_density", 0.60) or 0.60))
+        fl_p.addRow("Target Density:", sp_place_dens)
+        tabs.addTab(t_place, "Place")
+
+        # Tab 2: CTS & Clock NDR
+        t_cts = QWidget(); fl_c = QFormLayout(t_cts)
+        ed_ndr = QLineEdit(str(getattr(spec, "ndr_rule", "") or ""))
+        cmb_clk_min = QComboBox(); cmb_clk_min.addItems(mstack)
+        if getattr(spec, "clock_min_layer", None) in mstack: cmb_clk_min.setCurrentText(spec.clock_min_layer)
+        cmb_clk_max = QComboBox(); cmb_clk_max.addItems(mstack)
+        if getattr(spec, "clock_max_layer", None) in mstack: cmb_clk_max.setCurrentText(spec.clock_max_layer)
+        fl_c.addRow("Clock NDR Rule:", ed_ndr)
+        fl_c.addRow("Clock Min Layer:", cmb_clk_min)
+        fl_c.addRow("Clock Max Layer:", cmb_clk_max)
+        tabs.addTab(t_cts, "CTS & Clock NDR")
+
+        # Tab 3: Route & Layers
+        t_route = QWidget(); fl_r = QFormLayout(t_route)
+        cmb_rt_bot = QComboBox(); cmb_rt_bot.addItems(mstack)
+        if getattr(spec, "bottom_layer", None) in mstack: cmb_rt_bot.setCurrentText(spec.bottom_layer)
+        cmb_rt_top = QComboBox(); cmb_rt_top.addItems(mstack)
+        if getattr(spec, "top_layer", None) in mstack: cmb_rt_top.setCurrentText(spec.top_layer)
+        ed_rt_adj = QLineEdit(str(getattr(spec, "layer_adjustments", "") or ""))
+        fl_r.addRow("Bottom Routing Layer:", cmb_rt_bot)
+        fl_r.addRow("Top Routing Layer:", cmb_rt_top)
+        fl_r.addRow("Layer Adjustments:", ed_rt_adj)
+        tabs.addTab(t_route, "Route & Layers")
+
+        # Tab 4: Fill
+        t_fill = QWidget(); fl_f = QFormLayout(t_fill)
+        chk_fill = QCheckBox("Enable Filler & Decap Insertion"); chk_fill.setChecked(bool(getattr(spec, "enable_fill", True)))
+        fl_f.addRow(chk_fill)
+        tabs.addTab(t_fill, "Fill")
+
+        # Tab 5: DFT
+        t_dft = QWidget(); fl_d = QFormLayout(t_dft)
+        chk_dft = QCheckBox("Enable Scan Chain / DFT"); chk_dft.setChecked(bool(getattr(spec, "enable_dft", False)))
+        fl_d.addRow(chk_dft)
+        tabs.addTab(t_dft, "DFT")
+
+        lay.addWidget(tabs)
+        btns = QHBoxLayout()
+        btn_apply = QPushButton("Apply")
+        btn_cancel = QPushButton("Cancel")
+        btns.addStretch(1); btns.addWidget(btn_apply); btns.addWidget(btn_cancel)
+        lay.addLayout(btns)
+
+        def _apply():
+            spec.place_density = sp_place_dens.value()
+            spec.ndr_rule = ed_ndr.text().strip() or None
+            spec.clock_min_layer = cmb_clk_min.currentText()
+            spec.clock_max_layer = cmb_clk_max.currentText()
+            spec.bottom_layer = cmb_rt_bot.currentText()
+            spec.top_layer = cmb_rt_top.currentText()
+            spec.layer_adjustments = ed_rt_adj.text().strip() or None
+            spec.enable_fill = chk_fill.isChecked()
+            spec.enable_dft = chk_dft.isChecked()
+            self._flow_stage_spec = spec
+            dlg.accept()
+
+        btn_apply.clicked.connect(_apply)
+        btn_cancel.clicked.connect(dlg.reject)
+        dlg._widgets = {
+            "tabs": tabs, "sp_place_dens": sp_place_dens,
+            "ed_ndr": ed_ndr, "cmb_clk_min": cmb_clk_min, "cmb_clk_max": cmb_clk_max,
+            "cmb_rt_bot": cmb_rt_bot, "cmb_rt_top": cmb_rt_top, "ed_rt_adj": ed_rt_adj,
+            "chk_fill": chk_fill, "chk_dft": chk_dft, "apply_fn": _apply,
+        }
+        if headless_test:
+            return dlg
+        dlg.exec()
+        return dlg
 
     def apply_clock_ndr(self):
         self.term_log.append("\n[CTS] Applying Clock Non-Default Rules (NDR 2W2S Shielding)...")

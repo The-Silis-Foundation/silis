@@ -159,10 +159,11 @@ class ResizableRectItem(QGraphicsRectItem):
         return super().itemChange(change, value)
 
 class BlockageItem(ResizableRectItem):
-    def __init__(self, x, y, w, h, btype, pct, core_rect=None, parent=None):
+    def __init__(self, x, y, w, h, btype, pct, core_rect=None, parent=None, layers=None):
         super().__init__(x, y, w, h, parent)
         self.btype = btype
         self.pct = pct
+        self.layers = list(layers) if layers else []
         self.core_rect = core_rect
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         
@@ -172,6 +173,9 @@ class BlockageItem(ResizableRectItem):
         elif self.btype == "Soft":
             color = QColor(137, 180, 250, 60) # Catppuccin Blue (soft transparent)
             pen_color = QColor("#89b4fa")
+        elif self.btype == "Routing":
+            color = QColor(203, 166, 247, 60) # Catppuccin Mauve (soft transparent)
+            pen_color = QColor("#cba6f7")
         else: # Partial
             color = QColor(166, 227, 161, 60) # Catppuccin Green (soft transparent)
             pen_color = QColor("#a6e3a1")
@@ -706,12 +710,13 @@ class FloorplanView(InteractiveGraphicsView):
         
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
         
-    def start_drawing(self, btype, pct):
+    def start_drawing(self, btype, pct, layers=None):
         self.drawing_blockage = True
         self.drawing_region = False
         self.drawing_power_domain = False
         self.btype = btype
         self.pct = pct
+        self.block_layers = list(layers) if layers else []
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
 
@@ -1904,14 +1909,15 @@ class InteractiveFloorplannerWidget(QDialog):
         self.tabs = self.inspector_tabs
         self.hud_autoplace = self.hud_widget
         self.tab_floorplan = QWidget()
-        self.tab_power_pdn = QWidget()
-        self.tab_power = self.tab_power_pdn
-        self.tab_pdn = self.tab_power_pdn
+        self.tab_power = QWidget()
+        self.tab_pdn = QWidget()
+        self.tab_power_pdn = self.tab_pdn
         self.tab_io = QWidget()
         self.tab_tcl = QWidget()
 
         self.inspector_tabs.addTab(self.tab_floorplan, "Floorplan")
-        self.inspector_tabs.addTab(self.tab_power_pdn, "Power & PDN")
+        self.inspector_tabs.addTab(self.tab_power, "Power")
+        self.inspector_tabs.addTab(self.tab_pdn, "PDN")
         self.inspector_tabs.addTab(self.tab_io, "I/O & Pads")
         self.inspector_tabs.addTab(self.tab_tcl, "Execution & Live TCL")
 
@@ -2309,11 +2315,20 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sp_core_border.setSuffix(" µm")
         self.sp_core_border.setToolTip("Uniform margin between Die edge and Core boundary on all sides")
 
+        self.cmb_core_site = QComboBox()
+        _site_cfg = SSAForge.get_site_config(getattr(self, "pdk_name", "sky130"))
+        _sites = list(_site_cfg.get("available_sites") or ([_site_cfg.get("default_site")] if _site_cfg.get("default_site") else []))
+        for _st in _sites:
+            if _st:
+                self.cmb_core_site.addItem(_st)
+
         w_border_inputs = QWidget()
         h_border_lay = QHBoxLayout(w_border_inputs)
         h_border_lay.setContentsMargins(0, 0, 0, 0)
         h_border_lay.addWidget(QLabel("Border:"))
         h_border_lay.addWidget(self.sp_core_border)
+        h_border_lay.addWidget(QLabel("Site:"))
+        h_border_lay.addWidget(self.cmb_core_site)
         lay_b.addWidget(w_border_inputs)
 
         lay.addWidget(gb_bounds)
@@ -2561,27 +2576,49 @@ class InteractiveFloorplannerWidget(QDialog):
         lay.addWidget(gb_region)
 
         # Blockages
-        gb_block = QGroupBox("Placement Blockages")
+        gb_block = QGroupBox("Placement & Routing Blockages")
         fl_block = QFormLayout(gb_block)
         self.cmb_block_type = QComboBox()
-        self.cmb_block_type.addItems(["Hard", "Soft", "Partial"])
+        self.cmb_block_type.addItems(["Hard", "Soft", "Partial", "Routing"])
         self.sp_block_pct = QDoubleSpinBox(); self.sp_block_pct.setRange(0, 100); self.sp_block_pct.setValue(40)
         self.sp_block_pct.setEnabled(False)
-        self.cmb_block_type.currentIndexChanged.connect(lambda i: self.sp_block_pct.setEnabled(self.cmb_block_type.currentText() == "Partial"))
+
+        self.w_block_layers = QWidget()
+        _lay_blk_lyrs = QHBoxLayout(self.w_block_layers)
+        _lay_blk_lyrs.setContentsMargins(0, 0, 0, 0)
+        _lay_blk_lyrs.setSpacing(4)
+        self._block_layer_checks = {}
+        for _ml in SSAForge.get_metal_stack(getattr(self, "pdk_name", "sky130")):
+            _ml_name = _ml.get("name", str(_ml)) if isinstance(_ml, dict) else str(_ml)
+            _chk = QCheckBox(_ml_name)
+            self._block_layer_checks[_ml_name] = _chk
+            _lay_blk_lyrs.addWidget(_chk)
+        self.w_block_layers.setVisible(False)
 
         self.btn_draw_block = QPushButton("Draw Blockage")
         self.btn_draw_block.clicked.connect(self.start_drawing_blockage)
 
-        # Side-by-side Blockage Type & Density %
+        # Side-by-side Blockage Type & Density % / Routing Layers
         w_block_row = QWidget()
         lay_block_row = QHBoxLayout(w_block_row)
         lay_block_row.setContentsMargins(0, 0, 0, 0)
         lbl_b_type = QLabel("Type:")
-        lbl_b_pct = QLabel("Density %:")
+        self._lbl_block_pct = QLabel("Density %:")
         lay_block_row.addWidget(lbl_b_type)
         lay_block_row.addWidget(self.cmb_block_type)
-        lay_block_row.addWidget(lbl_b_pct)
+        lay_block_row.addWidget(self._lbl_block_pct)
         lay_block_row.addWidget(self.sp_block_pct)
+        lay_block_row.addWidget(self.w_block_layers)
+
+        def _on_block_type_changed(_idx=0):
+            _bt = self.cmb_block_type.currentText()
+            _is_route = (_bt == "Routing")
+            self._lbl_block_pct.setVisible(not _is_route)
+            self.sp_block_pct.setVisible(not _is_route)
+            self.sp_block_pct.setEnabled(_bt == "Partial")
+            self.w_block_layers.setVisible(_is_route)
+
+        self.cmb_block_type.currentIndexChanged.connect(_on_block_type_changed)
 
         fl_block.addRow(w_block_row)
         fl_block.addRow(self.btn_draw_block)
@@ -2592,22 +2629,23 @@ class InteractiveFloorplannerWidget(QDialog):
         lay_main.addWidget(scroll)
 
     def _build_power_pdn_tab(self):
-        lay_main = QVBoxLayout(self.tab_power_pdn)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        container = QWidget()
-        lay = QVBoxLayout(container)
-        
+        # === TAB 2: POWER (PMU, Domains, Switches & Level Shifters) ===
+        lay_power_main = QVBoxLayout(self.tab_power)
+        scroll_power = QScrollArea()
+        scroll_power.setWidgetResizable(True)
+        container_power = QWidget()
+        lay_power = QVBoxLayout(container_power)
+
         # 1. PMU & UPF Architecture Group
         gb_pmu = QGroupBox("Power Management Unit (PMU) & UPF Architecture")
         fl_pmu = QFormLayout(gb_pmu)
-        
+
         self.cmb_pmu_inst = QComboBox()
         self.cmb_pmu_inst.addItem("(Top-Level Port Control / No Sub-PMU)", None)
         self.cmb_pmu_inst.currentIndexChanged.connect(self.on_pmu_instance_changed)
-        
+
         self.lbl_upf_status = QLabel("Active UPF: design.upf")
-        
+
         fl_pmu.addRow("PMU Instance:", self.cmb_pmu_inst)
         fl_pmu.addRow("UPF Intent:", self.lbl_upf_status)
 
@@ -2617,12 +2655,12 @@ class InteractiveFloorplannerWidget(QDialog):
         self.table_pmu_ports.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table_pmu_ports.setMaximumHeight(160)
         fl_pmu.addRow("PMU Ports & Controls:", self.table_pmu_ports)
-        lay.addWidget(gb_pmu)
+        lay_power.addWidget(gb_pmu)
 
         gb_doms = QGroupBox("Voltage Islands & Domains")
         lay_doms = QVBoxLayout(gb_doms)
-        
-        # Dedicated Per-Domain Power Supply Architecture Table
+
+        # Dedicated Per-Domain Power Supply Architecture Table (strictly 6 columns)
         self.table_domain_supplies = QTableWidget(0, 6)
         self.table_domain_supplies.setHorizontalHeaderLabels([
             "Power Domain", "Voltage", "Power Supply Type", "Supply Net / Source", "Row Site / Height", "Physical Switch"
@@ -2636,12 +2674,92 @@ class InteractiveFloorplannerWidget(QDialog):
         self.btn_place_pd.clicked.connect(self.on_place_power_domain_clicked)
         self.btn_pmu_hookup = QPushButton("Configure PMU Hookup...")
         self.btn_pmu_hookup.clicked.connect(self.open_pmu_hookup_dialog)
+        self.btn_boundary_clamps = QPushButton("Boundary Clamps...")
+        self.btn_boundary_clamps.clicked.connect(self.open_pmu_hookup_dialog)
         h_dom_btns.addWidget(self.btn_place_pd)
         h_dom_btns.addWidget(self.btn_pmu_hookup)
+        h_dom_btns.addWidget(self.btn_boundary_clamps)
         lay_doms.addLayout(h_dom_btns)
-        lay.addWidget(gb_doms)
+        lay_power.addWidget(gb_doms)
+
+        # Power Switch Matrix & Level Shifters (compact 4-row 2x1/3x1 layout)
+        gb_switches = QGroupBox("Power Switch Matrix & Level Shifters")
+        lay_sw = QVBoxLayout(gb_switches)
+        from pdkmanagers.pdk.manager import SSAForge
+        _pdk = getattr(self, "pdk_name", "sky130") or "sky130"
+        _sw_masters = list(SSAForge.get_alias_category(_pdk, "power_switches").values()) or [SSAForge.get(_pdk, "power_switch_cell", default="")]
+        _ls_masters = list(SSAForge.get_alias_category(_pdk, "level_shifters").values()) or [SSAForge.get(_pdk, "level_shifter_cell", default="")]
+
+        # Row 1 (2x1): Topology | Control
+        r_sw1 = QHBoxLayout()
+        self.cmb_sw_topology = QComboBox()
+        self.cmb_sw_topology.addItems(["internal_columns", "perimeter_ring", "adaptive_cog"])
+        self.cmb_sw_ctrl = QComboBox()
+        self.cmb_sw_ctrl.addItems(["DAISY", "STAR"])
+        r_sw1.addWidget(QLabel("Topology:"))
+        r_sw1.addWidget(self.cmb_sw_topology)
+        r_sw1.addWidget(QLabel("Control:"))
+        r_sw1.addWidget(self.cmb_sw_ctrl)
+        lay_sw.addLayout(r_sw1)
+
+        # Row 2 (2x1): Ring Edges | Feeder
+        r_sw2 = QHBoxLayout()
+        self.cmb_sw_ring_edges = QComboBox()
+        self.cmb_sw_ring_edges.addItems(["all", "N,S", "E,W"])
+        self.cmb_sw_ring_edges.setEnabled(False)
+        self.cmb_sw_topology.currentTextChanged.connect(lambda t: self.cmb_sw_ring_edges.setEnabled(t == "perimeter_ring"))
+        self.cmb_sw_feeder = QComboBox()
+        self.cmb_sw_feeder.addItems(["nearest_top_mesh", "shortest_ring_only", "full_span"])
+        r_sw2.addWidget(QLabel("Ring Edges:"))
+        r_sw2.addWidget(self.cmb_sw_ring_edges)
+        r_sw2.addWidget(QLabel("Feeder:"))
+        r_sw2.addWidget(self.cmb_sw_feeder)
+        lay_sw.addLayout(r_sw2)
+
+        # Row 3 (3x1): Cols | Pitch (um) | Stride
+        r_sw3 = QHBoxLayout()
+        self.sp_sw_cols = QSpinBox(); self.sp_sw_cols.setRange(1, 64); self.sp_sw_cols.setValue(4)
+        self.sp_sw_pitch = QDoubleSpinBox(); self.sp_sw_pitch.setRange(1.0, 1000.0); self.sp_sw_pitch.setValue(27.2); self.sp_sw_pitch.setSuffix(" µm")
+        self.cmb_sw_stride = QComboBox(); self.cmb_sw_stride.addItems(["1x", "2x"])
+        r_sw3.addWidget(QLabel("Cols:")); r_sw3.addWidget(self.sp_sw_cols)
+        r_sw3.addWidget(QLabel("Pitch:")); r_sw3.addWidget(self.sp_sw_pitch)
+        r_sw3.addWidget(QLabel("Stride:")); r_sw3.addWidget(self.cmb_sw_stride)
+        lay_sw.addLayout(r_sw3)
+
+        # Row 4 (2x1): Switch Master | LS Master + shrink_wrap & tile_w/h
+        r_sw4 = QHBoxLayout()
+        self.cmb_sw_master = QComboBox(); self.cmb_sw_master.setEditable(True)
+        for _m in _sw_masters:
+            if _m: self.cmb_sw_master.addItem(_m)
+        self.cmb_ls_master = QComboBox(); self.cmb_ls_master.setEditable(True)
+        for _m in _ls_masters:
+            if _m: self.cmb_ls_master.addItem(_m)
+        r_sw4.addWidget(QLabel("Switch Master:")); r_sw4.addWidget(self.cmb_sw_master)
+        r_sw4.addWidget(QLabel("LS Master:")); r_sw4.addWidget(self.cmb_ls_master)
+        lay_sw.addLayout(r_sw4)
+
+        r_sw5 = QHBoxLayout()
+        self.chk_sw_shrink_wrap = QCheckBox("Shrink-Wrap"); self.chk_sw_shrink_wrap.setChecked(True)
+        self.sp_sw_tile_w = QDoubleSpinBox(); self.sp_sw_tile_w.setRange(0.0, 500.0); self.sp_sw_tile_w.setValue(0.0); self.sp_sw_tile_w.setSuffix(" µm")
+        self.sp_sw_tile_h = QDoubleSpinBox(); self.sp_sw_tile_h.setRange(0.0, 500.0); self.sp_sw_tile_h.setValue(0.0); self.sp_sw_tile_h.setSuffix(" µm")
+        r_sw5.addWidget(self.chk_sw_shrink_wrap)
+        r_sw5.addWidget(QLabel("Tile W:")); r_sw5.addWidget(self.sp_sw_tile_w)
+        r_sw5.addWidget(QLabel("Tile H:")); r_sw5.addWidget(self.sp_sw_tile_h)
+        lay_sw.addLayout(r_sw5)
+
+        lay_power.addWidget(gb_switches)
+        lay_power.addStretch(1)
+        scroll_power.setWidget(container_power)
+        lay_power_main.addWidget(scroll_power)
 
         self._populate_pmu_instances()
+
+        # === TAB 3: PDN (Ring, Mesh, Macro PDN, Trunks, Tapcells & Endcaps) ===
+        lay_main = QVBoxLayout(self.tab_pdn)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        lay = QVBoxLayout(container)
 
         # 2. Tapcell Insertion & Per-Domain Rules
         gb_tap = QGroupBox("Tapcell Insertion & Rules")
@@ -2961,7 +3079,13 @@ class InteractiveFloorplannerWidget(QDialog):
             self._refresh_pads_table()
 
     def _build_io_tab(self):
-        lay = QVBoxLayout(self.tab_io)
+        lay_io_main = QVBoxLayout(self.tab_io)
+        scroll_io = QScrollArea()
+        scroll_io.setWidgetResizable(True)
+        container_io = QWidget()
+        lay = QVBoxLayout(container_io)
+        lay_io_main.addWidget(scroll_io)
+        scroll_io.setWidget(container_io)
 
         # 1. Design Target Mode & Pad Strategy Controls (from ioplacer.py)
         gb_mode = QGroupBox("Design Target Mode")
@@ -3062,6 +3186,36 @@ class InteractiveFloorplannerWidget(QDialog):
         
         fl_cfg.addRow(self.chk_preserve_pin_order)
         fl_cfg.addRow(btn_load_cfg, btn_save_cfg)
+
+        _pdk_io = getattr(self, "pdk_name", "sky130") or "sky130"
+        _ic_io = SSAForge.get_interconnect(_pdk_io)
+        _mstack_io_raw = SSAForge.get_metal_stack(_pdk_io)
+        _mstack_io = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in _mstack_io_raw]
+        _h_io_lyrs = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in _mstack_io_raw if isinstance(_m, dict) and str(_m.get("direction", "")).upper().startswith("H")] or _mstack_io
+        _v_io_lyrs = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in _mstack_io_raw if isinstance(_m, dict) and str(_m.get("direction", "")).upper().startswith("V")] or _mstack_io
+
+        self.cmb_io_hor_layer = QComboBox(); self.cmb_io_hor_layer.addItems(_h_io_lyrs)
+        if _ic_io.get("io_hor_layer") in _h_io_lyrs:
+            self.cmb_io_hor_layer.setCurrentText(_ic_io["io_hor_layer"])
+        self.cmb_io_ver_layer = QComboBox(); self.cmb_io_ver_layer.addItems(_v_io_lyrs)
+        if _ic_io.get("io_ver_layer") in _v_io_lyrs:
+            self.cmb_io_ver_layer.setCurrentText(_ic_io["io_ver_layer"])
+        r_io_lyrs = QHBoxLayout()
+        r_io_lyrs.addWidget(QLabel("H Layer:")); r_io_lyrs.addWidget(self.cmb_io_hor_layer)
+        r_io_lyrs.addWidget(QLabel("V Layer:")); r_io_lyrs.addWidget(self.cmb_io_ver_layer)
+        fl_cfg.addRow(r_io_lyrs)
+
+        self.cmb_pin_target = QComboBox(); self.cmb_pin_target.addItems(["pad_inner", "core_boundary"])
+        self.cmb_pin_target.setEnabled(False)
+        self.rb_chip.toggled.connect(self.cmb_pin_target.setEnabled)
+        self.sp_corner_avoid = QDoubleSpinBox(); self.sp_corner_avoid.setRange(0.0, 500.0); self.sp_corner_avoid.setValue(0.0); self.sp_corner_avoid.setSuffix(" µm")
+        self.sp_pin_min_dist = QDoubleSpinBox(); self.sp_pin_min_dist.setRange(0.0, 100.0); self.sp_pin_min_dist.setValue(0.0); self.sp_pin_min_dist.setSuffix(" µm")
+        r_io_pt = QHBoxLayout()
+        r_io_pt.addWidget(QLabel("Target:")); r_io_pt.addWidget(self.cmb_pin_target)
+        r_io_pt.addWidget(QLabel("Corner:")); r_io_pt.addWidget(self.sp_corner_avoid)
+        r_io_pt.addWidget(QLabel("MinDist:")); r_io_pt.addWidget(self.sp_pin_min_dist)
+        fl_cfg.addRow(r_io_pt)
+
         lay.addWidget(gb_cfg)
 
         # 4. Table of Pins
@@ -4411,7 +4565,8 @@ class InteractiveFloorplannerWidget(QDialog):
             self.save_state()
 
     def start_drawing_blockage(self):
-        self.view.start_drawing(self.cmb_block_type.currentText(), self.sp_block_pct.value())
+        layers = [ml for ml, chk in getattr(self, "_block_layer_checks", {}).items() if chk.isChecked()]
+        self.view.start_drawing(self.cmb_block_type.currentText(), self.sp_block_pct.value(), layers=layers)
 
     def start_drag(self, supportedActions):
         item = self.macro_list.currentItem()
@@ -5595,78 +5750,22 @@ class InteractiveFloorplannerWidget(QDialog):
         finally:
             self.is_undoing = False
 
-    def save_state(self):
-        if self.is_undoing or not self.floorplan_initialized: return
+    def _on_spec_widget_changed(self, *args):
+        if self.is_undoing or getattr(self, "is_initializing", False):
+            return
+        self._trigger_autosave()
         self.update_live_tcl()
-        is_pad_mode = getattr(self, "pad_ring_enabled", False) or (hasattr(self, "rb_chip") and self.rb_chip.isChecked())
-        pdn_cfg = {
-            "enable_ring": self.chk_enable_ring.isChecked() if hasattr(self, "chk_enable_ring") else True,
-            "ring_width": self.sp_ring_width.value() if hasattr(self, "sp_ring_width") else 5.0,
-            "ring_spacing": self.sp_ring_spacing.value() if hasattr(self, "sp_ring_spacing") else 2.0,
-            "ring_offset": self.sp_ring_offset.value() if hasattr(self, "sp_ring_offset") else 5.0,
-            "ring_h_layer": self.cmb_ring_h_layer.currentText() if hasattr(self, "cmb_ring_h_layer") else "met5",
-            "ring_v_layer": self.cmb_ring_v_layer.currentText() if hasattr(self, "cmb_ring_v_layer") else "met4",
-            "enable_trunks": self.chk_enable_trunks.isChecked() if hasattr(self, "chk_enable_trunks") else True,
-            "trunk_layer": self.cmb_trunk_layer.currentText() if hasattr(self, "cmb_trunk_layer") else "met4",
-            "trunk_width": self.sp_trunk_width.value() if hasattr(self, "sp_trunk_width") else 3.2,
-            "targeted_bridges": self.chk_targeted_bridges.isChecked() if hasattr(self, "chk_targeted_bridges") else True,
-        }
-        tap_distance_val = self.sp_tap_distance.value() if hasattr(self, "sp_tap_distance") else 14.0
-        state = {'macros': [], 'blockages': [], 'power_domains': [], 'pins': dict(self.pins_data),
-                 'is_pad_mode': is_pad_mode,
-                 'pdn_config': pdn_cfg,
-                 'tap_distance': tap_distance_val,
-                 'die': {'w': self.sp_die_w.value(), 'h': self.sp_die_h.value(),
-                         'mt': self.sp_marg_t.value(), 'mb': self.sp_marg_b.value(),
-                         'ml': self.sp_marg_l.value(), 'mr': self.sp_marg_r.value()}}
-        valid_instances = set(self.macro_instances.keys()) if getattr(self, "macro_instances", None) else None
-        for item in self.scene.items():
-            if isinstance(item, MacroItem):
-                if valid_instances is not None and len(valid_instances) > 0:
-                    if item.inst_name not in valid_instances and not is_io_pad_cell(item.inst_name, item.name):
-                        continue
-                state['macros'].append({
-                    'name': item.name, 'inst_name': item.inst_name,
-                    'x': item.pos().x(), 'y': item.pos().y(),
-                    'orientation': item.orientation, 'halo': item.halo,
-                    'list_text': item.list_item.text() if item.list_item else None
-                })
-            elif isinstance(item, BlockageItem):
-                state['blockages'].append({
-                    'x': item.rect().x() + item.pos().x(), 'y': item.rect().y() + item.pos().y(),
-                    'w': item.rect().width(), 'h': item.rect().height(),
-                    'btype': item.btype, 'pct': item.pct
-                })
-            elif isinstance(item, RegionItem):
-                state['blockages'].append({
-                    'is_region': True,
-                    'x': item.rect().x() + item.pos().x(), 'y': item.rect().y() + item.pos().y(),
-                    'w': item.rect().width(), 'h': item.rect().height(),
-                    'module_name': item.module_name, 'is_fence': item.is_fence,
-                    'density': item.density,
-                    'halo': item.halo,
-                    'locked': item.locked,
-                    'multi_boxes': getattr(item, 'multi_boxes', [])
-                })
-            elif isinstance(item, VoltageIslandItem):
-                state['power_domains'].append({
-                    'domain_name': item.domain_name,
-                    'voltage': item.voltage,
-                    'elements': item.elements,
-                    'tapcell_type': getattr(item, 'tapcell_type', 'sky130_fd_sc_hd__tapvpwrvgnd_1'),
-                    'halo': getattr(item, 'halo', (15.0, 15.0, 15.0, 15.0)),
-                    'x': item.rect().x() + item.pos().x(),
-                    'y': item.rect().y() + item.pos().y(),
-                    'w': item.rect().width(),
-                    'h': item.rect().height()
-                })
-        import json
-        if self.undo_stack:
-            last = json.dumps(self.undo_stack[-1], sort_keys=True)
-            curr = json.dumps(state, sort_keys=True)
-            if last == curr: return
-        self.undo_stack.append(state)
-        self.redo_stack.clear()
+
+    def save_state(self):
+        if self.is_undoing or not self.floorplan_initialized:
+            return
+        self.update_live_tcl()
+        state = self._serialize_session_state()
+        if hasattr(self, "undo_stack") and hasattr(self, "undo_index"):
+            self.undo_stack = self.undo_stack[:self.undo_index + 1]
+            self.undo_stack.append(state)
+            self.undo_index = len(self.undo_stack) - 1
+        return state
         
         try:
             proj_root, base = self._get_project_context()
@@ -6895,25 +6994,23 @@ class InteractiveFloorplannerWidget(QDialog):
         self._set_live_tcl_text(tcl)
 
     def generate_floorplan_tcl(self, apply=True):
-        if not self.floorplan_initialized: return ""
-        die_w = self.die_rect.width(); die_h = self.die_rect.height()
-        core_x1 = self.core_rect.x(); core_y1 = self.core_rect.y()
-        core_x2 = core_x1 + self.core_rect.width(); core_y2 = core_y1 + self.core_rect.height()
-        
-        site_name = "unithd"
-        try:
-            from pdkmanagers.pdk.manager import SSAForge
-            pdk_name = ""
-            if hasattr(self, 'parent') and self.parent() and getattr(self.parent(), 'active_pdk', None):
-                pdk_name = self.parent().active_pdk.get('name', '')
-            elif self.project_config:
-                pdk_name = self.project_config.get('pdk', '')
-            site_name = SSAForge.get(pdk_name, "site") or "unithd"
-        except Exception:
-            pass
-
-        helper_tcl = os.path.join(os.path.dirname(__file__), "silis_fp.tcl").replace("\\", "/")
-        tcl = f'if {{[info procs create_fence] eq ""}} {{ source "{helper_tcl}" }}\n\n'
+        if not self.floorplan_initialized:
+            return ""
+        state = self._serialize_session_state()
+        explicit_pins = {}
+        for pname, pdata in (self.pins_data or {}).items():
+            if isinstance(pdata, dict) and "x" in pdata and "y" in pdata:
+                explicit_pins[pname] = (float(pdata["x"]), float(pdata["y"]))
+        from sdk.pipeline import Pipeline
+        from sdk.project import Project
+        proj = getattr(self, "sdk_project", None) or Project(os.path.dirname(self.project_config.get("project_file", "/tmp/silis_proj")) if self.project_config else "/tmp/silis_proj")
+        pipe = Pipeline(proj).load_fps_session(state)
+        tcl = pipe.render_fps_tcl(explicit_pin_coords=explicit_pins or None)
+        if hasattr(self, "tcl_editor"):
+            self.tcl_editor.setPlainText(tcl)
+        if apply and hasattr(self, "_apply_floorplan_tcl"):
+            self._apply_floorplan_tcl(tcl)
+        return tcl
 
         # Power Domain UPF Intent and Shim
         proj_root, base = self._get_project_context()
