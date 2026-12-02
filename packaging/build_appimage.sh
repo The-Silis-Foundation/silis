@@ -161,6 +161,10 @@ find "${APPDIR}/third-party" -name "node_gyp_bins" -type d -exec rm -rf {} + 2>/
 # 6b. Collect all external shared libraries (libxcb*, libxkbcommon*, libEGL*, libtcl*, libreadline*, etc.)
 echo "=== Bundling system shared libraries into AppDir/usr/lib/x86_64-linux-gnu ==="
 python3 "${REPO_DIR}/packaging/bundle_shared_libs.py" "${APPDIR}"
+mkdir -p "${APPDIR}/usr/include"
+for _hdr in /usr/include/lz4.h /usr/include/lz4frame.h /usr/include/lz4hc.h /usr/include/zlib.h /usr/include/zconf.h; do
+    [ -f "$_hdr" ] && cp -a "$_hdr" "${APPDIR}/usr/include/"
+done
 
 chmod +x "${APPDIR}/AppRun"
 

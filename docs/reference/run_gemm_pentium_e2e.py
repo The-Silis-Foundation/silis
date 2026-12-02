@@ -47,7 +47,7 @@ with silis.Pipeline(proj) as pipe:
     # STEP 1: INITIALIZE BACKEND & LINK PDK
     # --------------------------------------------------------------------------
     print("--- [STEP 1/10] Initializing OpenROAD Backend & Reading Netlist ---")
-    pipe.init()
+    pipe._init_db()
 
     # --------------------------------------------------------------------------
     # STEP 2: ENQUIRY ENGINE & 60% - 70% UTILIZATION AUTO-TUNING
@@ -120,7 +120,7 @@ with silis.Pipeline(proj) as pipe:
         {"box": [600.0, 460.0, 620.0, 1205.0],  "soft": True},
     ]
 
-    assert pipe.floorplan(
+    assert pipe.spec_floorplan(
         die_area=(0.0, 0.0, 1650.0, 1650.0),
         core_margin=20.0,
         macros=macros_config,
@@ -132,19 +132,19 @@ with silis.Pipeline(proj) as pipe:
     # STEP 4: WELLTAP & ENDCAP INSERTION
     # --------------------------------------------------------------------------
     print("\n--- [STEP 4/10] Inserting DRC Well-Tap & Endcap Boundary Cells ---")
-    assert pipe.tapcells(distance=14, endcap_cpp=1), "Step 4 (Tapcells) failed!"
+    assert pipe.spec_tapcells(distance=14, endcap_cpp=1), "Step 4 (Tapcells) failed!"
 
     # --------------------------------------------------------------------------
     # STEP 5: POWER DISTRIBUTION NETWORK (PDN) SYNTHESIS
     # --------------------------------------------------------------------------
     print("\n--- [STEP 5/10] Synthesizing VDD/VSS Power Distribution Network ---")
-    assert pipe.pdn(), "Step 5 (PDN) failed!"
+    assert pipe.spec_pdn(), "Step 5 (PDN) failed!"
 
     # --------------------------------------------------------------------------
     # STEP 6: DEDICATED SYMMETRICAL IO PIN PLACEMENT
     # --------------------------------------------------------------------------
     print("\n--- [STEP 6/10] Constraining & Placing Symmetrical Peripheral IO Pins ---")
-    assert pipe.iopins(
+    assert pipe.spec_iopins(
         hor_layers="met3",
         ver_layers="met4",
         corner_avoidance=40.0,

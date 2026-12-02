@@ -434,16 +434,13 @@ class SilisInteractiveShell:
                 if self.runner and self.runner.backend:
                     self.runner.backend.reset_backend()
                     print(f"{C_GREEN}[SUCCESS] OpenROAD backend process rebooted.{C_RESET}")
-            elif cmd == "init":
-                if self.runner:
-                    self.runner.run_step("init")
             elif cmd == "synth":
                 if self.runner:
                     self.runner.run_synthesis()
-            elif cmd == "floorplan":
+            elif cmd in ["fps", "floorplan"]:
                 if self.runner:
-                    self.runner.run_step("floorplan")
-            elif cmd in ["tapcells", "pdn", "iopins", "place", "cts", "route", "antenna", "sta", "pat", "drc", "gds"]:
+                    self.runner.run_step("fps")
+            elif cmd in ["place", "cts", "route", "antenna", "sta", "pat", "drc", "gds"]:
                 if self.runner:
                     self.runner.run_step(cmd)
             elif cmd == "all":

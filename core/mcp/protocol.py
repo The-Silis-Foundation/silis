@@ -1,0 +1,390 @@
+"""
+silis/core/mcp/protocol.py
+Pure Python stdlib MCP Streamable HTTP Server (JSON-RPC 2.0 + SSE notifications)
+and optional stdio-to-HTTP bridge for legacy stdio MCP clients.
+"""
+
+import os
+import sys
+import json
+import time
+import uuid
+import queue
+import urllib.request
+import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Dict, Optional
+import threading
+
+
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+
+class _MCPSession:
+    def __init__(self, session_id: str):
+        self.session_id = session_id
+        self.events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=256)
+        self.initialized = False
+        self.created_at = time.time()
+
+    def push_notification(self, method: str, params: Dict[str, Any]) -> None:
+        payload = {"jsonrpc": "2.0", "method": method, "params": params}
+        try:
+            self.events.put_nowait(payload)
+        except queue.Full:
+            try:
+                self.events.get_nowait()
+                self.events.put_nowait(payload)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        try:
+            self.events.put_nowait(None)
+        except Exception:
+            pass
+
+
+def _is_local_origin(value: Optional[str]) -> bool:
+    if not value:
+        return True
+    v = value.lower().strip()
+    return (
+        v.startswith("http://127.0.0.1")
+        or v.startswith("http://localhost")
+        or v.startswith("https://127.0.0.1")
+        or v.startswith("https://localhost")
+        or v.startswith("file://")
+    )
+
+
+class SilisMCPServer:
+    """
+    Threaded Streamable HTTP MCP server bound strictly to 127.0.0.1:<port>.
+    """
+
+    def __init__(
+        self,
+        context: Any,
+        port: int = 8765,
+        token: Optional[str] = None,
+        server_name: str = "silis-eda-mcp",
+        server_version: str = "2.1.0",
+    ):
+        self.context = context
+        self.host = "127.0.0.1"
+        self.port = int(port)
+        self.token = token
+        self.server_name = server_name
+        self.server_version = server_version
+        self._sessions: Dict[str, _MCPSession] = {}
+        self._sess_lock = threading.RLock()
+        self._httpd: Optional[ThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+
+        if hasattr(self.context, "set_notifier"):
+            self.context.set_notifier(self.broadcast_notification)
+
+    def broadcast_notification(self, method: str, params: Dict[str, Any]) -> None:
+        with self._sess_lock:
+            sessions = list(self._sessions.values())
+        for s in sessions:
+            s.push_notification(method, params)
+
+    def _get_or_create_session(self, sid: Optional[str]) -> _MCPSession:
+        with self._sess_lock:
+            if sid and sid in self._sessions:
+                return self._sessions[sid]
+            new_id = sid or uuid.uuid4().hex
+            s = _MCPSession(new_id)
+            self._sessions[new_id] = s
+            return s
+
+    def _dispatch_rpc(self, msg: Dict[str, Any], session: _MCPSession) -> Optional[Dict[str, Any]]:
+        rpc_id = msg.get("id")
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+
+        # JSON-RPC Notification (no id)
+        if rpc_id is None:
+            if method == "notifications/initialized":
+                session.initialized = True
+            return None
+
+        try:
+            if method == "initialize":
+                req_ver = params.get("protocolVersion") or MCP_PROTOCOL_VERSION
+                result = {
+                    "protocolVersion": req_ver,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": self.server_name,
+                        "version": self.server_version,
+                    },
+                    "instructions": (
+                        "Silis Live EDA MCP Server (Declarative FPS + Signoff). Canonical flow: "
+                        "(1) project_manage(action='create') -> sources_manage(action='add') for RTL/TB/SDC "
+                        "-> sdc_configure -> flow_run(['synth']) & wait via job_control until DONE. "
+                        "(2) inspect_hierarchy_and_netlist + enquire_core_budget. "
+                        "(3) floorplan_patch(dry_run=True -> False) -> io_configure -> power_intent -> pdn_configure -> floorplan_patch(action='inspect') "
+                        "(matching floorplanner.py & SDK Declarative FPS order; SSAForge aliases: tap1, tap2, sw1, ls_lh, ls_hl). "
+                        "(4) Execute flow_run(['fps','place','cts','route','fill','gds']), polling job_control(action='status') until DONE. "
+                        "(5) Verify via run_drc_verify + inspect_qor('signoff_gate') + get_gui_snapshot. "
+                        + ("Use execute_sdk_python (returns `stdout` and `result`) for any extra SDK call." if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") == "1" else "")
+                    ),
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                result = {"tools": self.context.list_tools()}
+            elif method == "tools/call":
+                tname = params.get("name", "")
+                targs = params.get("arguments") or {}
+                result = self.context.call_tool(tname, targs)
+            elif method == "resources/list":
+                result = {"resources": self.context.list_resources()}
+            elif method == "resources/read":
+                uri = params.get("uri", "")
+                result = {"contents": [self.context.read_resource(uri)]}
+            elif method == "prompts/list":
+                result = {"prompts": self.context.list_prompts()}
+            elif method == "prompts/get":
+                pname = params.get("name", "")
+                pargs = params.get("arguments") or {}
+                result = self.context.get_prompt(pname, pargs)
+            else:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+        except KeyError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {"code": -32602, "message": str(exc)},
+            }
+        except Exception as exc:
+            from .jobs import decode_eda_error
+            return {
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}", "data": decode_eda_error(str(exc))},
+            }
+
+    def start(self) -> int:
+        mcp_srv = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _check_security(self) -> bool:
+                origin = self.headers.get("Origin")
+                if origin and not _is_local_origin(origin):
+                    self.send_error(403, "Forbidden cross-origin request")
+                    return False
+                if mcp_srv.token:
+                    auth = self.headers.get("Authorization", "")
+                    if auth != f"Bearer {mcp_srv.token}":
+                        self.send_error(401, "Unauthorized")
+                        return False
+                return True
+
+            def _send_json(self, code: int, body: Any, headers: Optional[Dict[str, str]] = None) -> None:
+                raw = json.dumps(body, default=str).encode("utf-8") if body is not None else b""
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                if headers:
+                    for k, v in headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                if raw:
+                    self.wfile.write(raw)
+
+            def do_OPTIONS(self) -> None:
+                self.send_response(204)
+                self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if not self._check_security():
+                    return
+                if self.path == "/health":
+                    self._send_json(200, {"status": "ok", "server": mcp_srv.server_name, "port": mcp_srv.port})
+                    return
+                if not self.path.startswith("/mcp"):
+                    self.send_error(404, "Not Found")
+                    return
+
+                sid = self.headers.get("Mcp-Session-Id")
+                session = mcp_srv._get_or_create_session(sid)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Mcp-Session-Id", session.session_id)
+                self.end_headers()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            evt = session.events.get(timeout=15.0)
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            continue
+                        if evt is None:
+                            break
+                        data = f"event: message\ndata: {json.dumps(evt, default=str)}\n\n".encode("utf-8")
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                except Exception:
+                    pass
+
+            def do_DELETE(self) -> None:
+                if not self._check_security():
+                    return
+                sid = self.headers.get("Mcp-Session-Id")
+                if sid:
+                    with mcp_srv._sess_lock:
+                        sess = mcp_srv._sessions.pop(sid, None)
+                    if sess:
+                        sess.close()
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if not self._check_security():
+                    return
+                if not self.path.startswith("/mcp"):
+                    self.send_error(404, "Not Found")
+                    return
+
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception as exc:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+                    return
+
+                sid = self.headers.get("Mcp-Session-Id")
+                session = mcp_srv._get_or_create_session(sid)
+                resp_headers = {"Mcp-Session-Id": session.session_id}
+
+                if isinstance(payload, list):
+                    responses = []
+                    for item in payload:
+                        if isinstance(item, dict):
+                            r = mcp_srv._dispatch_rpc(item, session)
+                            if r is not None:
+                                responses.append(r)
+                    if not responses:
+                        self.send_response(202)
+                        for k, v in resp_headers.items():
+                            self.send_header(k, v)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(200, responses, headers=resp_headers)
+                elif isinstance(payload, dict):
+                    r = mcp_srv._dispatch_rpc(payload, session)
+                    if r is None:
+                        self.send_response(202)
+                        for k, v in resp_headers.items():
+                            self.send_header(k, v)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self._send_json(200, r, headers=resp_headers)
+                else:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+
+        class _ReusableHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._httpd = _ReusableHTTPServer((self.host, self.port), Handler)
+        self.port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, name=f"silis_mcp_{self.port}", daemon=True)
+        self._thread.start()
+        return self.port
+
+    def stop(self) -> None:
+        with self._sess_lock:
+            for s in self._sessions.values():
+                s.close()
+            self._sessions.clear()
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            except Exception:
+                pass
+            self._httpd = None
+
+
+def start_mcp_server(context: Any, port: int = 8765, token: Optional[str] = None) -> SilisMCPServer:
+    """Starts SilisMCPServer on 127.0.0.1:<port> and returns the running instance."""
+    srv = SilisMCPServer(context=context, port=port, token=token)
+    srv.start()
+    return srv
+
+
+def run_stdio_bridge(target_url: str, token: Optional[str] = None) -> int:
+    """
+    Lightweight stdio-to-HTTP MCP relay reading line-delimited JSON-RPC from stdin
+    and forwarding to a live `silis -mcp -p <port>` endpoint.
+    """
+    url = target_url.rstrip("/")
+    if not url.endswith("/mcp"):
+        url = url + "/mcp"
+    session_id: Optional[str] = None
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if session_id:
+            headers["Mcp-Session-Id"] = session_id
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(url, data=line.encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                if resp.headers.get("Mcp-Session-Id"):
+                    session_id = resp.headers.get("Mcp-Session-Id")
+                body = resp.read().decode("utf-8").strip()
+                if body:
+                    sys.stdout.write(body + "\n")
+                    sys.stdout.flush()
+        except urllib.error.HTTPError as he:
+            err_body = he.read().decode("utf-8", errors="replace")
+            if err_body:
+                sys.stdout.write(err_body + "\n")
+                sys.stdout.flush()
+        except Exception as exc:
+            try:
+                req_obj = json.loads(line)
+                rid = req_obj.get("id")
+            except Exception:
+                rid = None
+            if rid is not None:
+                err_resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}}
+                sys.stdout.write(json.dumps(err_resp) + "\n")
+                sys.stdout.flush()
+    return 0

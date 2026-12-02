@@ -6,10 +6,10 @@ Floorplanning defines the boundary between RTL design and physical silicon. Sili
 
 ## 1. Automated Macro Placer Engines
 
-When invoking `pipe.floorplan(auto_macro_placer=...)`, Silis supports three distinct algorithmic methodologies:
+When invoking `pipe.spec_floorplan(auto_macro_placer=...)`, Silis supports three distinct algorithmic methodologies:
 
 ```python
-pipe.floorplan(
+pipe.spec_floorplan(
     die_area=[0, 0, 1400, 1400],
     core_margin=20.0,
     auto_macro_placer="peripheral"  # "peripheral" | "hierarchical" | "openroad"
@@ -111,7 +111,7 @@ pipe.spec_floorplan(
 )
 
 # 2. Stage peripheral pad ring
-pipe.spec_iopins(mode="padring")
+pipe.spec_iopins(mode="chip")
 
 # 3. Stage PDN mesh & tapcells
 pipe.spec_pdn(enable_ring=True, enable_trunks=True, trunk_width=3.2)
@@ -128,7 +128,7 @@ pipe.run_fps()
   $$W_{\text{channel}} \ge 2 \times \text{Halo} + W_{\text{routing\_tracks}} \ge 35.0\,\mu\text{m}$$
 
 ### 5.2 Peripheral I/O Pad Ring Architecture
-When `spec_iopins(mode="padring")` is staged:
+When `spec_iopins(mode="chip")` is staged:
 - Corner cells (`sky130_ef_io__corner_pad`) are placed at all 4 die corners with exact rotation.
 - Core clamp pads (`vccd_lvc_clamped_pad`, `vssd_lvc_clamped_pad`) and I/O clamp pads (`vddio_hvc_clamped_pad`, `vssio_hvc_clamped_pad`) are placed across the 4 perimeter edges.
 - Primary I/O signals map to `sky130_ef_io__gpiov2_pad_wrapped`, exposing bond pads on `met5`.

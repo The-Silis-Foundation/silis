@@ -3360,7 +3360,7 @@ class InteractiveFloorplannerWidget(QDialog):
 
         w = self.die_rect.width()
         h = self.die_rect.height()
-        is_pad = (hasattr(self, "rb_chip") and self.rb_chip.isChecked()) or getattr(self, "pad_strategy", "") in ("single", "staggered")
+        is_pad = (hasattr(self, "rb_chip") and self.rb_chip.isChecked()) or bool(getattr(self, "pad_ring_enabled", False))
         pin_w = 80.0 if is_pad else 4.0
         pin_h = 80.0 if is_pad else 4.0
 
@@ -4541,6 +4541,32 @@ class InteractiveFloorplannerWidget(QDialog):
         except Exception as e:
             print("Floorplanner: Error parsing LEF sizes:", e)
             
+        # If macro_instances is still empty (no *_sizes.json yet), parse netlist/RTL for all instantiations
+        if not getattr(self, 'macro_instances', None) and requested_macros:
+            self.macro_instances = {}
+            cand_files = []
+            nl = self._find_design_netlist() if hasattr(self, '_find_design_netlist') else None
+            if nl and os.path.isfile(nl):
+                cand_files.append(nl)
+            if cfg:
+                for rf in cfg.get('rtl_files', []) or []:
+                    if rf and os.path.isfile(rf) and rf not in cand_files:
+                        cand_files.append(rf)
+            import re as _re
+            for cf in cand_files:
+                try:
+                    with open(cf, 'r', errors='ignore') as f:
+                        txt = f.read()
+                    for m_name in requested_macros:
+                        if is_io_pad_cell("", m_name):
+                            continue
+                        for m in _re.finditer(rf'\b{_re.escape(m_name)}\b(?:\s*#\s*\([^)]*\))?\s+([A-Za-z_][A-Za-z0-9_$]*)\s*\(', txt):
+                            inst_n = m.group(1)
+                            if inst_n not in self.macro_instances:
+                                self.macro_instances[inst_n] = m_name
+                except Exception:
+                    pass
+
         # Add to list widget the actual instances or requested macros (excluding IO pads)
         if hasattr(self, 'macro_instances') and self.macro_instances:
             for inst_name, master_name in self.macro_instances.items():
@@ -5700,12 +5726,20 @@ class InteractiveFloorplannerWidget(QDialog):
             placed = []
 
         if placed:
+            used_coords = set()
             for pm in placed:
+                px, py = float(pm['x']), float(pm['y'])
+                while (round(px, 2), round(py, 2)) in used_coords:
+                    py += float(pm.get('h', 100.0)) + 30.0
+                    if py + float(pm.get('h', 100.0)) > self.core_rect.bottom():
+                        py = self.core_rect.y() + 20.0
+                        px += float(pm.get('w', 100.0)) + 30.0
+                used_coords.add((round(px, 2), round(py, 2)))
                 m_item = MacroItem(pm['name'], pm['w'], pm['h'], self.core_rect, self)
                 m_item.set_inst_name(pm['inst_name'])
                 m_item.set_orientation(pm.get('orientation', 'R0'))
                 m_item.update_halo(*pm.get('halo', [10, 10, 10, 10]))
-                m_item.setPos(pm['x'], pm['y'])
+                m_item.setPos(px, py)
                 self.scene.addItem(m_item)
         else:
             # Fallback simple ribbon placement inside core
@@ -5732,7 +5766,7 @@ class InteractiveFloorplannerWidget(QDialog):
         # Guard: check if this instance is already placed on canvas
         for item in self.scene.items():
             if isinstance(item, MacroItem):
-                if (inst_name and item.inst_name == inst_name) or (not inst_name and item.name == name):
+                if inst_name and item.inst_name == inst_name:
                     item.setPos(x, y)
                     self.save_state()
                     return
@@ -7721,217 +7755,99 @@ class InteractiveFloorplannerWidget(QDialog):
         return tcl
 
 
-def compute_peripheral_macro_placement(macros, die_w=1400.0, die_h=1400.0, margins=(20.0, 20.0, 20.0, 20.0), macro_sizes=None, existing_obstacles=None):
-    """
-    Computes strict non-overlapping peripheral macro placement for all macros.
-    Places macros sequentially along periphery boundaries (Bottom, Right, Top, Left)
-    with guaranteed channel clearances, halo margins, and zero overlaps.
-    """
-    if isinstance(margins, (int, float)):
-        ml = mr = mb = mt = float(margins)
-    elif len(margins) == 4:
-        ml, mr, mb, mt = margins
-    else:
-        ml = mr = mb = mt = 20.0
-        
-    min_margin = min(ml, mr, mb, mt)
-    is_full_chip = (die_w >= 1200.0 and die_h >= 1200.0 and min_margin < 200.0)
-    pad = 250.0 if is_full_chip else 20.0
-    corner_w, corner_h = 200.0, 204.0
-    corners = [
-        (0.0, 0.0, corner_w, corner_h),
-        (die_w - corner_w, 0.0, die_w, corner_h),
-        (0.0, die_h - corner_h, corner_w, die_h),
-        (die_w - corner_w, die_h - corner_h, die_w, die_h),
-    ]
-    macro_sizes = macro_sizes or {}
-
-    core_x1 = ml
-    core_y1 = mb
-    core_x2 = die_w - mr
-    core_y2 = die_h - mt
-
-    # Placed bounding boxes list for overlap checking: [(x1, y1, x2, y2)]
-    placed_boxes = []
-    if existing_obstacles:
-        for obs in existing_obstacles:
-            if hasattr(obs, 'x') and hasattr(obs, 'width'):
-                placed_boxes.append((obs.x(), obs.y(), obs.x() + obs.width(), obs.y() + obs.height()))
-            elif len(obs) == 4:
-                placed_boxes.append(tuple(obs))
-
-    placed = []
-
-    def _collides(bx1, by1, bx2, by2):
-        for ox1, oy1, ox2, oy2 in placed_boxes:
-            if not (bx2 <= ox1 or bx1 >= ox2 or by2 <= oy1 or by1 >= oy2):
-                return True
-        if not is_full_chip:
-            for cx1_c, cy1_c, cx2_c, cy2_c in corners:
-                if not (bx2 <= cx1_c or bx1 >= cx2_c or by2 <= cy1_c or by1 >= cy2_c):
-                    return True
-        return False
-
-    # Candidate perimeter slots
-    for i, m in enumerate(macros):
-        inst = m.get('inst_name') or m.get('inst')
-        cell = m.get('master_name') or m.get('name') or m.get('cell') or ''
-        def_w, def_h = macro_sizes.get(cell, (479.78, 397.5))
-        w = m.get('w', def_w)
-        h = m.get('h', def_h)
-        orient = m.get('orient') or m.get('orientation', 'R0')
-        halo = m.get('halo', [10, 10, 10, 10])
-        hl, hr, hb, ht = halo[0], halo[1], halo[2], halo[3]
-
-        swapped = ["R90", "R270", "MX90", "MY90", "MXR90", "MYR90"]
-        eff_w = h if orient in swapped else w
-        eff_h = w if orient in swapped else h
-
-        total_w = eff_w + hl + hr
-        total_h = eff_h + hb + ht
-
-        # 4 Priority corners first:
-        bl_x = max(core_x1 + pad + hl, corner_w + hl + 10.0 if not is_full_chip else 0.0)
-        bl_y = max(core_y1 + pad + hb, corner_h + hb + 10.0 if not is_full_chip else 0.0)
-        br_x = min(core_x2 - pad - eff_w - hr, die_w - corner_w - eff_w - hr - 10.0 if not is_full_chip else die_w)
-        br_y = bl_y
-        tl_x = bl_x
-        tl_y = min(core_y2 - pad - eff_h - ht, die_h - corner_h - eff_h - ht - 10.0 if not is_full_chip else die_h)
-        tr_x = br_x
-        tr_y = tl_y
-
-        candidate_coords = [
-            (bl_x, bl_y),
-            (br_x, br_y),
-            (tl_x, tl_y),
-            (tr_x, tr_y),
-        ]
-
-        assigned_x = None
-        assigned_y = None
-
-        if i < len(candidate_coords):
-            cx, cy = candidate_coords[i]
-            bx1 = cx - hl
-            by1 = cy - hb
-            bx2 = cx + eff_w + hr
-            by2 = cy + eff_h + ht
-            if bx1 >= core_x1 and by1 >= core_y1 and bx2 <= core_x2 and by2 <= core_y2 and not _collides(bx1, by1, bx2, by2):
-                assigned_x, assigned_y = cx, cy
-
-        # If priority slot was taken or collided, find perimeter clearance along core edges
-        if assigned_x is None:
-            # 1. Try bottom edge running left-to-right
-            step_x = core_x1 + pad + hl
-            while step_x + eff_w + hr <= core_x2 - pad:
-                bx1 = step_x - hl
-                by1 = core_y1 + pad
-                bx2 = step_x + eff_w + hr
-                by2 = core_y1 + pad + total_h
-                if not _collides(bx1, by1, bx2, by2):
-                    assigned_x = step_x
-                    assigned_y = core_y1 + pad + hb
-                    break
-                step_x += 20.0
-
-        if assigned_x is None:
-            # 2. Try top edge running left-to-right
-            step_x = core_x1 + pad + hl
-            while step_x + eff_w + hr <= core_x2 - pad:
-                bx1 = step_x - hl
-                by1 = core_y2 - pad - total_h
-                bx2 = step_x + eff_w + hr
-                by2 = core_y2 - pad
-                if not _collides(bx1, by1, bx2, by2):
-                    assigned_x = step_x
-                    assigned_y = core_y2 - pad - eff_h - ht
-                    break
-                step_x += 20.0
-
-        if assigned_x is None:
-            # 3. Try left edge running bottom-to-top
-            step_y = core_y1 + pad + hb
-            while step_y + eff_h + ht <= core_y2 - pad:
-                bx1 = core_x1 + pad
-                by1 = step_y - hb
-                bx2 = core_x1 + pad + total_w
-                by2 = step_y + eff_h + ht
-                if not _collides(bx1, by1, bx2, by2):
-                    assigned_x = core_x1 + pad + hl
-                    assigned_y = step_y
-                    break
-                step_y += 20.0
-
-        if assigned_x is None:
-            # 4. Try right edge running bottom-to-top
-            step_y = core_y1 + pad + hb
-            while step_y + eff_h + ht <= core_y2 - pad:
-                bx1 = core_x2 - pad - total_w
-                by1 = step_y - hb
-                bx2 = core_x2 - pad
-                by2 = step_y + eff_h + ht
-                if not _collides(bx1, by1, bx2, by2):
-                    assigned_x = core_x2 - pad - eff_w - hr
-                    assigned_y = step_y
-                    break
-                step_y += 20.0
-
-        # Fallback grid slot if all edges packed
-        if assigned_x is None:
-            step_w = total_w + 20.0
-            step_h = total_h + 20.0
-            gx = core_x1 + pad + hl
-            found = False
-            while gx + eff_w + hr <= core_x2 - pad:
-                gy = core_y1 + pad + hb
-                while gy + eff_h + ht <= core_y2 - pad:
-                    bx1 = gx - hl
-                    by1 = gy - hb
-                    bx2 = gx + eff_w + hr
-                    by2 = gy + eff_h + ht
-                    if not _collides(bx1, by1, bx2, by2):
-                        assigned_x = gx
-                        assigned_y = gy
-                        found = True
-                        break
-                    gy += step_h
-                if found:
-                    break
-                gx += step_w
-
-            if assigned_x is None:
-                raise ValueError(f"Placement capacity overflow: macro '{inst}' cannot fit in core cavity without overlap")
-
-        assigned_x = round(round(assigned_x / 0.005) * 0.005, 3)
-        assigned_y = round(round(assigned_y / 2.72) * 2.72, 3)
-
-        placed_boxes.append((
-            assigned_x - hl,
-            assigned_y - hb,
-            assigned_x + eff_w + hr,
-            assigned_y + eff_h + ht
-        ))
-
-        placed.append({
-            'name': cell,
-            'inst_name': inst,
-            'x': assigned_x,
-            'y': assigned_y,
-            'orientation': orient,
-            'halo': halo,
-            'w': w,
-            'h': h,
-            'list_text': f"[{inst}] ({cell})"
-        })
-
+def compute_peripheral_macro_placement(macros, die_w=1400.0, die_h=1400.0, margins=(20.0, 20.0, 20.0, 20.0), macro_sizes=None, existing_obstacles=None, is_pad_mode=False):
+    from silis.core.backendflow.floorplanner.solvers import compute_peripheral_macro_placement as _solve_macros
+    placed = _solve_macros(macros, die_w=die_w, die_h=die_h, margins=margins, macro_sizes=macro_sizes, is_pad_mode=is_pad_mode, existing_obstacles=existing_obstacles)
     return die_w, die_h, placed
 
-
-def generate_floorplan_tcl_from_data(die_area, core_margin, macros=None, regions=None, blockages=None, pdk_name=None, site=None):
+def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, regions=None, blockages=None, pdk_name=None, site=None, strict=False):
     """
     Headless & programmatic ASIC floorplan TCL generator.
     Produces identical clean TCL to InteractiveFloorplannerWidget.
+    Accepts either a full state dict as first arg or legacy (die_area, core_margin, ...).
     """
+    if isinstance(die_area, dict):
+        st = die_area
+        proj_root = str(st.get("proj_root", ".")).replace("\\", "/")
+        top_mod = str(st.get("top_module", "top"))
+        da = st.get("die_area") or [0.0, 0.0, 1400.0, 1400.0]
+        ca = st.get("core_area") or [20.0, 20.0, 1380.0, 1380.0]
+        site_name = st.get("site") or "unithd"
+        pdk_top = st.get("pdn_top_layer", "met4")
+        pdk_bot = st.get("pdn_bot_layer", "met1")
+        pdomains = st.get("power_domains") or []
+        pdn_cfg = st.get("pdn_config") or {}
+        enable_ring = pdn_cfg.get("enable_ring", True) if pdn_cfg.get("enable_ring") is not None else True
+        ring_w = pdn_cfg.get("ring_width") or 5.0
+        ring_s = pdn_cfg.get("ring_spacing") or 2.0
+        ring_off = pdn_cfg.get("ring_offset") or 5.0
+        ring_h = pdn_cfg.get("ring_h_layer") or "met5"
+        ring_v = pdn_cfg.get("ring_v_layer") or "met4"
+        lines = [
+            "# ===================================================================",
+            "# SILIS AUTO-SYNTHESIZED UNIFIED FLOORPLAN (FPS ARCHITECTURE)",
+            "# ===================================================================",
+            f'if {{[file exists "{proj_root}/power/{top_mod}.upf"]}} {{ source "{proj_root}/power/{top_mod}.upf" }}',
+            f'if {{[file exists "{proj_root}/power/domain_areas.tcl"]}} {{ source "{proj_root}/power/domain_areas.tcl" }}',
+            f'initialize_floorplan -die_area "{da[0]} {da[1]} {da[2]} {da[3]}" -core_area "{ca[0]} {ca[1]} {ca[2]} {ca[3]}" -site {site_name}',
+            "make_tracks",
+            f'set _pdn_bot "{pdk_bot}"',
+            f'set _pdn_top "{pdk_top}"',
+        ]
+        switched = [p for p in pdomains if (p.get("name") if isinstance(p, dict) else getattr(p, "name", "")) not in ("", "PD_TOP")]
+        for pd in switched:
+            pname = pd.get("name") if isinstance(pd, dict) else getattr(pd, "name", "")
+            d_pwr = f"VDD_{pname}"
+            elems = (pd.get("elements") if isinstance(pd, dict) else getattr(pd, "elements", None)) or [pname]
+            for el in elems:
+                lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*{el}.*}} -pin_pattern {{^VPWR$|^VDD$}} -power')
+        lines.extend([
+            'add_global_connection -net {VDD} -pin_pattern {^VPWR$|^VDD$|^vccd1$} -power',
+            'add_global_connection -net {VSS} -pin_pattern {^VGND$|^VSS$|^vssd1$} -ground',
+        ])
+        has_gated = any(
+            (p.get("power_switches") or p.get("gated") or p.get("power_switch_master")) if isinstance(p, dict)
+            else (getattr(p, "gated", False) or getattr(p, "power_switch_master", None) is not None)
+            for p in switched
+        )
+        if has_gated:
+            lines.append('add_global_connection -net {VDD} -power -pin_pattern {^VDDG$}')
+            lines.append('catch { define_power_switch_cell -name POWER_SWITCH -control SLEEP -acknowledge SLEEP_OUT -power_switchable VPWR -power VDDG -ground VGND }')
+        lines.extend([
+            "global_connect",
+            "set_voltage_domain -name {Core} -power {VDD} -ground {VSS}",
+            "define_pdn_grid -name {grid_top} -voltage_domains {Core}",
+        ])
+        if enable_ring:
+            lines.append(f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v} {ring_h}" -widths {{{ring_w} {ring_w}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}}')
+        lines.extend([
+            'add_pdn_stripe -grid {grid_top} -layer $_pdn_bot -width {0.48} -followpins',
+            'add_pdn_stripe -grid {grid_top} -layer $_pdn_top -width {1.6} -pitch {27.2} -offset {13.6} -extend_to_core_ring',
+            'add_pdn_connect -grid {grid_top} -layers "$_pdn_bot $_pdn_top"',
+            f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v} {ring_h}"',
+        ])
+        for pd in switched:
+            pname = pd.get("name") if isinstance(pd, dict) else getattr(pd, "name", "")
+            d_pwr = f"VDD_{pname}"
+            gname = f"grid_{pname.lower()}"
+            is_g = bool((pd.get("power_switches") or pd.get("gated") or pd.get("power_switch_master")) if isinstance(pd, dict) else (getattr(pd, "gated", False) or getattr(pd, "power_switch_master", None) is not None))
+            pwr_opt = " -power_control_network DAISY" if is_g else ""
+            lines.extend([
+                f'set_voltage_domain -name {{{pname}}} -power {{{d_pwr}}} -ground {{VSS}} -region {{{pname}}}',
+                f'define_pdn_grid -name {{{gname}}} -voltage_domains {{{pname}}}{pwr_opt}',
+                f'add_pdn_ring -grid {{{gname}}} -layers "{ring_v} {ring_h}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
+                f'add_pdn_stripe -grid {{{gname}}} -layer $_pdn_bot -width {{0.48}} -followpins',
+                f'add_pdn_stripe -grid {{{gname}}} -layer $_pdn_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} -extend_to_core_ring',
+                f'add_pdn_connect -grid {{{gname}}} -layers "$_pdn_bot $_pdn_top"',
+                f'add_pdn_connect -grid {{{gname}}} -layers "{ring_v} {ring_h}"',
+            ])
+        lines.extend([
+            "pdngen",
+            f'write_def "{proj_root}/results/temp.def"',
+            f'write_def "{proj_root}/results/{top_mod}_floorplan.def"',
+        ])
+        return "\n".join(lines) + "\n"
+
     if isinstance(die_area, str):
         die_area = [float(x) for x in die_area.replace('"', '').replace(',', ' ').split()]
     else:
@@ -7998,8 +7914,8 @@ def generate_floorplan_tcl_from_data(die_area, core_margin, macros=None, regions
     if macros:
         tcl += "# === MACRO PLACEMENT ===\n"
         for m in macros:
-            inst = m.get("inst") or m.get("name")
-            cell = m.get("cell", "")
+            inst = m.get("inst") or m.get("inst_name") or m.get("name")
+            cell = m.get("cell") or m.get("master") or (m.get("name") if m.get("inst_name") and m.get("name") != inst else "")
             loc = m.get("loc") or m.get("pos") or m.get("origin")
             if not loc and "x" in m and "y" in m:
                 loc = [m["x"], m["y"]]

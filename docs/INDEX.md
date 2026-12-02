@@ -50,7 +50,7 @@ pipe = silis.Pipeline("sram_soc_system", pdk="sky130")
 pipe.sdc.clock("clk", period=10.0, uncertainty=0.2).inputs(2.0, "rst_n").outputs(1.5, "data*")
 
 # 3. Floorplan with Auto Macro Placer & Fences
-pipe.floorplan(
+pipe.spec_floorplan(
     die_area=[0, 0, 1400, 1400],
     core_margin=20.0,
     auto_macro_placer="peripheral",

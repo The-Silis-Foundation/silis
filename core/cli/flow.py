@@ -171,15 +171,21 @@ class HeadlessASICRunner:
         self.ide.cwd = self.proj_dir
         self.ide.current_file = os.path.join(self.proj_dir, "source", f"{self.config['top_module']}.v")
 
-        # Connect Backend stdout to terminal
+        # Connect Backend stdout & stderr to terminal and step error buffers
+        self._step_logs = []
+        self._step_errors = []
         self.backend = self.ide.backend_widget
         self.backend.read_stdout = self._streaming_read_stdout
         if self.backend.proc:
             try:
                 self.backend.proc.readyReadStandardOutput.disconnect()
-            except:
+            except Exception:
                 pass
             self.backend.proc.readyReadStandardOutput.connect(self._streaming_read_stdout)
+            try:
+                self.backend.proc.readyReadStandardError.connect(self._streaming_read_stderr)
+            except Exception:
+                pass
 
         # Load PDK (prefer configurations with full GDS/Tech defined from pdk_master.json)
         pdk_name = self.config.get("pdk", "sky130")
@@ -230,25 +236,51 @@ class HeadlessASICRunner:
         except Exception:
             pass
 
+    def _capture_output_chunk(self, data: str):
+        if not data:
+            return
+        print(data, end='', flush=True)
+        self.backend.term_log.append(data.strip())
+        lines = data.splitlines()
+        self._step_logs.extend(lines)
+        if len(self._step_logs) > 200:
+            self._step_logs = self._step_logs[-200:]
+
+        if hasattr(self, "_step_raw_log") and self._step_raw_log is not None:
+            self._step_raw_log.append(data)
+
+        error_pattern = re.compile(
+            r'(^\[ERROR\s+(?!PDN-0179\b)[\w-]+(?:-\d+)?\]|^\[ERROR\b(?!.*PDN-0179)|^Error:\b|'
+            r'^\[SILIS ERR\]|^\[ERR\]|SILIS_PADRING_OVERFLOW|Segmentation fault|\bABORT\b|'
+            r'^(?:invalid command name|can\'t read|wrong # args|couldn\'t (?:open|read)|missing operand|syntax error in expression)\b|'
+            r'\[ERROR\s+(?:ORD|DRT|GPL|DPL|PPL|PAD|PDN|IFP|CTS|RSZ|UPF)-\d+\]|^(?:ORD|DRT|GPL|DPL|PPL|PAD|PDN|IFP|CTS|RSZ|UPF)-\d+\b)',
+            re.MULTILINE,
+        )
+        if error_pattern.search(data):
+            self._had_error = True
+            for i, ln in enumerate(lines):
+                if error_pattern.search(ln):
+                    ctx = lines[i:min(len(lines), i + 3)]
+                    for c in ctx:
+                        cs = c.strip()
+                        if cs and not cs.startswith(("[INFO", "[WARNING")) and cs not in self._step_errors:
+                            self._step_errors.append(cs)
+
+    def _streaming_read_stderr(self):
+        try:
+            if not self.backend.proc:
+                return
+            data = self.backend.proc.readAllStandardError().data().decode("utf-8", errors="replace")
+            self._capture_output_chunk(data)
+        except Exception:
+            pass
+
     def _streaming_read_stdout(self):
         try:
             if not self.backend.proc:
                 return
             data = self.backend.proc.readAllStandardOutput().data().decode("utf-8", errors="replace")
-            if data:
-                print(data, end='', flush=True)
-            self.backend.term_log.append(data.strip())
-            
-            # Detect fatal error patterns in stdout (excluding non-fatal repair warnings like PDN-0179)
-            error_pattern = re.compile(
-                r'(^\[ERROR\s+(?!PDN-0179\b)[\w-]+(?:-\d+)?\]|^\[ERROR\b(?!.*PDN-0179)|^Error:\b|'
-                r'^\[SILIS ERR\]|^\[ERR\]|'
-                r'^(?:invalid command name|can\'t read|wrong # args|couldn\'t (?:open|read)|missing operand|syntax error in expression)\b|'
-                r'\[ERROR\s+(?:ORD|DRT|GPL|DPL|PPL|PAD|PDN|IFP|CTS|RSZ|UPF)-\d+\]|^(?:ORD|DRT|GPL|DPL|PPL|PAD|PDN|IFP|CTS|RSZ|UPF)-\d+\b)',
-                re.MULTILINE,
-            )
-            if error_pattern.search(data):
-                self._had_error = True
+            self._capture_output_chunk(data)
 
             marker = getattr(self, "_current_step_marker", None)
             if marker and marker in data:
@@ -596,6 +628,8 @@ if {[info commands gds] eq ""} {
                 upf_resume_cmd = f"""if {{[file exists "{shim_path}"]}} {{ source "{shim_path}" }}
 if {{[file exists "{upf_file}"]}} {{ read_upf -file "{upf_file}" }}
 """
+            dom_areas_tcl = os.path.join(root, "results", "domain_areas.tcl").replace("\\", "/")
+            dom_areas_cmd = f'if {{[file exists "{dom_areas_tcl}"]}} {{ catch {{ source "{dom_areas_tcl}" }} }}\n' if os.path.isfile(dom_areas_tcl) else ""
             tcl = f"""set_thread_count [exec nproc]
 read_lef "{self.ide.active_pdk['tlef']}"
 read_lef "{self.ide.active_pdk['lef']}"
@@ -603,7 +637,7 @@ read_lef "{self.ide.active_pdk['lef']}"
 make_fake_io_site -name IO_CSITE -width 200 -height 204
 read_def "{def_path}"
 read_sdc "{sdc_path}"
-{upf_resume_cmd}
+{upf_resume_cmd}{dom_areas_cmd}
 """
             self.execute_tcl(tcl, "resume_init")
             self._design_loaded = True
@@ -863,6 +897,9 @@ close $fp
         return True
 
     def run_step(self, step_name, tcl_arg=None):
+        self._step_logs = []
+        self._step_errors = []
+        self._step_raw_log = []
         print("\n" + "=" * 65)
         print(f" [ASIC BACKEND] Step: {step_name}")
         print("=" * 65)
@@ -884,7 +921,16 @@ close $fp
                 return False
 
         if tcl_arg is not None:
-            return self.execute_tcl(tcl_arg, step_name)
+            ok = self.execute_tcl(tcl_arg, step_name)
+            self._streaming_read_stdout()
+            self._streaming_read_stderr()
+            try:
+                os.makedirs(reports_dir, exist_ok=True)
+                with open(os.path.join(reports_dir, f"{step_name}.log"), "w", encoding="utf-8") as _lf:
+                    _lf.write("".join(self._step_raw_log))
+            except Exception:
+                pass
+            return ok
 
         gui_step_map = {
             "tapcells": "Tapcells",

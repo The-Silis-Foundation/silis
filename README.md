@@ -307,7 +307,7 @@ pipe.sdc.clock("clk", period=10.0, uncertainty=0.2) \
         .outputs(delay=1.5, port="data*")
 
 # 4. Floorplan with Auto Macro Placer & Voltage Fences
-pipe.floorplan(
+pipe.spec_floorplan(
     die_area=[0, 0, 1400, 1400],
     core_margin=20.0,
     auto_macro_placer="peripheral",
@@ -343,7 +343,7 @@ chip.set("option", "pdk", "skywater130")
 
 # 2. Handoff to Silis for interactive floorplanning & UPF power intent
 pipe = silis.from_sc(chip)
-pipe.floorplan(die_area=[0, 0, 1000, 1000], core_margin=15.0)
+pipe.spec_floorplan(die_area=[0, 0, 1000, 1000], core_margin=15.0)
 
 # 3. Hand back to SiliconCompiler for downstream compilation
 chip = silis.to_sc(pipe)

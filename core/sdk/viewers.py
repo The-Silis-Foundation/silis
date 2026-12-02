@@ -409,23 +409,31 @@ def view_gds3d(
     title: Optional[str] = None,
     show: bool = True,
     detach: Optional[bool] = None,
+    fallback_def: Optional[str] = None,
 ) -> Any:
     """
     Opens a standalone QMainWindow showing the hardware-accelerated native 3D GDSII viewer.
     """
     _ensure_desktop_env()
+    proj_fallback_def = ""
     if gds_path is None:
         from .project import Project
         proj = Project()
-        resolved = proj.get_gds() or proj.get_def()
+        proj_def = proj.get_def() if hasattr(proj, "get_def") else None
+        resolved = proj.get_gds() or proj_def
         if not resolved or not os.path.isfile(resolved):
             raise FileNotFoundError("Could not find GDS or DEF layout file in active project.")
         abs_gds = os.path.abspath(resolved)
+        if proj_def and os.path.isfile(proj_def) and os.path.abspath(proj_def) != abs_gds:
+            proj_fallback_def = os.path.abspath(proj_def)
     elif hasattr(gds_path, "get_gds"):
-        resolved = gds_path.get_gds() or (gds_path.get_def() if hasattr(gds_path, "get_def") else None)
+        proj_def = gds_path.get_def() if hasattr(gds_path, "get_def") else None
+        resolved = gds_path.get_gds() or proj_def
         if not resolved or not os.path.isfile(resolved):
             raise FileNotFoundError("Could not find GDS or DEF layout file in Project object.")
         abs_gds = os.path.abspath(resolved)
+        if proj_def and os.path.isfile(proj_def) and os.path.abspath(proj_def) != abs_gds:
+            proj_fallback_def = os.path.abspath(proj_def)
     else:
         cand_path = os.path.abspath(str(gds_path))
         if os.path.isfile(cand_path) and cand_path.endswith(".silisproj"):
@@ -433,17 +441,23 @@ def view_gds3d(
         if os.path.isdir(cand_path):
             from .project import Project
             proj_cand = Project(cand_path)
-            resolved_gds = proj_cand.get_gds() or proj_cand.get_def()
+            proj_def = proj_cand.get_def() if hasattr(proj_cand, "get_def") else None
+            resolved_gds = proj_cand.get_gds() or proj_def
             if not resolved_gds or not os.path.isfile(resolved_gds):
                 raise FileNotFoundError(
                     f"No GDS or DEF layout file found in project {cand_path}."
                 )
             abs_gds = os.path.abspath(resolved_gds)
+            if proj_def and os.path.isfile(proj_def) and os.path.abspath(proj_def) != abs_gds:
+                proj_fallback_def = os.path.abspath(proj_def)
         else:
             abs_gds = cand_path
 
     if not os.path.isfile(abs_gds):
         raise FileNotFoundError(f"3D layout file not found: {abs_gds}")
+
+    if fallback_def and not proj_fallback_def and os.path.isfile(fallback_def):
+        proj_fallback_def = os.path.abspath(fallback_def)
 
     win_title = title or f"Silis GDS3D Viewer — {os.path.basename(abs_gds)}"
 
@@ -455,15 +469,15 @@ def view_gds3d(
         repo_root = os.path.dirname(silis_dir)
         launcher_script = (
             "import sys; "
-            "repo_root = sys.argv[1]; silis_dir = sys.argv[2]; abs_gds = sys.argv[3]; win_title = sys.argv[4]; "
+            "repo_root = sys.argv[1]; silis_dir = sys.argv[2]; abs_gds = sys.argv[3]; win_title = sys.argv[4]; fb_def = sys.argv[5] or None; "
             "sys.path.insert(0, silis_dir); sys.path.insert(0, repo_root); import silis; "
             "from PyQt6.QtWidgets import QApplication; "
             "app = QApplication(sys.argv); "
-            "win = silis.view_gds3d(abs_gds, title=win_title, show=True, detach=False); "
+            "win = silis.view_gds3d(abs_gds, title=win_title, show=True, detach=False, fallback_def=fb_def); "
             "win.resize(1150, 800); win.show(); win.raise_(); win.activateWindow(); "
             "sys.exit(app.exec())"
         )
-        cmd = [sys.executable, "-c", launcher_script, repo_root, silis_dir, abs_gds, win_title]
+        cmd = [sys.executable, "-c", launcher_script, repo_root, silis_dir, abs_gds, win_title, proj_fallback_def]
         env = os.environ.copy()
         env["DISPLAY"] = os.environ.get("DISPLAY", ":0")
         if "XAUTHORITY" in os.environ:
@@ -506,7 +520,7 @@ def view_gds3d(
             if tech_path and os.path.isfile(tech_path) and gds_port.core:
                 gds_port.core.load_gds(abs_gds, os.path.abspath(tech_path), "")
             else:
-                gds_port.load_gds(abs_gds)
+                gds_port.load_gds(abs_gds, fallback_def=proj_fallback_def)
         except Exception as e:
             print(f"[GDS3D Warning] Failed to render 3D GDS: {e}")
 
@@ -524,7 +538,8 @@ class _DummyIDE:
         self.cwd = cwd
 
     def log_system(self, msg: str, tag: str = "INFO"):
-        pass
+        if str(tag).upper() in ("ERR", "ERROR"):
+            sys.stderr.write(f"[{tag}] {msg}\n")
 
 
 def view_waveforms(
@@ -644,6 +659,7 @@ def open_gui(
     target_tab: Optional[str] = None,
     exec_loop: bool = False,
     show: bool = True,
+    headless: Optional[bool] = None,
 ) -> QMainWindow:
     """
     Launches the full interactive SilisIDE window.
@@ -664,7 +680,12 @@ def open_gui(
 
     SSAForge.load_aliases()
 
-    window = SilisIDE(project_file=proj_to_open)
+    is_headless = (
+        headless
+        if headless is not None
+        else (os.environ.get("SILIS_HEADLESS_TEST") == "1" or os.environ.get("QT_QPA_PLATFORM") == "offscreen")
+    )
+    window = SilisIDE(project_file=proj_to_open, headless=is_headless)
 
     if target_tab:
         t = target_tab.lower()
@@ -687,10 +708,11 @@ def open_gui(
             window.switch_world(1)
             window.backend_widget.viz_tabs.setCurrentIndex(0)
 
-    if show and os.environ.get("SILIS_HEADLESS_TEST") != "1":
+    _is_headless = os.environ.get("SILIS_HEADLESS_TEST") == "1" or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+    if show and not _is_headless:
         window.show()
 
-    if exec_loop and os.environ.get("SILIS_HEADLESS_TEST") != "1":
+    if exec_loop and not _is_headless:
         app.exec()
     return window
 
@@ -725,10 +747,11 @@ def open_floorplanner(
     pdk_mgr = SSAForge()
     p_cfg = _resolve_viewer_project_config(project_path)
     dialog = InteractiveFloorplannerWidget(p_cfg, pdk_mgr)
-    if show and os.environ.get("SILIS_HEADLESS_TEST") != "1":
+    _is_headless = os.environ.get("SILIS_HEADLESS_TEST") == "1" or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+    if show and not _is_headless:
         dialog.show()
 
-    if exec_loop and os.environ.get("SILIS_HEADLESS_TEST") != "1":
+    if exec_loop and not _is_headless:
         app.exec()
     return dialog
 
@@ -750,10 +773,11 @@ def open_ioplacer(
     pdk_mgr = SSAForge()
     p_cfg = _resolve_viewer_project_config(project_path)
     dialog = IOPlacerDialog(p_cfg, pdk_mgr)
-    if show and os.environ.get("SILIS_HEADLESS_TEST") != "1":
+    _is_headless = os.environ.get("SILIS_HEADLESS_TEST") == "1" or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+    if show and not _is_headless:
         dialog.show()
 
-    if exec_loop and os.environ.get("SILIS_HEADLESS_TEST") != "1":
+    if exec_loop and not _is_headless:
         app.exec()
     return dialog
 

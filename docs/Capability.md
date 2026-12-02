@@ -121,7 +121,7 @@ The table below contrasts feature availability across the three interfaces:
 
 ### 4.3 I/O Pin Placement & Pad Ring Engineering
 - **Exposed in GUI**: Edge selector (Top, Bottom, Left, Right), pin ordering, pitch adjustment, single vs. dual staggered strategy.
-- **Exposed in SDK**: `pipe.iopins(hor_layers, ver_layers, corner_avoidance, min_distance, pin_constraints=[...])`.
+- **Exposed in SDK**: `pipe.spec_iopins(hor_layers, ver_layers, corner_avoidance, min_distance, pin_constraints=[...])`.
 - **Hidden / Automated by Silis**:
   - Inner pad row offset: Hardcoded to $210\,\mu\text{m}$ (single/outer tier) and $420\,\mu\text{m}$ (inner tier) based on Sky130 pad geometry.
   - Corner cell generation: Automatically instantiates `sky130_ef_io__corner_pad` at four corners during pad ring expansion.

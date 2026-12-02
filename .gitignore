@@ -30,6 +30,7 @@ __pycache__/
 !core/layer_viewer/silis_layer_viewer*.so
 !core/backendflow/siliconpeeker/fast_layout_viewer*.so
 !core/backendflow/fast_viewer/fast_layout_viewer*.so
+!core/backendflow/gdsviewer/silis_gds3d_viewer*.so
 !core/backendflow/fast_viewer/build/
 !core/backendflow/fast_viewer/build/fast_layout_viewer*.so
 .pytest_cache/

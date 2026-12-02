@@ -27,7 +27,7 @@ pipe.sdc.clock("clk", period=10.0, uncertainty=0.2) \
         .outputs(delay=1.5, port="data*")
 
 # 3. Floorplan
-pipe.floorplan(
+pipe.spec_floorplan(
     die_area=[0, 0, 1400, 1400],
     core_margin=20.0,
     auto_macro_placer="peripheral"

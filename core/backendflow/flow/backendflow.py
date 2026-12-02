@@ -598,17 +598,26 @@ class BackendWidget(QWidget):
 
     def launch_gds3d_view(self):
         proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
-        gds_path = os.path.join(proj_root, "results", "design.gds")
-        if not os.path.isfile(gds_path):
+        results_dir = os.path.join(proj_root, "results")
+        gds_path = os.path.join(results_dir, "design.gds")
+        def_path = os.path.join(results_dir, "temp.def")
+        if not os.path.isfile(def_path):
+            def_path = ""
+
+        target = gds_path if os.path.isfile(gds_path) else def_path
+        if not target:
             QMessageBox.information(
-                self, "GDS Not Found",
-                f"No GDS file found at {gds_path}.\nPlease run 'GDS' step first to export layout."
+                self, "Layout Not Found",
+                f"No GDS or DEF layout found in {results_dir}.\nPlease run Place/Route or GDS first."
             )
             return
         if hasattr(self.gds3d_port, 'load_gds'):
-            self.gds3d_port.load_gds(gds_path)
+            if target == gds_path and def_path:
+                self.gds3d_port.load_gds(target, fallback_def=def_path)
+            else:
+                self.gds3d_port.load_gds(target)
             self.viz_tabs.setCurrentWidget(self.gds3d_port)
-            self.term_log.append(f"[GDS3D] Opened {os.path.basename(gds_path)} in 3D Silicon Peeker.")
+            self.term_log.append(f"[GDS3D] Opened {os.path.basename(target)} in 3D Silicon Peeker.")
 
     def run_signoff_pipeline(self):
         """Executes the sequential signoff verification suite in the background."""
@@ -2020,7 +2029,7 @@ foreach net [$blk getNets] {
                     mf.writelines(clean_lines)
 
         output_gds = os.path.join(root, "results", f"{design_name}.gds").replace("\\", "/")
-        script_content += f"def read {magic_def_path}\ngds write {output_gds}\nquit -noprompt"
+        script_content += f"def read {magic_def_path}\nload {design_name}\ngds write {output_gds}\nquit -noprompt"
         script_path = os.path.join(root, "merge_magic.tcl")
         with open(script_path, 'w') as f: f.write(script_content)
         self.term_log.append(f"[SYS] Magic: Merging with LEF support...")
@@ -2210,7 +2219,10 @@ foreach net [$blk getNets] {
         if self.viz_tabs.currentIndex() != 0:
             return  # Do not waste cycles parsing DEF if viewer tab is not active
         proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
-        def_path = os.path.join(proj_root, "results", "temp.def")
+        temp_def = os.path.join(proj_root, "results", "temp.def")
+        def_path = getattr(self, "_active_def_path", None)
+        if not def_path or not os.path.exists(def_path):
+            def_path = temp_def
         if os.path.exists(def_path):
             active_stack_idx = self.viz_stack.currentIndex() if hasattr(self, 'viz_stack') else 0
             if active_stack_idx == 0:
@@ -2292,14 +2304,20 @@ foreach net [$blk getNets] {
         if idx == 1:
             # Layer-wise view: load OpenDB layout on demand if not already loaded, then emphasize physical wires
             proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
-            def_path = os.path.join(proj_root, "results", "temp.def")
+            temp_def = os.path.join(proj_root, "results", "temp.def")
+            def_path = getattr(self, "_active_def_path", None)
+            if not def_path or not os.path.exists(def_path):
+                def_path = temp_def
             if os.path.exists(def_path) and hasattr(self, 'layer_panel'):
                 self.layer_panel.load_layout_from_opendb(def_path)
             self.update_layer_view()
         else:
             # Instance-wise view: restore standard cell & macro view
             proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
-            def_path = os.path.join(proj_root, "results", "temp.def")
+            temp_def = os.path.join(proj_root, "results", "temp.def")
+            def_path = getattr(self, "_active_def_path", None)
+            if not def_path or not os.path.exists(def_path):
+                def_path = temp_def
             if os.path.exists(def_path) and hasattr(self, 'fast_peeker'):
                 self.fast_peeker.load_def_file(def_path)
             self.update_view()

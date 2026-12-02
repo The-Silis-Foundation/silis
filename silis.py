@@ -879,14 +879,16 @@ class SilisIDE(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Update Check Error", f"Unable to check for updates: {e}")
 
-    def __init__(self, project_file=None, headless=False):
+    def __init__(self, project_file=None, headless=False, agent_mode=False):
         super().__init__()
         self.setWindowTitle("Silis — Silicon Scaffold v2.1")
         self.resize(1400, 900)
         self.cwd = os.getcwd(); self.current_file = None; self.pdk_path = ""
         self.project_path = self.cwd
         self.project_config = None; self.active_pdk = None
-        self.headless = headless
+        self.agent_mode = bool(agent_mode)
+        self.headless = bool(headless or agent_mode or os.environ.get("SILIS_HEADLESS_TEST") == "1")
+        self._agent_view_state = {"world": 0, "subview": "editor", "artifact": None, "heatmap": None}
         self.pdk_mgr = PDKManager()
 
 
@@ -922,7 +924,7 @@ class SilisIDE(QMainWindow):
                 self.resolve_and_set_pdk(pdk_name)
                 proj_name = self.project_config.get("project_name", "Unknown")
                 self.setWindowTitle(f"Silis — Silicon Scaffold v2.1 - [{proj_name}]")
-            elif not headless:
+            elif not self.headless:
                 launcher = SilisLauncher(None)
                 launcher.raise_()
                 launcher.activateWindow()
@@ -1325,10 +1327,288 @@ class SilisIDE(QMainWindow):
         self.stack.setCurrentIndex(index)
         self.btn_front.setChecked(index == 0)
         self.btn_back.setChecked(index == 1)
+        if hasattr(self, "_agent_view_state"):
+            self._agent_view_state["world"] = int(index)
         if index == 1 and hasattr(self, 'backend_widget') and self.backend_widget:
             self.backend_widget.force_refresh_view()
         elif index == 0 and hasattr(self, 'tab_synth') and self.tab_synth:
             self.tab_synth.update_dashboard()
+
+    def route_agent_context(self, world, subview="", artifact_path=None, heatmap=None, search_instance=None, layer_visibility=None):
+        """
+        Switches SilisIDE between Frontend (world=0) and Backend (world=1) views cleanly
+        and reloads the active canvas/pane from disk without modal dialogs.
+        """
+        sub = (subview or "").lower().strip()
+        art = os.path.abspath(artifact_path) if artifact_path and os.path.exists(artifact_path) else artifact_path
+        if int(world) == 0:
+            self.stack.setCurrentIndex(0)
+            self.btn_front.setChecked(True)
+            self.btn_back.setChecked(False)
+            if sub in ("terminal", "term") and hasattr(self.tab_compile, "bottom_tabs"):
+                self.tab_compile.bottom_tabs.setCurrentIndex(0)
+            elif sub in ("log", "logs", "synth", "lint") and hasattr(self.tab_compile, "bottom_tabs"):
+                self.tab_compile.bottom_tabs.setCurrentIndex(1)
+            elif sub in ("waveform", "waves", "sim", "vcd", "fst"):
+                if hasattr(self.tab_compile, "bottom_tabs"):
+                    self.tab_compile.bottom_tabs.setCurrentIndex(2)
+                if art and os.path.isfile(art) and hasattr(self, "tab_waves") and hasattr(self.tab_waves, "load_file"):
+                    self.tab_waves.load_file(art)
+            elif sub in ("schematic", "schem"):
+                if hasattr(self.tab_compile, "show_schematic"):
+                    self.tab_compile.show_schematic(True)
+                if art and os.path.isfile(art) and hasattr(self.tab_schem, "load_json"):
+                    top_m = (self.project_config or {}).get("top_module", "top")
+                    self.tab_schem.load_json(art, top_m, "block")
+            else:
+                if art and os.path.isfile(art):
+                    self.open_file_in_editor(art)
+                sub = sub or "editor"
+        else:
+            self.stack.setCurrentIndex(1)
+            self.btn_front.setChecked(False)
+            self.btn_back.setChecked(True)
+            bw = getattr(self, "backend_widget", None)
+            if bw:
+                if art and art.lower().endswith(".gds") and sub not in ("gds3d", "gds", "3d"):
+                    sub = "gds3d"
+                if sub in ("clock_tree", "clock", "cts"):
+                    for idx in range(bw.viz_tabs.count()):
+                        if "clock" in bw.viz_tabs.tabText(idx).lower():
+                            bw.viz_tabs.setCurrentIndex(idx)
+                            break
+                elif sub in ("gds3d", "gds", "3d") and hasattr(bw, "gds3d_port"):
+                    bw.viz_tabs.setCurrentWidget(bw.gds3d_port)
+                    if not art and self.cwd:
+                        res_dir = os.path.join(self.cwd, "results")
+                        top_m = (self.project_config or {}).get("top_module", "design")
+                        for cand_gds in (
+                            os.path.join(res_dir, f"{top_m}.gds"),
+                            os.path.join(res_dir, "design.gds"),
+                        ):
+                            if os.path.isfile(cand_gds):
+                                art = cand_gds
+                                break
+                    if art and os.path.isfile(art):
+                        fb_def = getattr(bw, "_active_def_path", None)
+                        if (not fb_def or not os.path.isfile(fb_def)) and self.cwd:
+                            cand_def = os.path.join(self.cwd, "results", "temp.def")
+                            if os.path.isfile(cand_def):
+                                fb_def = cand_def
+                        bw.gds3d_port.load_gds(art, fallback_def=fb_def)
+                    sub = "gds3d"
+                else:
+                    if hasattr(bw, "viz_stack"):
+                        bw.viz_tabs.setCurrentWidget(bw.viz_stack)
+                    else:
+                        bw.viz_tabs.setCurrentIndex(0)
+                    use_peeker = bool(heatmap) or sub in ("heatmap", "fast_layout", "peeker", "instance", "instances")
+                    target_idx = 0 if (use_peeker or not hasattr(bw, "layer_panel")) else 1
+                    if hasattr(bw, "viz_stack"):
+                        bw.viz_stack.setCurrentIndex(target_idx)
+                    if hasattr(bw, "sidebar_stack") and bw.sidebar_stack.count() > target_idx:
+                        bw.sidebar_stack.setCurrentIndex(target_idx)
+                    if (not art or art.lower().endswith(".gds")) and self.cwd:
+                        top_m = (self.project_config or {}).get("top_module", "design")
+                        for cand_def in (
+                            os.path.join(self.cwd, "results", f"{top_m}_filled.def"),
+                            os.path.join(self.cwd, "results", f"{top_m}_routed.def"),
+                            os.path.join(self.cwd, "results", "temp.def"),
+                            os.path.join(self.cwd, "results", f"{top_m}_floorplan.def"),
+                        ):
+                            if os.path.isfile(cand_def):
+                                art = cand_def
+                                break
+                    if art and os.path.isfile(art) and not art.lower().endswith(".gds"):
+                        bw._active_def_path = art
+                        # Keep both Instance Viewer (fast_peeker) and Layer Viewer (layer_panel) synchronized
+                        if hasattr(bw, "fast_peeker"):
+                            bw.fast_peeker.load_def_file(art)
+                            if heatmap and hasattr(bw.fast_peeker, "set_heatmap_mode"):
+                                bw.fast_peeker.set_heatmap_mode(heatmap)
+                        if hasattr(bw, "layer_panel"):
+                            bw.layer_panel.load_layout_from_opendb(art)
+                            if layer_visibility and hasattr(bw.layer_panel, "set_layer_visibility"):
+                                bw.layer_panel.set_layer_visibility(layer_visibility)
+                    elif heatmap and hasattr(bw, "fast_peeker") and hasattr(bw.fast_peeker, "set_heatmap_mode"):
+                        bw.fast_peeker.set_heatmap_mode(heatmap)
+                    if search_instance and hasattr(bw, "fast_peeker") and hasattr(bw.fast_peeker, "on_search_instance"):
+                        bw.fast_peeker.on_search_instance(search_instance)
+                    sub = sub or "layout"
+
+        self._agent_view_state = {
+            "world": int(world),
+            "subview": sub,
+            "artifact": art,
+            "heatmap": heatmap,
+        }
+        return dict(self._agent_view_state)
+
+    def capture_agent_snapshot(self, view="active", heatmap=None, zoom_box=None, overlays=None, max_width=1280):
+        """
+        Captures a calibrated PNG framebuffer snapshot from the requested IDE viewport.
+        Uses QOpenGLWidget.grabFramebuffer() when capturing OpenGL panels.
+        """
+        import base64
+        import time as _time
+        v = (view or "active").lower().strip()
+        cur_state = getattr(self, "_agent_view_state", {}) or {}
+        cur_art = cur_state.get("artifact")
+        cur_sub = (cur_state.get("subview") or "").lower().strip()
+        if v in ("layout", "layers", "fast_layout", "heatmap"):
+            if cur_sub != v or (heatmap and cur_state.get("heatmap") != heatmap):
+                self.route_agent_context(1, v, artifact_path=cur_art, heatmap=heatmap)
+        elif v in ("clock_tree", "cts"):
+            if cur_sub != "clock_tree":
+                self.route_agent_context(1, "clock_tree")
+        elif v in ("gds3d", "3d", "gds"):
+            if cur_sub not in ("gds3d", "gds", "3d"):
+                self.route_agent_context(1, "gds3d", artifact_path=cur_art)
+        elif v in ("waveform", "waves", "schematic", "schem", "editor", "log"):
+            if cur_sub != v:
+                self.route_agent_context(0, v)
+        elif heatmap and hasattr(self, "backend_widget"):
+            self.route_agent_context(1, "heatmap", artifact_path=cur_art, heatmap=heatmap)
+
+        QApplication.processEvents()
+        target_widget = self.stack.currentWidget()
+        bw = getattr(self, "backend_widget", None)
+        if self.stack.currentIndex() == 1 and bw:
+            cur_tab = bw.viz_tabs.currentWidget()
+            if cur_tab is getattr(bw, "viz_stack", None):
+                target_widget = bw.viz_stack.currentWidget()
+            else:
+                target_widget = cur_tab
+        elif self.stack.currentIndex() == 0 and hasattr(self, "tab_compile"):
+            if v in ("waveform", "waves"):
+                target_widget = getattr(self, "tab_waves", target_widget)
+            elif v in ("schematic", "schem"):
+                target_widget = getattr(self, "tab_schem", target_widget)
+            elif v == "editor":
+                target_widget = getattr(self.tab_compile, "editor", target_widget)
+            elif v in ("log", "logs"):
+                target_widget = getattr(self.tab_compile, "log_view", target_widget)
+
+        # Wait for async OpenDB / GDS3D geometry worker threads (< _run_gui 15s timeout) and flush queued paint slots
+        if hasattr(target_widget, "wait_loaded"):
+            try:
+                target_widget.wait_loaded(10000)
+            except Exception:
+                pass
+        deadline = _time.monotonic() + 10.0
+        while _time.monotonic() < deadline:
+            busy = False
+            for w_attr in ("_load_worker", "_worker"):
+                w = getattr(target_widget, w_attr, None)
+                if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                    busy = True
+                    w.wait(100)
+            for th in target_widget.findChildren(QThread):
+                if th.isRunning():
+                    busy = True
+                    th.wait(100)
+            QApplication.processEvents()
+            if not busy:
+                break
+
+        for _ in range(4):
+            QApplication.processEvents()
+        if hasattr(target_widget, "core") and hasattr(target_widget.core, "fit_in_view"):
+            try:
+                target_widget.core.fit_in_view()
+            except Exception:
+                pass
+        for _ in range(3):
+            QApplication.processEvents()
+
+        def _is_blank(qimg):
+            if qimg is None or qimg.isNull() or qimg.width() < 2 or qimg.height() < 2:
+                return True
+            w, h = qimg.width(), qimg.height()
+            c0 = qimg.pixel(0, 0)
+            return all(qimg.pixel(px, py) == c0 for px, py in ((w // 2, h // 2), (w // 4, h // 4), (3 * w // 4, 3 * h // 4), (w - 1, h - 1)))
+
+        img = None
+        try:
+            from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+            from PyQt6 import sip as _sip
+            gl_child = target_widget if isinstance(target_widget, QOpenGLWidget) else target_widget.findChild(QOpenGLWidget)
+            if gl_child is None and hasattr(target_widget, "core") and hasattr(target_widget.core, "get_ptr"):
+                try:
+                    cand_gl = _sip.wrapinstance(int(target_widget.core.get_ptr()), QOpenGLWidget)
+                    if cand_gl is not None and cand_gl.inherits("QOpenGLWidget"):
+                        gl_child = cand_gl
+                except Exception:
+                    gl_child = None
+        except Exception:
+            gl_child = None
+        if gl_child is not None and hasattr(gl_child, "grabFramebuffer") and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            try:
+                gl_child.update()
+                QApplication.processEvents()
+                img = gl_child.grabFramebuffer()
+            except Exception:
+                img = None
+        if _is_blank(img):
+            img = target_widget.grab().toImage()
+        if _is_blank(img):
+            return None
+
+        world_bbox = None
+        ctx = getattr(self, "_mcp_context", None)
+        if ctx is not None and getattr(ctx, "_project", None) is not None:
+            try:
+                fp = ctx._project.get_floorplan()
+                if fp and fp.die_width > 0:
+                    world_bbox = list(fp.get_die_bbox())
+            except Exception:
+                pass
+        if world_bbox is None and self.project_config and self.cwd:
+            try:
+                from core.sdk.project import Project
+                fp = Project(self.cwd).get_floorplan()
+                if os.path.isfile(os.path.join(self.cwd, ".silis_fp_session.json")):
+                    fp.load_session()
+                if fp and fp.die_width > 0:
+                    world_bbox = list(fp.get_die_bbox())
+            except Exception:
+                pass
+
+        if overlays and world_bbox and (world_bbox[2] > world_bbox[0]) and (world_bbox[3] > world_bbox[1]) and not img.isNull():
+            painter = QPainter(img)
+            dx = world_bbox[2] - world_bbox[0]
+            dy = world_bbox[3] - world_bbox[1]
+            iw, ih = img.width(), img.height()
+            for ov in overlays:
+                b = ov.get("box")
+                if not b or len(b) != 4:
+                    continue
+                px1 = int(((b[0] - world_bbox[0]) / dx) * iw)
+                px2 = int(((b[2] - world_bbox[0]) / dx) * iw)
+                py1 = int((1.0 - ((b[3] - world_bbox[1]) / dy)) * ih)
+                py2 = int((1.0 - ((b[1] - world_bbox[1]) / dy)) * ih)
+                col = QColor(ov.get("color", "#ff3b30"))
+                painter.setPen(QPen(col, 2))
+                painter.drawRect(min(px1, px2), min(py1, py2), max(2, abs(px2 - px1)), max(2, abs(py2 - py1)))
+                if ov.get("label"):
+                    painter.drawText(min(px1, px2) + 4, max(14, min(py1, py2) - 4), str(ov["label"]))
+            painter.end()
+
+        if max_width and img.width() > max_width:
+            img = img.scaledToWidth(int(max_width), Qt.TransformationMode.SmoothTransformation)
+
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        buf.close()
+        return {
+            "mime_type": "image/png",
+            "data_b64": base64.b64encode(bytes(ba)).decode("ascii"),
+            "image_px": [img.width(), img.height()],
+            "view_state": dict(self._agent_view_state),
+            "world_bbox_um": world_bbox,
+        }
 
     # === CORE LOGIC ===
 
@@ -2552,7 +2832,10 @@ exit
             proj_file = project_path
 
         if not os.path.isfile(proj_file):
-            QMessageBox.warning(self, "Error", f"Project file not found:\n{proj_file}")
+            if not getattr(self, "headless", False):
+                QMessageBox.warning(self, "Error", f"Project file not found:\n{proj_file}")
+            else:
+                self.log_system(f"Project file not found: {proj_file}", "ERR")
             return
 
         try:
@@ -2628,12 +2911,42 @@ exit
             self.log_system(f"Loaded Project: {proj_name} at {self.cwd}")
             if hasattr(self.tab_compile, 'explorer_panel'):
                 self.tab_compile.explorer_panel.scan_workspace()
+            if hasattr(self, 'backend_widget') and self.backend_widget:
+                bw = self.backend_widget
+                def_cands = [
+                    os.path.join(self.cwd, "results", f"{top_mod}_filled.def"),
+                    os.path.join(self.cwd, "results", f"{top_mod}_routed.def"),
+                    os.path.join(self.cwd, "results", "temp.def"),
+                    os.path.join(self.cwd, "results", f"{top_mod}_floorplan.def"),
+                ]
+                active_def = next((p for p in def_cands if os.path.isfile(p)), None)
+                if active_def:
+                    bw._active_def_path = active_def
+                    if hasattr(bw, "fast_peeker"):
+                        bw.fast_peeker.load_def_file(active_def)
+                    if hasattr(bw, "layer_panel"):
+                        bw.layer_panel.load_layout_from_opendb(active_def)
         except Exception as e:
-            QMessageBox.critical(self, "Error", f"Failed to load project:\n{e}")
+            if not getattr(self, "headless", False):
+                QMessageBox.critical(self, "Error", f"Failed to load project:\n{e}")
+            else:
+                self.log_system(f"Failed to load project: {e}", "ERR")
 
     def open_openram_studio(self):
         from pdkmanagers.macro.openram_studio import OpenRAMStudioDialog
         dlg = OpenRAMStudioDialog(self, self.project_config)
+
+        def _on_compiled(artifacts: dict):
+            if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "explorer_panel"):
+                try:
+                    self.tab_compile.explorer_panel.scan_workspace()
+                except Exception:
+                    pass
+            gds_p = artifacts.get("gds")
+            if gds_p and os.path.isfile(gds_p) and hasattr(self, "backend_widget") and hasattr(self.backend_widget, "gds3d_port"):
+                self.open_gds3d(gds_p)
+
+        dlg.macro_generated.connect(_on_compiled)
         dlg.exec()
 
     def open_settings(self):
@@ -2697,7 +3010,7 @@ exit
         if os.path.exists(path):
             self.backend_widget.gds3d_port.load_gds(path)
             self.switch_world(1)
-            self.backend_widget.viz_tabs.setCurrentIndex(1)
+            self.backend_widget.viz_tabs.setCurrentWidget(self.backend_widget.gds3d_port)
             self.current_file = path; self.lbl_proj.setText(os.path.basename(path))
 
     def handle_terminal_cmd(self, cmd):
@@ -3449,10 +3762,13 @@ if __name__ == "__main__":
     font_fam = USER_SETTINGS.get("font_family", "Consolas")
     font_size = USER_SETTINGS.get("font_size", 11)
     
-    # Check if a project file or initial tab was requested for GUI launch
+    # Check if a project file, MCP mode, or initial tab was requested for GUI launch
     proj_to_open = None
     target_tab = None
     launch_backend_standalone = False
+    mcp_enabled = False
+    mcp_port = 8765
+    mcp_token = os.environ.get("SILIS_MCP_TOKEN")
     argv_copy = list(sys.argv[1:])
     idx = 0
     while idx < len(argv_copy):
@@ -3460,11 +3776,22 @@ if __name__ == "__main__":
         if arg in ["--bend", "--backend"]:
             launch_backend_standalone = True
             argv_copy.pop(idx)
+        elif arg in ["-mcp", "--mcp"]:
+            mcp_enabled = True
+            argv_copy.pop(idx)
+        elif arg in ["-p", "--port"] and idx + 1 < len(argv_copy):
+            mcp_port = int(argv_copy[idx + 1])
+            argv_copy.pop(idx)
+            argv_copy.pop(idx)
+        elif arg == "--mcp-token" and idx + 1 < len(argv_copy):
+            mcp_token = argv_copy[idx + 1]
+            argv_copy.pop(idx)
+            argv_copy.pop(idx)
         elif arg in ["--tab", "-t"] and idx + 1 < len(argv_copy):
             target_tab = argv_copy[idx + 1].lower()
             argv_copy.pop(idx)
             argv_copy.pop(idx)
-        elif not arg.startswith("-") and (arg.endswith(".json") or os.path.isdir(arg)):
+        elif not arg.startswith("-") and (arg.endswith(".json") or arg.endswith(".silisproj") or os.path.isdir(arg)):
             proj_to_open = arg
             argv_copy.pop(idx)
         else:
@@ -3473,7 +3800,19 @@ if __name__ == "__main__":
     # Pre-load alias database so IDE doesn't block later
     SSAForge.load_aliases()
     
-    window = SilisIDE(project_file=proj_to_open)
+    window = SilisIDE(project_file=proj_to_open, agent_mode=mcp_enabled)
+
+    mcp_server = None
+    if mcp_enabled:
+        from core.mcp import SilisMCPContext, start_mcp_server
+        mcp_ctx = SilisMCPContext(ide=window, project_path=proj_to_open)
+        window._mcp_context = mcp_ctx
+        mcp_server = start_mcp_server(mcp_ctx, port=mcp_port, token=mcp_token)
+        window._mcp_server = mcp_server
+        app.aboutToQuit.connect(mcp_server.stop)
+        msg = f"Silis MCP Streamable HTTP listening at http://127.0.0.1:{mcp_server.port}/mcp"
+        print(f"[SILIS-MCP] {msg}")
+        window.log_system(msg, "SYS")
     
     # If standalone backend mode requested via --bend / --backend
     if launch_backend_standalone:

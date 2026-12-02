@@ -1,3 +1,4 @@
+# NOTE: _collides (line 1270) is intentionally separate from backendflow/floorplanner.py:_collides (different signature/context).
 """
 silis/core/sdk/floorplan.py
 Physical Floorplanning, Manufacturing Grid Quantization, and Macro Legalization.
@@ -328,6 +329,7 @@ class Floorplan:
             self.margins = Margins(20.0, 20.0, 20.0, 20.0)
         self.macros: Dict[str, MacroInstance] = {}
         self.regions: Dict[str, Dict[str, Any]] = {}
+        self.blockages: List[Dict[str, Any]] = []
         self.extra_components: Dict[str, Dict[str, Any]] = {}
         self.site_row_height: float = self._resolve_site_row_height()
         self.manufacturing_grid: float = self._resolve_mfg_grid()
@@ -581,6 +583,19 @@ class Floorplan:
     def get_macros(self) -> List[MacroInstance]:
         return list(self.macros.values())
 
+    def _get_site_grid_origin(self) -> Tuple[float, float, float, float]:
+        """Returns (row_origin_x, row_origin_y, site_width, row_height) aligned with DEF ROW_0."""
+        import math
+        rh = self.site_row_height or self._resolve_site_row_height()
+        if rh <= 0.0:
+            rh = 2.72
+        site_w = 0.460
+        cx1 = self.margins.left if self.margins else 0.0
+        cy1 = self.margins.bottom if self.margins else 0.0
+        row_origin_x = round(math.ceil(cx1 / site_w) * site_w, 3)
+        row_origin_y = snap_to_site_row(cy1, rh)
+        return row_origin_x, row_origin_y, site_w, rh
+
     def add_component(
         self,
         name: str,
@@ -591,15 +606,12 @@ class Floorplan:
         status: str = "PLACED"
     ) -> Dict[str, Any]:
         """Adds an explicitly placed cell (pad, power switch, tapcell, MBIST collar) to the floorplan."""
-        rh = self.site_row_height or self._resolve_site_row_height()
-        cy1 = self.margins.bottom if self.margins else 0.0
-        cx1 = self.margins.left if self.margins else 0.0
-        site_w = 0.460
+        row_origin_x, row_origin_y, site_w, rh = self._get_site_grid_origin()
         is_pad_or_filler = "pad" in name or "fill" in name or "sky130_ef_io" in master or "corner" in name
         if not is_pad_or_filler and rh > 0.0:
-            sy = snap_to_site_row(y, rh, origin_y=cy1)
-            rel_x = max(0.0, x - cx1)
-            sx = round(cx1 + round(rel_x / site_w) * site_w, 3)
+            sy = snap_to_site_row(y, rh, origin_y=row_origin_y)
+            rel_x = max(0.0, x - row_origin_x)
+            sx = round(row_origin_x + round(rel_x / site_w) * site_w, 3)
         else:
             sx = legalize_coord(x, self.manufacturing_grid)
             sy = legalize_coord(y, self.manufacturing_grid)
@@ -632,12 +644,14 @@ class Floorplan:
         name: str,
         x: float,
         y: float,
-        master: str = "sky130_fd_sc_hd__power_switch"
+        master: Optional[str] = None
     ) -> Dict[str, Any]:
         """Adds a physical power switch cell inside a switched power domain."""
-        rh = self.site_row_height or self._resolve_site_row_height()
-        cy1 = self.margins.bottom if self.margins else 0.0
-        r_idx = int(round((y - cy1) / rh))
+        if not master:
+            from pdkmanagers.pdk.manager import SSAForge
+            master = SSAForge.get_power_cell_config(getattr(self.project, "pdk", None)).get("power_switch", {}).get("master", "POWER_SWITCH")
+        _, row_origin_y, _, rh = self._get_site_grid_origin()
+        r_idx = int(round((y - row_origin_y) / rh))
         orient = Orientation.MX if (r_idx % 2 == 1) else Orientation.R0
         return self.add_component(name=name, master=master, x=x, y=y, orientation=orient, status="PLACED")
 
@@ -646,12 +660,14 @@ class Floorplan:
         name: str,
         x: float,
         y: float,
-        master: str = "sky130_fd_sc_hd__dfxtp_1"
+        master: Optional[str] = None
     ) -> Dict[str, Any]:
         """Adds an MBIST collar scan register adjacent to a memory macro."""
-        rh = self.site_row_height or self._resolve_site_row_height()
-        cy1 = self.margins.bottom if self.margins else 0.0
-        r_idx = int(round((y - cy1) / rh))
+        if not master:
+            from pdkmanagers.pdk.manager import SSAForge
+            master = SSAForge.get(getattr(self.project, "pdk", None), "dff_cell", default="sky130_fd_sc_hd__dfxtp_1" if False else "dfxtp_1")
+        _, row_origin_y, _, rh = self._get_site_grid_origin()
+        r_idx = int(round((y - row_origin_y) / rh))
         orient = Orientation.MX if (r_idx % 2 == 1) else Orientation.R0
         return self.add_component(name=name, master=master, x=x, y=y, orientation=orient, status="PLACED")
 
@@ -659,7 +675,8 @@ class Floorplan:
         self,
         name: str,
         box: Union[Tuple[float, float, float, float], List[float]],
-        module: Optional[str] = None
+        module: Optional[str] = None,
+        halo: Union[float, List[float], Tuple[float, float, float, float]] = 0.0,
     ) -> Dict[str, Any]:
         """Declares an exclusive voltage fence or hierarchical floorplan region with core containment assertions."""
         if len(box) != 4:
@@ -669,10 +686,12 @@ class Floorplan:
         if x1 < (cx1 - 0.001) or y1 < (cy1 - 0.001) or x2 > (cx2 + 0.001) or y2 > (cy2 + 0.001):
             from .exceptions import PlacementContainmentError
             raise PlacementContainmentError(name, (x1, y1, x2, y2), (cx1, cy1, cx2, cy2), "core")
+        h_list = [float(halo)] * 4 if isinstance(halo, (int, float)) else [float(v) for v in halo]
         reg_info = {
             "name": name,
             "box": (x1, y1, x2, y2),
-            "module": module or name
+            "module": module or name,
+            "halo": h_list if len(h_list) == 4 else [0.0, 0.0, 0.0, 0.0],
         }
         self.regions[name] = reg_info
         self._notify_physical_mutation()
@@ -680,6 +699,26 @@ class Floorplan:
 
     def get_regions(self) -> Dict[str, Dict[str, Any]]:
         return dict(self.regions)
+
+    def add_blockage(
+        self,
+        box: Union[Tuple[float, float, float, float], List[float]],
+        soft: bool = False,
+        max_density: Optional[float] = None,
+        name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Adds a placement blockage (hard, soft, or partial max_density) with grid legalization."""
+        if len(box) != 4:
+            raise ValueError(f"Blockage box must have 4 coordinates [x1, y1, x2, y2], got {box}")
+        x1, y1, x2, y2 = [legalize_coord(float(c), self.manufacturing_grid) for c in box]
+        if x2 <= x1 or y2 <= y1:
+            raise ValueError(f"Blockage box must have positive area, got {[x1, y1, x2, y2]}")
+        blk = {"name": name or f"blockage_{len(self.blockages)}", "box": [x1, y1, x2, y2], "soft": bool(soft)}
+        if max_density is not None:
+            blk["max_density"] = float(max_density)
+        self.blockages.append(blk)
+        self._notify_physical_mutation()
+        return blk
 
     def _discover_netlist_instances(self) -> List[Tuple[str, str]]:
         """Parses gate-level netlist to extract valid physical standard cell instances, resolving submodules recursively."""
@@ -727,19 +766,12 @@ class Floorplan:
         """Parses available standard cell LEFs to map cell master name to (width_um, height_um)."""
         import os, re
         sizes: Dict[str, Tuple[float, float]] = {}
-        lef_candidates = []
-        home_dir = os.path.expanduser("~")
-        pdk_base = os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
-        for var in ["sky130A", "sky130B"]:
-            p = os.path.join(pdk_base, var, "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef")
-            if os.path.isfile(p):
-                lef_candidates.append(p)
-            p_psw = os.path.join(pdk_base, var, "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_power_switch.lef")
-            if os.path.isfile(p_psw):
-                lef_candidates.append(p_psw)
-            p_psw2 = os.path.join(pdk_base, var, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef")
-            if os.path.isfile(p_psw2):
-                lef_candidates.append(p_psw2)
+        from pdkmanagers.pdk.manager import SSAForge
+        _pdk_paths = SSAForge.get_pdk_lef_paths(getattr(self.project, "pdk", None))
+        lef_candidates = [
+            _pdk_paths[k] for k in ("lef", "stdcell_lef", "power_switch_lef")
+            if _pdk_paths.get(k) and os.path.isfile(_pdk_paths[k])
+        ]
 
         for lef_file in lef_candidates:
             try:
@@ -800,8 +832,11 @@ class Floorplan:
     def insert_tapcells(
         self,
         distance: float = 14.0,
-        master: str = "sky130_fd_sc_hd__tapvpwrvgnd_1"
+        master: Optional[str] = None
     ) -> int:
+        if not master:
+            from pdkmanagers.pdk.manager import SSAForge
+            master = SSAForge.get(getattr(self.project, "pdk", None), "tap_cell")
         """
         Synthesizes a latchup-prevention tapcell grid across standard cell rows.
         Inserts tapcell instances spaced at `distance` (default 14.0 um) in every row,
@@ -812,13 +847,8 @@ class Floorplan:
         if cw <= 0.0 or ch <= 0.0:
             return 0
 
-        rh = self.site_row_height or self._resolve_site_row_height()
-        if rh <= 0.0:
-            rh = 2.72
-        site_w = 0.460
+        start_x, start_y, site_w, rh = self._get_site_grid_origin()
         mfg = self.manufacturing_grid
-
-        # Collect all macro halo keepout boxes
         halo_boxes = [m.get_halo_bbox() for m in self.macros.values()]
         cell_sizes = self._load_standard_cell_sizes()
 
@@ -826,8 +856,6 @@ class Floorplan:
         num_rows = int(ch // rh)
         sites_per_tap = max(1, int(round(distance / site_w)))
         stagger_sites = sites_per_tap // 2
-        start_x = math.ceil(cx1 / site_w) * site_w
-        start_y = round(cy1 / rh) * rh
 
         for r in range(num_rows):
             ry = legalize_coord(start_y + r * rh, mfg)
@@ -1193,19 +1221,24 @@ class Floorplan:
             return DRCReport(violations_count=0, tool="Floorplan Geometric DRC")
 
         if shutil.which("openroad"):
-            home_dir = os.path.expanduser("~")
-            pdk_base = os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
-            tlef = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef")
-            sc_lef = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef")
-            psw_lef = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_power_switch", "lef", "power_switch.lef")
-            fd_io_lef = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_io", "lef", "sky130_fd_io.lef")
-            ef_io_lef = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_io", "lef", "sky130_ef_io.lef")
+            from pdkmanagers.pdk.manager import SSAForge
+            _pdk_paths = SSAForge.get_pdk_lef_paths(getattr(self.project, "pdk", None))
+            tlef = _pdk_paths.get("tlef") or _pdk_paths.get("tech_lef", "")
+            sc_lef = _pdk_paths.get("lef") or _pdk_paths.get("stdcell_lef", "")
+            psw_lef = _pdk_paths.get("power_switch_lef", "")
+            fd_io_lef = _pdk_paths.get("io_lef", "")
+            ef_io_lef = _pdk_paths.get("ef_io_lef", "")
 
             tcl_cmds = []
             for lf in [tlef, sc_lef, psw_lef, fd_io_lef, ef_io_lef]:
-                if os.path.isfile(lf):
+                if lf and os.path.isfile(lf):
                     tcl_cmds.append(f'read_lef "{lf}"')
             if self.project:
+                import glob
+                proj_root = getattr(self.project, "root_dir", "")
+                if proj_root:
+                    for mf in sorted(glob.glob(os.path.join(proj_root, "macros", "*.lef"))):
+                        tcl_cmds.append(f'read_lef "{mf}"')
                 for m in getattr(self.project, "macros", []):
                     mf = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_sram_macros", "lef", f"{m}.lef")
                     if os.path.isfile(mf):
@@ -1214,14 +1247,21 @@ class Floorplan:
                 tcl_cmds.append("make_fake_io_site -name IO_SITE -width 1 -height 200")
                 tcl_cmds.append("make_fake_io_site -name IO_CSITE -width 200 -height 204")
             tcl_cmds.append(f'read_def "{target_def}"')
-            tcl_cmds.append("check_placement -verbose")
+            from .pipeline import Pipeline
+            from .opendb_bridge import resolve_openroad_bin
+            tcl_cmds.append(Pipeline._tcl_safe_check_placement())
 
-            cmd = ["openroad", "-exit"]
+            cmd = [resolve_openroad_bin(), "-exit"]
             res = subprocess.run(cmd, input="\n".join(tcl_cmds), text=True, capture_output=True)
             combined_lines = (res.stdout or "").splitlines() + (res.stderr or "").splitlines()
             viols = []
+            region_checked_clean = any("SILIS_WARN: check_placement reported" in l for l in combined_lines)
             for line in combined_lines:
+                if line.lstrip().startswith("SILIS_WARN:"):
+                    continue
                 low = line.lower()
+                if region_checked_clean and ("dpl-0033" in low or "dpl-0008" in low):
+                    continue
                 if "check failed" in low or "[error" in low or "error:" in low or "dpl-0033" in low:
                     if allow_unplaced and any(c in line for c in ["DPL-0003", "DPL-0004", "DPL-0006", "DPL-0033"]):
                         continue
@@ -1516,20 +1556,15 @@ class Floorplan:
                 lines.append(f"ROW ROW_{r_idx}_dbl unithddbl {row_x_dbu} {r_y} N DO {num_sites} BY 1 STEP {site_w_dbu} 0 ;")
 
         # 2. Manufacturing Routing Tracks (TRACKS)
-        tracks_spec = [
-            ("X", 230, int(die_w_dbu / 460), 460, "li1"),
-            ("Y", 170, int(die_h_dbu / 340), 340, "li1"),
-            ("X", 170, int(die_w_dbu / 340), 340, "met1"),
-            ("Y", 170, int(die_h_dbu / 340), 340, "met1"),
-            ("X", 230, int(die_w_dbu / 460), 460, "met2"),
-            ("Y", 230, int(die_h_dbu / 460), 460, "met2"),
-            ("X", 340, int(die_w_dbu / 680), 680, "met3"),
-            ("Y", 340, int(die_h_dbu / 680), 680, "met3"),
-            ("X", 460, int(die_w_dbu / 920), 920, "met4"),
-            ("Y", 460, int(die_h_dbu / 920), 920, "met4"),
-            ("X", 1700, int(die_w_dbu / 3400), 3400, "met5"),
-            ("Y", 1700, int(die_h_dbu / 3400), 3400, "met5"),
-        ]
+        from pdkmanagers.pdk.manager import SSAForge
+        _mstack = SSAForge.get_metal_stack(getattr(self.project, "pdk", None))
+        _dbu_val = int(SSAForge.get_site_config(getattr(self.project, "pdk", None)).get("dbu", 1000))
+        tracks_spec = []
+        for _ml in _mstack:
+            _p_dbu = max(1, int(round(float(_ml.get("pitch_um", 0.46)) * _dbu_val)))
+            _off_dbu = _p_dbu // 2
+            tracks_spec.append(("X", _off_dbu, int(die_w_dbu / _p_dbu), _p_dbu, _ml["name"]))
+            tracks_spec.append(("Y", _off_dbu, int(die_h_dbu / _p_dbu), _p_dbu, _ml["name"]))
         for axis, start, count, step, layer in tracks_spec:
             if count > 0:
                 lines.append(f"TRACKS {axis} {start} DO {count} STEP {step} LAYER {layer} ;")
@@ -1605,7 +1640,7 @@ class Floorplan:
         for comp in getattr(self, "extra_components", {}).values():
             if comp.get("status") in ("PLACED", "FIXED"):
                 cy_um = comp["y"]
-                r_idx = int(round((cy_um - (cy1_dbu / dbu)) / (site_h_dbu / dbu)))
+                r_idx = int(round((cy_um - (row_y_dbu / dbu)) / (site_h_dbu / dbu)))
                 if 0 <= r_idx < num_rows:
                     cx_dbu = int(round(comp["x"] * dbu))
                     cmaster = comp["master"]
@@ -1746,6 +1781,9 @@ class Floorplan:
         # 5. Top-level I/O Pins (PINS)
         ports = self._discover_toplevel_ports()
         if ports:
+            _ic_fp = SSAForge.get_interconnect(getattr(self.project, "pdk", None))
+            _pin_v = _ic_fp.get("pad_pin_hor_layer", "met2")
+            _pin_h = _ic_fp.get("pad_pin_ver_layer", "met3")
             lines.append(f"PINS {len(ports)} ;")
             q = max(1, len(ports) // 4)
             for idx, (pname, pdir) in enumerate(ports):
@@ -1754,22 +1792,22 @@ class Floorplan:
                 if side == 0:  # South
                     px = cx1_dbu + int((pos + 0.5) * (core_w_dbu / q))
                     py = cy1_dbu
-                    layer = "met2"
+                    layer = _pin_v
                     orient = "N"
                 elif side == 1:  # East
                     px = cx2_dbu
                     py = cy1_dbu + int((pos + 0.5) * (core_h_dbu / q))
-                    layer = "met3"
+                    layer = _pin_h
                     orient = "W"
                 elif side == 2:  # North
                     px = cx1_dbu + int((pos + 0.5) * (core_w_dbu / q))
                     py = cy2_dbu
-                    layer = "met2"
+                    layer = _pin_v
                     orient = "S"
                 else:  # West
                     px = cx1_dbu
                     py = cy1_dbu + int((pos + 0.5) * (core_h_dbu / q))
-                    layer = "met3"
+                    layer = _pin_h
                     orient = "E"
                 lines.append(f"    - {pname} + NET {pname} + DIRECTION {pdir} + USE SIGNAL")
                 lines.append(f"      + LAYER {layer} ( -140 -140 ) ( 140 140 ) + PLACED ( {px} {py} ) {orient} ;")
@@ -1784,12 +1822,22 @@ class Floorplan:
                 hx2 = int(round((inst.x + inst.effective_width + inst.halo.right) * dbu))
                 hy2 = int(round((inst.y + inst.effective_height + inst.halo.top) * dbu))
                 blockage_lines.append(f"    - PLACEMENT RECT ( {hx1} {hy1} ) ( {hx2} {hy2} ) ;")
+        for b in getattr(self, "blockages", []):
+            bx = b.get("box") or []
+            if len(bx) == 4:
+                bx1, by1, bx2, by2 = [int(round(float(v) * dbu)) for v in bx]
+                soft_s = " + SOFT" if b.get("soft") else ""
+                blockage_lines.append(f"    - PLACEMENT{soft_s} RECT ( {bx1} {by1} ) ( {bx2} {by2} ) ;")
         if blockage_lines:
             lines.append(f"BLOCKAGES {len(blockage_lines)} ;")
             lines.extend(blockage_lines)
             lines.append("END BLOCKAGES")
 
         # 7. Power Distribution Network (SPECIALNETS)
+        _ic_pdn = SSAForge.get_interconnect(getattr(self.project, "pdk", None))
+        _rail_l = _ic_pdn.get("rail_layer", "met1")
+        _v_l = _ic_pdn.get("v_stripe_layer", "met4")
+        _h_l = _ic_pdn.get("h_stripe_layer", "met5")
         sp_lines = ["SPECIALNETS 2 ;"]
         # VDD
         sp_lines.append("    - VDD ( * VPWR ) ( * vccd1 ) + USE POWER")
@@ -1798,17 +1846,17 @@ class Floorplan:
             r_y = cy1_dbu + r_idx * site_h_dbu
             if r_idx % 2 == 0:
                 prefix = "      + ROUTED" if first_segment else "      NEW"
-                sp_lines.append(f"{prefix} met1 480 + SHAPE FOLLOWPIN ( {cx1_dbu} {r_y} ) ( {cx2_dbu} {r_y} )")
+                sp_lines.append(f"{prefix} {_rail_l} 480 + SHAPE FOLLOWPIN ( {cx1_dbu} {r_y} ) ( {cx2_dbu} {r_y} )")
                 first_segment = False
         trunk_step = 60000
         t_x = cx1_dbu + 30000
         while t_x <= (cx2_dbu - 30000):
-            sp_lines.append(f"      NEW met4 1600 + SHAPE STRIPE ( {t_x} {cy1_dbu} ) ( {t_x} {cy2_dbu} )")
+            sp_lines.append(f"      NEW {_v_l} 1600 + SHAPE STRIPE ( {t_x} {cy1_dbu} ) ( {t_x} {cy2_dbu} )")
             t_x += trunk_step
         strap_step = 80000
         s_y = cy1_dbu + 40000
         while s_y <= (cy2_dbu - 40000):
-            sp_lines.append(f"      NEW met5 3200 + SHAPE STRIPE ( {cx1_dbu} {s_y} ) ( {cx2_dbu} {s_y} )")
+            sp_lines.append(f"      NEW {_h_l} 3200 + SHAPE STRIPE ( {cx1_dbu} {s_y} ) ( {cx2_dbu} {s_y} )")
             s_y += strap_step
         sp_lines.append("      ;")
 
@@ -1819,15 +1867,15 @@ class Floorplan:
             r_y = cy1_dbu + r_idx * site_h_dbu
             if r_idx % 2 == 1:
                 prefix = "      + ROUTED" if first_segment else "      NEW"
-                sp_lines.append(f"{prefix} met1 480 + SHAPE FOLLOWPIN ( {cx1_dbu} {r_y} ) ( {cx2_dbu} {r_y} )")
+                sp_lines.append(f"{prefix} {_rail_l} 480 + SHAPE FOLLOWPIN ( {cx1_dbu} {r_y} ) ( {cx2_dbu} {r_y} )")
                 first_segment = False
         t_x = cx1_dbu + 60000
         while t_x <= (cx2_dbu - 30000):
-            sp_lines.append(f"      NEW met4 1600 + SHAPE STRIPE ( {t_x} {cy1_dbu} ) ( {t_x} {cy2_dbu} )")
+            sp_lines.append(f"      NEW {_v_l} 1600 + SHAPE STRIPE ( {t_x} {cy1_dbu} ) ( {t_x} {cy2_dbu} )")
             t_x += trunk_step
         s_y = cy1_dbu + 80000
         while s_y <= (cy2_dbu - 40000):
-            sp_lines.append(f"      NEW met5 3200 + SHAPE STRIPE ( {cx1_dbu} {s_y} ) ( {cx2_dbu} {s_y} )")
+            sp_lines.append(f"      NEW {_h_l} 3200 + SHAPE STRIPE ( {cx1_dbu} {s_y} ) ( {cx2_dbu} {s_y} )")
             s_y += strap_step
         sp_lines.append("      ;")
         sp_lines.append("END SPECIALNETS")
@@ -1925,7 +1973,7 @@ class Floorplan:
                 "mb": self.margins.bottom
             },
             "macros": macro_data,
-            "blockages": [],
+            "blockages": list(getattr(self, "blockages", [])),
             "regions": reg_data,
             "power_domains": []
         }
@@ -2020,6 +2068,7 @@ class Floorplan:
             if "halo" in m and isinstance(m["halo"], (list, tuple)) and len(m["halo"]) == 4:
                 macro.set_halo(left=m["halo"][0], bottom=m["halo"][1], right=m["halo"][2], top=m["halo"][3])
 
+        self.blockages = [dict(b) for b in state.get("blockages", []) if isinstance(b, dict) and len(b.get("box", [])) == 4]
         self._notify_physical_mutation()
         return state
 

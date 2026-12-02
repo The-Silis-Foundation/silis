@@ -37,6 +37,7 @@ class DEFParser:
         self.signal_routes = [] 
         self.regions = []
         self.blockages = []
+        self.soft_blockages = []
         self.dbu = 1000.0    
         self.std_coords_flat = [] # [x, y, w, h, ...] for zero-overhead C++ ingest
         self.tap_coords = []
@@ -210,7 +211,7 @@ class DEFParser:
                             is_macro = False
                             x, y = 0, 0
                     
-                    if current_comp_name and ("PLACED" in line or "FIXED" in line or "COVER" in line):
+                    if current_comp_name and "+ UNPLACED" not in line and ("+ PLACED" in line or "+ FIXED" in line or "+ COVER" in line):
                         coord_match = re.search(r'\(\s*(-?\d+)\s+(-?\d+)\s*\)\s*([A-Za-z0-9_]+)?', line)
                         if coord_match:
                             x = int(coord_match.group(1))
@@ -331,12 +332,21 @@ class DEFParser:
 
                 # --- BLOCKAGES ---
                 elif current_section == "BLOCKAGES":
+                    if line.lstrip().startswith("-"):
+                        self._in_soft_blk = False
+                    if "+ SOFT" in line or "+ PARTIAL" in line:
+                        self._in_soft_blk = True
                     if "RECT" in line:
                         coord_match = re.search(r'RECT\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)', line)
                         if coord_match:
                             x1, y1 = int(coord_match.group(1)), int(coord_match.group(2))
                             x2, y2 = int(coord_match.group(3)), int(coord_match.group(4))
-                            self.blockages.append(QRectF(x1, y1, x2-x1, y2-y1))
+                            if getattr(self, "_in_soft_blk", False):
+                                self.soft_blockages.append(QRectF(x1, y1, x2-x1, y2-y1))
+                            else:
+                                self.blockages.append(QRectF(x1, y1, x2-x1, y2-y1))
+                    if ";" in line:
+                        self._in_soft_blk = False
 
                 # --- ROUTING (FINAL RECT FIX) ---
                 elif current_section in ["NETS", "SPECIALNETS"]:
@@ -504,6 +514,7 @@ class DefLoadWorker(QThread):
 
                         blk = data.get("blockages", {})
                         self.blockages = []
+                        self.soft_blockages = []
                         bx = blk.get("x", [])
                         by = blk.get("y", [])
                         bw = blk.get("w", [])
@@ -730,6 +741,9 @@ class FastSiliconPeeker(QWidget):
             self.core.clear_highlight()
 
     def check_refresh(self):
+        # Skip mid-write timer reloads while an MCP EDA job is mutating temp.def
+        if getattr(getattr(self, "ide", None), "_mcp_job_active", False):
+            return
         if self.current_def_path and os.path.exists(self.current_def_path):
             mtime = os.path.getmtime(self.current_def_path)
             size = os.path.getsize(self.current_def_path)
@@ -750,10 +764,11 @@ class FastSiliconPeeker(QWidget):
             return
 
         if hasattr(self, '_load_worker') and self._load_worker and self._load_worker.isRunning():
+            self._pending_def_path = path
             return
 
-        self.last_mtime = mtime
-        self._last_size = size
+        self._pending_def_path = None
+        self._inflight_def_meta = (mtime, size)
 
         # Show non-blocking spinner in status bar if IDE available
         if self.ide and hasattr(self.ide, 'statusBar'):
@@ -761,12 +776,22 @@ class FastSiliconPeeker(QWidget):
 
         self._load_worker = DefLoadWorker(path, getattr(self, 'ide', None), self)
         self._load_worker.def_loaded.connect(self._on_def_loaded)
+        self._load_worker.finished.connect(self._drain_pending_def)
         self._load_worker.start()
         if os.environ.get("SILIS_HEADLESS_TEST") == "1":
             self._load_worker.wait(1500)
 
+    def _drain_pending_def(self):
+        pending = getattr(self, "_pending_def_path", None)
+        self._pending_def_path = None
+        if pending and (not self._load_worker or not self._load_worker.isRunning()):
+            self.load_def_file(pending)
+
     def _on_def_loaded(self, parsed_def):
         if parsed_def:
+            meta = getattr(self, "_inflight_def_meta", None)
+            if meta:
+                self.last_mtime, self._last_size = meta
             was_first = self.first_load
             self.def_data = parsed_def
             self.redraw()
@@ -1470,10 +1495,23 @@ class FastSiliconPeeker(QWidget):
         if pin_x: self.core.load_pins(pin_x, pin_y, pin_w, pin_h, pin_names)
         if pwr_x: self.core.load_power(pwr_x, pwr_y, pwr_w, pwr_h)
         if sig_x1: self.core.load_signals(sig_x1, sig_y1, sig_x2, sig_y2)
-        if reg_x: self.core.load_regions(reg_x, reg_y, reg_w, reg_h, reg_names)
-        if vi_x and hasattr(self.core, 'load_voltage_islands'):
-            self.core.load_voltage_islands(vi_x, vi_y, vi_w, vi_h, vi_volts, vi_names)
+        # Filter out PD_* voltage islands from opaque load_regions / load_voltage_islands so cells and PDN rings remain visible
+        _non_pd = [(x, y, w, h, n) for x, y, w, h, n in zip(reg_x, reg_y, reg_w, reg_h, reg_names) if not str(n).startswith("PD_")]
+        if _non_pd:
+            self.core.load_regions([t[0] for t in _non_pd], [t[1] for t in _non_pd], [t[2] for t in _non_pd], [t[3] for t in _non_pd], [t[4] for t in _non_pd])
         if blk_x: self.core.load_blockages(blk_x, blk_y, blk_w, blk_h)
+        if getattr(self.def_data, "soft_blockages", None):
+            if hasattr(self.core, "load_soft_blockages"):
+                sx = [r.x() for r in self.def_data.soft_blockages]
+                sy = [r.y() for r in self.def_data.soft_blockages]
+                sw = [r.width() for r in self.def_data.soft_blockages]
+                sh = [r.height() for r in self.def_data.soft_blockages]
+                self.core.load_soft_blockages(sx, sy, sw, sh)
+            elif hasattr(self.core, "scene") and callable(self.core.scene) and self.core.scene() is not None:
+                soft_pen = QPen(QColor(255, 165, 0, 180), 0)
+                soft_pen.setStyle(Qt.PenStyle.DashLine)
+                for r in self.def_data.soft_blockages:
+                    self.core.scene().addRect(r, soft_pen, QBrush(Qt.BrushStyle.NoBrush))
         
         if self.first_load:
             self.core.fit_in_view()

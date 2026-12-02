@@ -67,11 +67,11 @@ with silis.Pipeline(proj) as pipe:
 
     # C. OpenROAD Init
     print("\n>>> Step 3: Backend Design Init...")
-    pipe.init()
+    pipe._init_db()
 
     # D. Floorplan Completely in Python (NO manual script reading!)
     print("\n>>> Step 4: Floorplanning 100% via Python dict arguments...")
-    pipe.floorplan(
+    pipe.spec_floorplan(
         die_area=(0, 0, 2400, 2400),
         core_margin=(20, 20, 20, 20),
         macros=[
@@ -104,15 +104,15 @@ with silis.Pipeline(proj) as pipe:
 
     # F. Welltap & Endcap insertion with Python flags
     print("\n>>> Step 6: Well-Tap & Endcap Insertion (distance=14, endcap_cpp=1)...")
-    pipe.tapcells(distance=14, endcap_cpp=1)
+    pipe.spec_tapcells(distance=14, endcap_cpp=1)
 
     # G. PDN Synthesis
     print("\n>>> Step 7: Power Distribution Network (PDN) Synthesis...")
-    pipe.pdn()
+    pipe.spec_pdn()
 
     # H. IO Pin Placement with Python flags (met3 hor, met2 ver)
     print("\n>>> Step 8: IO Pin Placement (hor_layers='met3', ver_layers='met2')...")
-    pipe.iopins(hor_layers="met3", ver_layers="met2")
+    pipe.spec_iopins(hor_layers="met3", ver_layers="met2")
 
     # I. Placement with Python density and padding flags
     print("\n>>> Step 9: Standard Cell Placement (density=0.40, pad_left=2, pad_right=2)...")

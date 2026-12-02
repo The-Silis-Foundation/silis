@@ -15,21 +15,54 @@ from PyQt6.QtWidgets import (
     QPushButton, QTextEdit, QGroupBox, QFormLayout, QMessageBox,
     QTabWidget, QWidget, QSplitter
 )
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QThread
 from PyQt6.QtGui import QFont
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
+
+class _OpenRAMCompileWorker(QThread):
+    """Runs VLSIDA OpenRAM compilation off the Qt main thread."""
+    log_line = pyqtSignal(str)
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, kwargs: Dict[str, Any], parent=None):
+        super().__init__(parent)
+        self._kwargs = kwargs
+
+    def run(self):
+        try:
+            from pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+        except ImportError:
+            from silis.core.pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+        try:
+            res = OpenRAMCompiler.compile(progress_cb=lambda s: self.log_line.emit(s), **self._kwargs)
+            self.finished_ok.emit(res)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
 class OpenRAMStudioDialog(QDialog):
     """
     Industrial EDA OpenRAM Macro Studio.
-    Allows engineers to select word capacity (1KB to 16KB), word width (8, 16, 32, 64-bit),
-    write mask granularity, operating corners, and generate the physical design LEF,
-    Liberty timing file (.lib), and Verilog simulation model.
+    Allows engineers to select word capacity (512B to 16KB), word width (8, 16, 32, 64-bit),
+    write mask granularity, operating corners, and compile genuine 6T-bitcell GDS, LEF,
+    Liberty (.lib), SPICE, and Verilog models via integrated OpenRAM.
     """
     macro_generated = pyqtSignal(dict)
 
     PRESET_CONFIGS = [
+        {
+            "name": "sky130_sram_512byte_1rw_32x128_8",
+            "capacity_kb": 0.5,
+            "words": 128,
+            "width": 32,
+            "wmask": 4,
+            "wmask_width": 8,
+            "ports": "1RW (Single Port)",
+            "area_um": "474.0 x 182.2",
+            "description": "512 Byte (128 x 32) Single-Port 6T OpenRAM with Byte-Level Write Mask"
+        },
         {
             "name": "sky130_sram_1kbyte_1rw1r_32x256_8",
             "capacity_kb": 1,
@@ -125,7 +158,8 @@ class OpenRAMStudioDialog(QDialog):
 
         self.cb_preset = QComboBox()
         for p in self.PRESET_CONFIGS:
-            self.cb_preset.addItem(f"{p['capacity_kb']}KB ({p['words']}x{p['width']}b) - {p['name']}", p)
+            cap_txt = f"{int(p['capacity_kb'] * 1024)}B" if p["capacity_kb"] < 1 else f"{int(p['capacity_kb'])}KB"
+            self.cb_preset.addItem(f"{cap_txt} ({p['words']}x{p['width']}b) - {p['name']}", p)
         self.cb_preset.currentIndexChanged.connect(self._on_preset_changed)
         f_lay.addRow("Standard Macro:", self.cb_preset)
 
@@ -186,6 +220,10 @@ class OpenRAMStudioDialog(QDialog):
         self.txt_lib.setReadOnly(True)
         self.preview_tabs.addTab(self.txt_lib, "Liberty Timing (.lib)")
 
+        self.txt_compile_log = QTextEdit()
+        self.txt_compile_log.setReadOnly(True)
+        self.preview_tabs.addTab(self.txt_compile_log, "Compiler Log")
+
         splitter.addWidget(self.preview_tabs)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 6)
@@ -222,6 +260,12 @@ class OpenRAMStudioDialog(QDialog):
         self.cb_width.setCurrentText(str(preset["width"]))
         self.cb_width.blockSignals(False)
 
+        if hasattr(self, "cb_ports"):
+            ports_str = str(preset.get("ports", "")).upper()
+            self.cb_ports.blockSignals(True)
+            self.cb_ports.setCurrentIndex(1 if "1RW1R" not in ports_str else 0)
+            self.cb_ports.blockSignals(False)
+
         self._recalculate_specs()
 
     def _recalculate_specs(self):
@@ -240,7 +284,8 @@ class OpenRAMStudioDialog(QDialog):
         self.lbl_footprint.setText(f"{core_w:.1f} µm x {core_h:.1f} µm ({area_mm2:.3f} mm²)")
 
         # Generate live previews
-        macro_name = f"sky130_sram_{int(cap_kb) if cap_kb >= 1 else 1}kbyte_1rw1r_{width}x{words}_8"
+        cap_label = f"{int(cap_kb)}kbyte" if cap_kb >= 1 else f"{cap_bytes}byte"
+        macro_name = f"sky130_sram_{cap_label}_1rw1r_{width}x{words}_8"
         self._update_previews(macro_name, words, width)
 
     def _update_previews(self, macro_name, words, width):
@@ -382,44 +427,118 @@ END LIBRARY
         preset = self.cb_preset.currentData() or {}
         words = self.spin_words.value()
         width = int(self.cb_width.currentText())
-        cap_bytes = (words * width) // 8
-        cap_kb = cap_bytes / 1024.0
-        macro_name = f"sky130_sram_{int(cap_kb) if cap_kb >= 1 else 1}kbyte_1rw1r_{width}x{words}_8"
+        is_1rw = self.cb_ports.currentIndex() == 1
+        num_rw_ports = 1
+        num_r_ports = 0 if is_1rw else 1
+        write_size = 8 if "8-bit" in self.cb_wmask.currentText() else width
 
-        # Find project root
+        try:
+            from pdkmanagers.macro.openram_compiler import canonical_sram_name
+        except ImportError:
+            from silis.core.pdkmanagers.macro.openram_compiler import canonical_sram_name
+
+        macro_name = canonical_sram_name(
+            word_size=width,
+            num_words=words,
+            write_size=write_size,
+            num_rw_ports=num_rw_ports,
+            num_r_ports=num_r_ports,
+            tech_name="sky130",
+        )
         proj_root = getattr(self.parent(), "cwd", os.getcwd())
-        rtl_dir = os.path.join(proj_root, "rtl")
-        os.makedirs(rtl_dir, exist_ok=True)
+        if hasattr(self, "txt_compile_log"):
+            self.txt_compile_log.clear()
+            self.txt_compile_log.append(f"[OpenRAM] Starting 6T-bitcell compile for {macro_name} ({words}x{width}, ports={'1RW' if is_1rw else '1RW1R'})...")
+            self.preview_tabs.setCurrentWidget(self.txt_compile_log)
 
-        stub_path = os.path.join(rtl_dir, f"{macro_name}_stub.v")
-        with open(stub_path, "w", encoding="utf-8") as f:
-            f.write(self.txt_stub.toPlainText())
+        self.btn_compile.setEnabled(False)
+        self.btn_compile.setText("Compiling 6T Macro...")
 
-        # Update project config
+        kwargs = {
+            "word_size": width,
+            "num_words": words,
+            "write_size": write_size,
+            "num_rw_ports": num_rw_ports,
+            "num_r_ports": num_r_ports,
+            "words_per_row": 4 if words >= 64 else 2,
+            "num_spare_rows": 1,
+            "num_spare_cols": 1,
+            "route_supplies": "ring",
+            "tech_name": "sky130",
+            "macro_name": macro_name,
+            "project_dir": proj_root,
+        }
+        self._worker = _OpenRAMCompileWorker(kwargs, parent=self)
+        self._worker.log_line.connect(self._on_compile_log)
+        self._worker.finished_ok.connect(self._on_compile_finished)
+        self._worker.failed.connect(self._on_compile_failed)
+        self._worker.start()
+
+    def _on_compile_log(self, line: str):
+        if hasattr(self, "txt_compile_log"):
+            self.txt_compile_log.append(line)
+
+    def _on_compile_finished(self, res: Dict[str, Any]):
+        self.btn_compile.setEnabled(True)
+        self.btn_compile.setText("Compile & Add to Project")
+        macro_name = res.get("macro_name", "sky130_sram")
+        v_path = res.get("v") or ""
+        gds_path = res.get("gds") or ""
+        lef_path = res.get("lef") or ""
+        lib_path = res.get("lib") or ""
+
+        if v_path and os.path.isfile(v_path):
+            with open(v_path, "r", encoding="utf-8", errors="replace") as f:
+                self.txt_stub.setPlainText(f.read())
+        if lef_path and os.path.isfile(lef_path):
+            with open(lef_path, "r", encoding="utf-8", errors="replace") as f:
+                self.txt_lef.setPlainText(f.read()[:24000])
+        if lib_path and os.path.isfile(lib_path):
+            with open(lib_path, "r", encoding="utf-8", errors="replace") as f:
+                self.txt_lib.setPlainText(f.read()[:24000])
+
+        proj_root = getattr(self.parent(), "cwd", os.getcwd())
         p_cfg = getattr(self.parent(), "project_config", self.project_config) or {}
         macros = p_cfg.get("macros", [])
         if macro_name not in macros:
             macros.append(macro_name)
         p_cfg["macros"] = macros
 
-        rtl_files = p_cfg.get("rtl_files", [])
-        rel_stub = os.path.relpath(stub_path, proj_root)
-        if rel_stub not in rtl_files:
-            rtl_files.append(rel_stub)
-        p_cfg["rtl_files"] = rtl_files
+        if v_path and os.path.isfile(v_path):
+            rtl_dir = os.path.join(proj_root, "rtl")
+            os.makedirs(rtl_dir, exist_ok=True)
+            dst_v = os.path.join(rtl_dir, os.path.basename(v_path))
+            if os.path.abspath(v_path) != os.path.abspath(dst_v):
+                shutil.copy2(v_path, dst_v)
+            rel_v = os.path.relpath(dst_v, proj_root)
+            rtl_files = p_cfg.get("rtl_files", [])
+            if rel_v not in rtl_files:
+                rtl_files.append(rel_v)
+            p_cfg["rtl_files"] = rtl_files
+            if hasattr(self.parent(), "open_file_in_editor"):
+                self.parent().open_file_in_editor(dst_v)
 
         if hasattr(self.parent(), "save_project_state"):
             self.parent().save_project_state()
-        if hasattr(self.parent(), "open_file_in_editor"):
-            self.parent().open_file_in_editor(stub_path)
         if hasattr(self.parent(), "log_system"):
-            self.parent().log_system(f"Compiled OpenRAM Macro: {macro_name} -> rtl/{os.path.basename(stub_path)}")
+            self.parent().log_system(
+                f"Compiled 6T OpenRAM Macro: {macro_name} (GDS={os.path.basename(gds_path)}, LEF={os.path.basename(lef_path)})"
+            )
 
-        QMessageBox.information(
-            self,
-            "OpenRAM Macro Compiled",
-            f"Successfully compiled memory macro:\n\n{macro_name}\n\n"
-            f"• Verilog Stub emitted: {rel_stub}\n"
-            f"• Registered in project .silisproj under macros list."
-        )
+        self.macro_generated.emit(res)
+        if os.environ.get("SILIS_HEADLESS_TEST") != "1":
+            QMessageBox.information(
+                self,
+                "OpenRAM Macro Compiled",
+                f"Successfully compiled 6T-bitcell SRAM macro:\n\n{macro_name}\n\n"
+                f"GDS: {gds_path}\nLEF: {lef_path}\nLIB: {lib_path}",
+            )
         self.accept()
+
+    def _on_compile_failed(self, err: str):
+        self.btn_compile.setEnabled(True)
+        self.btn_compile.setText("Compile & Add to Project")
+        if hasattr(self, "txt_compile_log"):
+            self.txt_compile_log.append(f"[OpenRAM ERROR] {err}")
+        if os.environ.get("SILIS_HEADLESS_TEST") != "1":
+            QMessageBox.critical(self, "OpenRAM Compilation Failed", err)

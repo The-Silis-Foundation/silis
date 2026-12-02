@@ -1,0 +1,1504 @@
+"""
+silis/core/mcp/registry.py
+Tool, Resource, and Prompt registry for the Silis Industrial MCP Server.
+Enforces 100% SDK parity and live context-aware Qt6 GUI routing.
+"""
+
+import os
+import json
+import time
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    from PyQt6.QtCore import QObject, Qt, pyqtSignal, QThread
+    from PyQt6.QtWidgets import QApplication
+except Exception:
+    QObject = object
+    Qt = None
+    pyqtSignal = None
+    QThread = None
+    QApplication = None
+
+from .jobs import MCPJobManager, decode_eda_error
+
+
+if QObject is not object and pyqtSignal is not None:
+    class _GuiDispatcher(QObject):
+        _invoke_sig = pyqtSignal(object, object, object)
+
+        def __init__(self, parent: Optional[QObject] = None):
+            super().__init__(parent)
+            self._invoke_sig.connect(self._on_invoke, Qt.ConnectionType.QueuedConnection)
+
+        def _on_invoke(self, fn: Any, done_ev: Any, out_box: Any) -> None:
+            try:
+                out_box["result"] = fn()
+            except Exception as exc:
+                out_box["error"] = exc
+            finally:
+                done_ev.set()
+
+        def call(self, fn: Callable[[], Any], timeout: float = 15.0) -> Any:
+            app = QApplication.instance() if QApplication else None
+            if app is None:
+                return fn()
+            if QThread and QThread.currentThread() == app.thread():
+                return fn()
+            done_ev = threading.Event()
+            out_box: Dict[str, Any] = {}
+            self._invoke_sig.emit(fn, done_ev, out_box)
+            if not done_ev.wait(timeout=timeout):
+                raise TimeoutError("Timed out waiting for Qt main-thread GUI update")
+            if "error" in out_box:
+                raise out_box["error"]
+            return out_box.get("result")
+else:
+    class _GuiDispatcher:
+        def __init__(self, parent: Any = None):
+            pass
+
+        def call(self, fn: Callable[[], Any], timeout: float = 15.0) -> Any:
+            return fn()
+
+
+def _text_content(payload: Any, is_error: bool = False) -> Dict[str, Any]:
+    text = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
+    out = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        out["isError"] = True
+    return out
+
+
+class SilisMCPContext:
+    """
+    Stateful MCP session context bound to a single SilisIDE instance and SDK Project/Pipeline.
+    Thread-safe via project RLock and queued Qt main-thread GUI dispatch.
+    """
+
+    def __init__(self, ide: Any = None, project_path: Optional[str] = None):
+        self.ide = ide
+        self._lock = threading.RLock()
+        self._dispatcher = _GuiDispatcher(ide if isinstance(ide, QObject) else None)
+        self._notifier: Optional[Callable[[str, Dict[str, Any]], None]] = None
+        self._design_rev = 0
+        self._last_qor: Dict[str, Any] = {}
+        self._project = None
+        self._pipeline = None
+        self._bind_error: Optional[str] = None
+
+        self.jobs = MCPJobManager(progress_cb=self._on_job_progress)
+
+        init_path = project_path
+        if not init_path and ide is not None and getattr(ide, "project_config", None) and getattr(ide, "cwd", None):
+            init_path = ide.cwd
+        if init_path and os.path.exists(init_path):
+            try:
+                self._bind_project(init_path)
+            except Exception as exc:
+                self._bind_error = f"{type(exc).__name__}: {exc}"
+
+        self._tools: Dict[str, Tuple[str, Dict[str, Any], Callable[[Dict[str, Any]], Any]]] = self._build_tools()
+
+    def set_notifier(self, fn: Callable[[str, Dict[str, Any]], None]) -> None:
+        self._notifier = fn
+
+    def _on_job_progress(self, job_id: str, pct: float, msg: str) -> None:
+        if self._notifier:
+            self._notifier("notifications/progress", {"progressToken": job_id, "progress": pct, "total": 100.0, "message": msg})
+        if self.ide is not None:
+            busy = self.jobs.is_busy()
+            def _sync_ui():
+                self.ide._mcp_job_active = busy
+                if msg:
+                    tag = "ERR" if msg.startswith("ERROR:") or "FAILED" in msg else "SYS"
+                    self.ide.log_system(f"[MCP {job_id}] {msg}", tag)
+                    if hasattr(self.ide, "statusBar") and self.ide.statusBar():
+                        self.ide.statusBar().showMessage(f"[MCP {job_id}] {pct:.0f}% - {msg}" if busy else f"[MCP {job_id}] {msg}", 0 if busy else 4000)
+            self._run_gui(_sync_ui, wait=False)
+
+    def _run_gui(self, fn: Callable[[], Any], wait: bool = True) -> Any:
+        if self.ide is None:
+            return None
+        try:
+            return self._dispatcher.call(fn, timeout=15.0 if wait else 2.0)
+        except Exception:
+            return None
+
+    def _run_qt_backend(self, fn: Callable[[], Any], timeout: float = 1800.0) -> Any:
+        """
+        Executes Pipeline/HeadlessASICRunner steps that drive QProcess and QApplication.processEvents()
+        on the Qt main thread owning the QProcess and XCB event loop.
+        """
+        return self._dispatcher.call(fn, timeout=timeout)
+
+    def _submit_qt_job(
+        self,
+        name: str,
+        fn: Callable[[Callable[[float, str], None], threading.Event], Dict[str, Any]],
+        wait_seconds: float = 15.0,
+    ) -> Dict[str, Any]:
+        app = QApplication.instance() if QApplication else None
+        if app is not None and QThread is not None and QThread.currentThread() == app.thread():
+            cancel_ev = threading.Event()
+            t_start = time.time()
+            res = fn(lambda _pct, _msg: None, cancel_ev)
+            return {
+                "job_id": f"sync_{name}",
+                "name": name,
+                "status": "DONE",
+                "progress_pct": 100.0,
+                "message": "Completed",
+                "duration_s": round(time.time() - t_start, 3),
+                "result": res,
+                "error": None,
+                "error_decoded": None,
+                "log_tail": [],
+            }
+        proj_dir = getattr(self._project, "root_dir", None) if self._project is not None else None
+        return self.jobs.submit(name, fn, wait_seconds=wait_seconds, project_dir=proj_dir)
+
+    def _bind_project(self, path_or_name: str):
+        from core.sdk.project import Project
+        from core.sdk.pipeline import Pipeline
+        proj = Project.load(path_or_name)
+        prev_pipe = self._pipeline
+        def _init_on_main():
+            if prev_pipe is not None:
+                try:
+                    prev_pipe.close()
+                except Exception:
+                    pass
+            return Pipeline(proj, headless=True)
+        pipe = self._dispatcher.call(_init_on_main, timeout=20.0)
+        self._project = proj
+        self._pipeline = pipe
+        return proj, pipe
+
+    def _require_project(self):
+        with self._lock:
+            if self._project is None or self._pipeline is None:
+                if self.ide is not None and getattr(self.ide, "project_config", None) and getattr(self.ide, "cwd", None):
+                    self._bind_project(self.ide.cwd)
+            if self._project is None or self._pipeline is None:
+                detail = f" (startup bind error: {self._bind_error})" if self._bind_error else ""
+                raise RuntimeError(f"No active Silis project. Call project_manage(action='load' or 'create') first.{detail}")
+            return self._project, self._pipeline
+
+    def _sync_ide_project(self, proj_root: str) -> None:
+        if self.ide is None or not proj_root:
+            return
+        def _do():
+            if hasattr(self.ide, "open_project"):
+                cur = os.path.abspath(getattr(self.ide, "cwd", "") or "")
+                if cur != os.path.abspath(proj_root):
+                    self.ide.open_project(proj_root)
+        self._run_gui(_do)
+
+    def _route_gui(
+        self,
+        world: int,
+        subview: str = "",
+        artifact_path: Optional[str] = None,
+        heatmap: Optional[str] = None,
+        search_instance: Optional[str] = None,
+        layer_visibility: Optional[Dict[str, bool]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if self.ide is None or not hasattr(self.ide, "route_agent_context"):
+            return None
+        return self._run_gui(
+            lambda: self.ide.route_agent_context(
+                world=world,
+                subview=subview,
+                artifact_path=artifact_path,
+                heatmap=heatmap,
+                search_instance=search_instance,
+                layer_visibility=layer_visibility,
+            )
+        )
+
+    def _envelope(self, stage: str, t0: float, extra: Optional[Dict[str, Any]] = None, gui_view: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        with self._lock:
+            self._design_rev += 1
+            rev = self._design_rev
+        qor: Dict[str, Any] = {}
+        if self._project is not None:
+            try:
+                gate = self._pipeline.inspect_signoff_gate()
+                raw_gates = gate.get("gates", {})
+                all_gates = ["DRC", "LVS", "ANTENNA", "STA", "DFT", "GLS"]
+                completed = [g for g in all_gates if raw_gates.get(g, {}).get("status", "NOT_RUN") != "NOT_RUN"]
+                not_run = [g for g in all_gates if g not in completed]
+                if stage.startswith(("flow_", "inspect_", "run_drc", "job_", "test_")) or stage in ("rtl_synth", "rtl_simulate"):
+                    qor["gates"] = {k: v["status"] for k, v in raw_gates.items()}
+                    qor["completed_gates"] = completed
+                    qor["not_run_gates"] = not_run
+                    qor["flow_complete"] = len(not_run) == 0
+                    qor["gate_details"] = {
+                        g.lower(): {
+                            "status": raw_gates.get(g, {}).get("status", "NOT_RUN"),
+                            "violations": None
+                            if raw_gates.get(g, {}).get("status", "NOT_RUN") == "NOT_RUN"
+                            else raw_gates.get(g, {}).get("violations"),
+                        }
+                        for g in all_gates
+                    }
+                else:
+                    qor["flow_complete"] = len(not_run) == 0
+                qor["tapeout_ready"] = gate.get("tapeout_ready", False)
+            except Exception as exc:
+                qor["qor_error"] = f"{type(exc).__name__}: {exc}"
+            try:
+                fp = self._project.get_floorplan()
+                if fp and fp.die_width > 0:
+                    qor["die_wh"] = [fp.die_width, fp.die_height]
+                    qor["macro_count"] = len(fp.get_macros())
+            except Exception as exc:
+                qor.setdefault("qor_error", f"{type(exc).__name__}: {exc}")
+        env: Dict[str, Any] = {
+            "ok": True,
+            "design_rev": rev,
+            "stage": stage,
+            "duration_s": round(time.time() - t0, 3),
+            "gui_view": gui_view or (getattr(self.ide, "_agent_view_state", None) if self.ide else None),
+            "qor": qor,
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    # --------------------------------------------------------------------------
+    # MCP Protocol Surface: Tools / Resources / Prompts
+    # --------------------------------------------------------------------------
+    def list_tools(self) -> List[Dict[str, Any]]:
+        return [
+            {"name": name, "description": desc, "inputSchema": schema}
+            for name, (desc, schema, _) in self._tools.items()
+        ]
+
+    def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if name not in self._tools:
+            raise KeyError(f"Unknown MCP tool '{name}'")
+        _, schema, handler = self._tools[name]
+        try:
+            args = arguments or {}
+            if not isinstance(args, dict):
+                raise ValueError(f"Tool arguments for '{name}' must be a JSON object.")
+            allowed = set((schema or {}).get("properties", {}).keys())
+            unknown = sorted(set(args.keys()) - allowed)
+            if unknown:
+                raise ValueError(f"Unsupported argument(s) {unknown} for '{name}'. Allowed: {sorted(allowed)}")
+            res = handler(args)
+            if isinstance(res, dict) and "__mcp_content__" in res:
+                return {"content": res["__mcp_content__"]}
+            if isinstance(res, dict) and str(res.get("status", "")).upper() == "FAILED":
+                res.setdefault("ok", False)
+                return _text_content(res, is_error=True)
+            return _text_content(res)
+        except Exception as exc:
+            err_msg = str(exc)
+            payload: Dict[str, Any] = {
+                "ok": False,
+                "tool": name,
+                "error": f"{type(exc).__name__}: {err_msg}",
+                "error_decoded": decode_eda_error(err_msg),
+            }
+            if isinstance(exc, (NameError, AttributeError, TypeError, ImportError, KeyError)):
+                payload["internal_sdk_error"] = True
+                payload["retryable"] = False
+            return _text_content(payload, is_error=True)
+
+    def list_resources(self) -> List[Dict[str, Any]]:
+        return [
+            {"uri": "silis://project/state", "name": "Active Project State", "mimeType": "application/json"},
+            {"uri": "silis://floorplan/summary", "name": "Floorplan & Utilization Summary", "mimeType": "application/json"},
+            {"uri": "silis://power/upf", "name": "IEEE 1801 Power Domains & PST", "mimeType": "application/json"},
+            {"uri": "silis://timing/summary", "name": "Timing & SDC Summary", "mimeType": "application/json"},
+            {"uri": "silis://signoff/manifest", "name": "Pre-Tapeout Signoff Scoreboard", "mimeType": "application/json"},
+            {"uri": "silis://gui/state", "name": "Live IDE World & Viewport State", "mimeType": "application/json"},
+        ]
+
+    def read_resource(self, uri: str) -> Dict[str, Any]:
+        if uri == "silis://gui/state":
+            state = dict(getattr(self.ide, "_agent_view_state", {"world": 0, "subview": "none"})) if self.ide else {"headless": True}
+            return {"uri": uri, "mimeType": "application/json", "text": json.dumps(state, default=str)}
+
+        proj, pipe = self._require_project()
+        if uri == "silis://project/state":
+            data = {
+                "name": proj.name,
+                "root_dir": proj.root_dir,
+                "top_module": proj.top_module,
+                "pdk": proj.pdk,
+                "design_rev": self._design_rev,
+                "rtl_files": proj.get_rtl_files(),
+                "sdc_files": proj.get_sdc_files(),
+                "macros": list(getattr(proj, "macros", [])),
+                "primary_netlist": proj.get_netlist(),
+                "primary_def": proj.get_def(),
+                "primary_gds": proj.get_gds(),
+            }
+        elif uri == "silis://floorplan/summary":
+            fp = proj.get_floorplan()
+            data = {
+                "die_bbox": list(fp.get_die_bbox()),
+                "core_bbox": list(fp.get_core_bbox()),
+                "macros": [
+                    {"name": m.name, "master": m.master, "x": m.x, "y": m.y, "orient": m.orientation.value, "halo": m.halo.as_tuple()}
+                    for m in fp.get_macros()
+                ],
+                "regions": fp.get_regions(),
+                "utilization": fp.get_utilization(),
+            }
+        elif uri == "silis://power/upf":
+            from core.pdkmanagers.pdk.manager import SSAForge
+            _pdk_n = getattr(proj, "pdk", "sky130")
+            _ssa_tap = SSAForge.get(_pdk_n, "tap_cell", default=None)
+            _ssa_psw = SSAForge.get(_pdk_n, "power_switch", default="POWER_SWITCH")
+            _ssa_ls = SSAForge.get(_pdk_n, "level_shifter", default=None)
+            pnet = proj.get_power_network()
+            data = {
+                "upf_file": proj.get_upf_file(),
+                "domains": [
+                    {
+                        "name": d.name,
+                        "voltage": d.voltage,
+                        "is_top": d.is_top,
+                        "elements": d.elements,
+                        "area_box": getattr(d, "area_box", None),
+                        "isolation_rules": len(d.get_isolation_rules()),
+                        "level_shifters": len(d.get_level_shifters()),
+                        "power_switches": len(d.get_power_switches()),
+                    }
+                    for d in pnet.get_domains()
+                ],
+            }
+        elif uri == "silis://timing/summary":
+            tg = proj.get_timing_graph()
+            from core.sdk.sdc import parse_sdc_clocks
+            sdc_path = proj.primary_sdc
+            data = {
+                "primary_sdc": sdc_path,
+                "clocks": parse_sdc_clocks(sdc_path) if sdc_path and os.path.isfile(sdc_path) else [],
+                "wns_ns": tg.wns,
+                "tns_ns": tg.tns,
+            }
+        elif uri == "silis://signoff/manifest":
+            data = pipe.inspect_signoff_gate()
+        else:
+            raise KeyError(f"Unknown resource URI '{uri}'")
+        return {"uri": uri, "mimeType": "application/json", "text": json.dumps(data, default=str)}
+
+    def list_prompts(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "name": "silis_rtl_to_gds",
+                "description": "Guided RTL-to-GDS ASIC flow with pre-flight density enquiry, spatial dry-run, PnR, and signoff.",
+                "arguments": [{"name": "project_name", "description": "Target project name", "required": False}],
+            },
+            {
+                "name": "silis_fix_drc_or_timing",
+                "description": "Closed-loop diagnostic workflow to isolate and repair timing/DRC/IR hotspots.",
+                "arguments": [{"name": "focus", "description": "timing | drc | ir_drop", "required": False}],
+            },
+        ]
+
+    def get_prompt(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if name == "silis_rtl_to_gds":
+            proj = arguments.get("project_name", "<project>")
+            text = (
+                f"Design '{proj}' cleanly via Silis MCP (Declarative FPS Workflow):\n"
+                "1. sources_manage(action='add') + sdc_configure + rtl_lint + rtl_simulate.\n"
+                "2. flow_run(['synth']) (or rtl_synth) and poll job_control(action='status') until DONE -> inspect_hierarchy_and_netlist + enquire_core_budget.\n"
+                "3. power_intent(domains=[...]) + floorplan_patch(dry_run=True -> False, regions=[...], blockages=[...]).\n"
+                "4. io_configure(mode='chip') + pdn_configure(enable_ring=True, enable_trunks=True, tapcells=True) stage dual-layer PDN rings, trunks, tapcells, and pads in FloorplanSpec.\n"
+                "5. Execute the unified FPS + PnR flow: flow_run(['fps','place','cts','route','fill','gds']), polling job_control until status=='DONE'.\n"
+                "6. Verify signoff cleanly: run_drc_verify + inspect_qor('signoff_gate') + get_gui_snapshot."
+            )
+        elif name == "silis_fix_drc_or_timing":
+            focus = arguments.get("focus", "drc/timing")
+            text = (
+                f"Diagnose and repair {focus} violations:\n"
+                "1. checkpoint(action='save', tag='pre_fix').\n"
+                "2. Run inspect_qor('timing_paths' | 'drc_markers' | 'ir_drop' | 'routing_layers') and decode_eda_error on any failing code.\n"
+                "3. Capture visual context with get_gui_snapshot(heatmap='congestion' or 'ir_drop').\n"
+                "4. Apply minimal surgical fix via floorplan_patch / pdn_configure / sdc_configure or rollback via checkpoint(action='restore')."
+            )
+        else:
+            raise KeyError(f"Unknown prompt '{name}'")
+        return {"description": name, "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+
+    # --------------------------------------------------------------------------
+    # Tool Handlers
+    # --------------------------------------------------------------------------
+    def _t_project_manage(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        action = args.get("action", "summary")
+        from core.sdk.project import Project
+        import project_registry
+
+        if action == "list":
+            projs = project_registry.get_registered_projects()
+            return {"ok": True, "projects": projs, "count": len(projs)}
+        if action == "register":
+            path = args["path"]
+            project_registry.register_project(path)
+            return {"ok": True, "registered": os.path.abspath(path)}
+        if action == "create":
+            import uuid as _uuid
+            if self._project is not None:
+                _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
+                self.jobs.acquire_project_lock(self._project.root_dir, _cur_lock, "project_manage_create")
+                self.jobs.release_project_lock(self._project.root_dir, _cur_lock)
+            proj = Project.create(
+                name=args["name"],
+                top=args.get("top") or args.get("top_module"),
+                pdk=args.get("pdk", "sky130"),
+                loc=args.get("loc") or args.get("location") or args.get("path"),
+                rtl=args.get("rtl"),
+                tb=args.get("tb"),
+                sdc=args.get("sdc"),
+                macros=args.get("macros"),
+            )
+            if not args.get("rtl"):
+                _stub_v = os.path.join(proj.rtl_dir, f"{proj.top_module}.v")
+                if os.path.isfile(_stub_v):
+                    try:
+                        os.remove(_stub_v)
+                        if _stub_v in proj.rtl_files:
+                            proj.rtl_files.remove(_stub_v)
+                            proj.save()
+                    except Exception:
+                        pass
+            with self._lock:
+                self._bind_project(proj.root_dir)
+            self._sync_ide_project(proj.root_dir)
+            return self._envelope("project_create", t0, {"project": proj.to_dict()})
+        if action == "load":
+            import uuid as _uuid
+            if self._project is not None:
+                _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
+                self.jobs.acquire_project_lock(self._project.root_dir, _cur_lock, "project_manage_load")
+                self.jobs.release_project_lock(self._project.root_dir, _cur_lock)
+            path_or_name = args.get("path") or args.get("name")
+            with self._lock:
+                proj, _ = self._bind_project(path_or_name)
+            self._sync_ide_project(proj.root_dir)
+            return self._envelope("project_load", t0, {"project": proj.to_dict()})
+        if action == "summary":
+            proj, _ = self._require_project()
+            return self._envelope("project_summary", t0, {"project": proj.to_dict(), "summary": proj.summary()})
+        raise ValueError(f"Unsupported project_manage action '{action}'")
+
+    def _t_sources_manage(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        action = args.get("action", "list")
+        if action not in ("add", "list"):
+            raise ValueError(f"Unsupported sources_manage action '{action}'. Use 'add' (with kind, filename, content/paths) or 'list'.")
+        kind = (args.get("kind") or "rtl").lower()
+        paths = args.get("paths") or []
+        content = args.get("content")
+        filename = args.get("filename")
+
+        if action == "add":
+            import uuid as _uuid
+            _lock_owner = f"sync_src_{_uuid.uuid4().hex[:8]}"
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "sources_manage_add")
+            try:
+                written: List[str] = []
+                if content is not None and filename:
+                    subdir = {"rtl": "rtl", "tb": "tb", "sdc": "constr", "upf": "power", "io_config": "io"}.get(kind, "rtl")
+                    dest_dir = os.path.realpath(os.path.join(proj.root_dir, subdir))
+                    os.makedirs(dest_dir, exist_ok=True)
+                    dest = os.path.realpath(os.path.join(dest_dir, os.path.basename(filename)))
+                    if os.path.commonpath([os.path.realpath(proj.root_dir), dest]) != os.path.realpath(proj.root_dir):
+                        raise ValueError(f"Path jail violation: '{dest}' escapes project_dir.")
+                    tmp = dest + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        f.write(content)
+                    os.replace(tmp, dest)
+                    paths = list(paths) + [dest]
+                    written.append(dest)
+                if kind == "rtl" and paths:
+                    proj.add_rtl(*paths)
+                elif kind == "tb" and paths:
+                    proj.add_tb(*paths)
+                elif kind == "sdc" and paths:
+                    proj.add_sdc(*paths)
+                elif kind == "upf" and paths:
+                    for p in paths:
+                        proj.import_upf(p, copy=True)
+                elif kind == "io_config" and paths:
+                    for p in paths:
+                        proj.import_io_config(p, copy=True)
+                elif kind == "macro":
+                    proj.import_macro(
+                        macro_name=args["macro_name"],
+                        lef=args.get("lef"),
+                        lib=args.get("lib"),
+                        gds=args.get("gds"),
+                    )
+                else:
+                    raise ValueError(f"Unsupported source kind '{kind}' or missing paths")
+                first_file = (written or paths)[0] if (written or paths) else None
+                gv = self._route_gui(0, "editor", artifact_path=first_file)
+                return self._envelope("sources_add", t0, {"kind": kind, "files": written or paths}, gui_view=gv)
+            finally:
+                self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+        return self._envelope("sources_list", t0, {
+            "rtl": proj.get_rtl_files(),
+            "tb": proj.get_tb_files(),
+            "sdc": proj.get_sdc_files(),
+            "upf": proj.get_upf_file(),
+            "io_config": proj.get_pin_order_file(),
+            "macros": list(getattr(proj, "macros", [])),
+        })
+
+    def _t_sdc_configure(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        from core.sdk.sdc import SDCBuilder
+
+        sdc = SDCBuilder(args.get("design_name") or proj.top_module)
+        for clk in args.get("clocks") or []:
+            sdc.create_clock(
+                name=clk["name"],
+                period=float(clk["period"]),
+                pin=clk.get("pin"),
+                waveform=tuple(clk["waveform"]) if clk.get("waveform") else None,
+                uncertainty=clk.get("uncertainty"),
+                transition=clk.get("transition"),
+            )
+        for inp in args.get("inputs") or []:
+            sdc.inputs(float(inp["delay"]), inp["pins"], clock=inp.get("clock"))
+        for outp in args.get("outputs") or []:
+            sdc.outputs(float(outp["delay"]), outp["pins"], clock=outp.get("clock"))
+        for fp in args.get("false_paths") or []:
+            sdc.set_false_path(from_pins=fp.get("from"), to_pins=fp.get("to"), through=fp.get("through"))
+        for mc in args.get("multicycle_paths") or []:
+            sdc.set_multicycle_path(int(mc["cycles"]), from_pins=mc.get("from"), to_pins=mc.get("to"))
+
+        import uuid as _uuid
+        _lock_owner = f"sync_sdc_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "sdc_configure")
+        try:
+            out_path = os.path.join(proj.constr_dir, args.get("filename") or f"{proj.top_module}.sdc")
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            sdc.write(out_path)
+            proj.add_sdc(out_path)
+
+            val_res = None
+            if args.get("validate_netlist", True):
+                nl = proj.get_netlist()
+                if nl and os.path.isfile(nl):
+                    val_res = sdc.validate_against_netlist(nl, top_module=proj.top_module)
+
+            gv = self._route_gui(0, "editor", artifact_path=out_path)
+            return self._envelope("sdc_configure", t0, {"sdc_path": out_path, "validation": val_res}, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_rtl_lint(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        _, pipe = self._require_project()
+        res = pipe.lint()
+        gv = self._route_gui(0, "log")
+        return self._envelope("rtl_lint", t0, {"lint": res}, gui_view=gv)
+
+    def _t_rtl_simulate(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        wait_s = float(args.get("wait_seconds", 60.0))
+
+        def _run(prog, cancel):
+            prog(20.0, f"Simulating '{proj.top_module}'")
+            res = self._run_qt_backend(
+                lambda: pipe.simulate(
+                    trace_format=args.get("trace_format", "vcd"),
+                    coverage=bool(args.get("coverage", True)),
+                    timeout_sec=float(args.get("timeout_sec", 60.0)),
+                )
+            )
+            vcds = proj.get_vcd_files()
+            gv = self._route_gui(0, "waveform", artifact_path=vcds[0] if vcds else None)
+            return self._envelope("rtl_simulate", t0, {"simulation": res, "waveforms": vcds}, gui_view=gv)
+
+        return self._submit_qt_job("rtl_simulate", _run, wait_seconds=wait_s)
+
+    def _t_rtl_synth(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        wait_s = float(args.get("wait_seconds", 30.0))
+
+        def _run(prog, cancel):
+            prog(15.0, f"Synthesizing '{proj.top_module}' via Yosys")
+            rpt = self._run_qt_backend(
+                lambda: pipe.synth(
+                    corner=args.get("corner", "tt"),
+                    mcmm=args.get("mcmm"),
+                    dft=bool(args.get("dft", False)),
+                    flatten=bool(args.get("flatten", False)),
+                )
+            )
+            gv = self._route_gui(0, "log")
+            return self._envelope("rtl_synth", t0, {"synthesis": {"is_clean": rpt.is_clean, "summary": rpt.summary()}}, gui_view=gv)
+
+        return self._submit_qt_job("rtl_synth", _run, wait_seconds=wait_s)
+
+    def _t_frontend_view(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        target = args.get("target", "editor")
+        gv = self._route_gui(0, target, artifact_path=args.get("file_path"))
+        return self._envelope("frontend_view", t0, gui_view=gv)
+
+    def _t_enquire_density(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        mod = args.get("module_or_region", "core")
+        td = float(args.get("target_density", 0.40))
+        ar = float(args.get("aspect_ratio", 1.0))
+        req = proj.get_required_area(mod, target_density=td)
+        box = proj.suggest_box(mod, target_density=td, aspect_ratio=ar)
+        out: Dict[str, Any] = {"module": mod, "target_density": td, "required_area_um2": req, "suggested_box": box}
+        if args.get("area") is not None:
+            out["utilization"] = proj.get_utilization(mod, area=args["area"])
+        if args.get("num_pads") is not None:
+            cw = abs(box[2] - box[0])
+            ch = abs(box[3] - box[1])
+            out["min_die_for_pads"] = pipe.compute_minimum_die_for_pads(int(args["num_pads"]), cw, ch)
+        return self._envelope("enquire_density", t0, out)
+
+    def _t_spatial_inspect(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        _, pipe = self._require_project()
+        q = args.get("query", "empty_cavities")
+        if q == "empty_cavities":
+            res = pipe.get_empty_cavities(min_w=float(args.get("min_w", 40.0)), min_h=float(args.get("min_h", 40.0)))
+        elif q == "macro_pins":
+            res = pipe.get_macro_pin_terminals(args["inst_or_master"])
+        elif q == "channel_metrics":
+            res = pipe.get_channel_metrics(args["inst_a"], args["inst_b"], min_channel_gap=float(args.get("min_channel_gap", 35.0)))
+        elif q == "macro_affinity":
+            res = pipe.get_macro_affinity_graph()
+        else:
+            raise ValueError(f"Unknown spatial query '{q}'")
+        return self._envelope("spatial_inspect", t0, {"query": q, "data": res})
+
+    def _t_floorplan_patch(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        if str(args.get("action", "")).lower() == "inspect":
+            return self._envelope("floorplan_inspect", t0, {"spec_fps": getattr(pipe, "_spec_fps", {})})
+        from core.sdk.floorplan import Margins, Halo, Orientation
+
+        dry_run = bool(args.get("dry_run", True))
+        fp = proj.get_floorplan()
+
+        # Always run in-memory spatial simulation first when macro mutations exist
+        macros_arg = args.get("macros") or []
+        patch_muts = [
+            {"inst": m["name"], "loc": [m["x"], m["y"]], "orient": m.get("orient", "R0"), "master": m.get("master"), "halo": m.get("halo", 5.0)}
+            for m in macros_arg if "x" in m and "y" in m
+        ]
+        sim_res = pipe.simulate_floorplan_patch(patch_muts) if patch_muts else None
+        if dry_run:
+            return self._envelope("floorplan_patch_dry_run", t0, {"dry_run": True, "simulation": sim_res})
+
+        import uuid as _uuid
+        _lock_owner = f"sync_fp_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "floorplan_patch")
+        try:
+            return self._apply_floorplan_patch(args, t0, proj, pipe, fp, sim_res)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _apply_floorplan_patch(self, args: Dict[str, Any], t0: float, proj, pipe, fp, sim_res) -> Dict[str, Any]:
+        from core.sdk.floorplan import Margins, Halo, Orientation
+        macros_arg = args.get("macros") or []
+
+        if args.get("die_width") and args.get("die_height"):
+            m_arg = args.get("margins") if args.get("margins") is not None else [20.0, 20.0, 20.0, 20.0]
+            if isinstance(m_arg, dict):
+                margins = Margins(left=float(m_arg.get("left", 20.0)), bottom=float(m_arg.get("bottom", 20.0)), right=float(m_arg.get("right", 20.0)), top=float(m_arg.get("top", 20.0)))
+            elif isinstance(m_arg, list) and len(m_arg) == 4:
+                margins = Margins(*m_arg)
+            else:
+                margins = Margins(float(m_arg), float(m_arg), float(m_arg), float(m_arg))
+            fp.set_die_dimensions(float(args["die_width"]), float(args["die_height"]), margins=margins)
+
+        for m in macros_arg:
+            inst = fp.get_macro(m["name"])
+            if m.get("master") and getattr(proj, "macros", None):
+                valid_macros = [str(x) for x in proj.macros]
+                if str(m["master"]) not in valid_macros:
+                    raise ValueError(
+                        f"Macro '{m['name']}' references unknown master '{m['master']}'. "
+                        f"Registered project macros: {valid_macros}"
+                    )
+            orient = Orientation(m.get("orient", "R0"))
+            h_raw = m.get("halo", 5.0)
+            halo = Halo(h_raw, h_raw, h_raw, h_raw) if isinstance(h_raw, (int, float)) else Halo(*h_raw)
+            if inst:
+                inst.set_orientation(orient)
+                inst.set_halo(halo.left, halo.bottom, halo.right, halo.top)
+                inst.move_to(float(m["x"]), float(m["y"]))
+            else:
+                fp.add_macro(m["name"], m["master"], float(m["x"]), float(m["y"]), orientation=orient, halo=halo)
+
+        for r in args.get("regions") or []:
+            fp.add_region(r["name"], r["box"], module=r.get("module"), halo=r.get("halo", 0.0))
+
+        if "blockages" in args and args["blockages"] is not None:
+            fp.blockages.clear()
+            for blk in args["blockages"]:
+                if isinstance(blk, dict) and blk.get("box"):
+                    fp.add_blockage(blk["box"], soft=bool(blk.get("soft", False)), max_density=blk.get("max_density"), name=blk.get("name"))
+                elif isinstance(blk, (list, tuple)) and len(blk) == 4:
+                    fp.add_blockage(blk, soft=False)
+
+        if args.get("auto_place"):
+            from core.backendflow.floorplanner import solvers
+            _placed = solvers.compute_peripheral_macro_placement(
+                [{"name": m.name, "master": m.master, "w": m.width, "h": m.height} for m in fp.get_macros()],
+                die_w=fp.die_width, die_h=fp.die_height,
+                margins=(fp.margins.left, fp.margins.bottom, fp.margins.right, fp.margins.top),
+            )
+            for _pm in _placed:
+                _inst = fp.get_macro(_pm["name"])
+                if _inst:
+                    _inst.move_to(_pm["x"], _pm["y"])
+
+        fp.verify_legal_placement()
+        fp.save_session()
+        pipe.spec_floorplan(
+            die_area=[0.0, 0.0, fp.die_width, fp.die_height],
+            core_margin=(fp.margins.left, fp.margins.right, fp.margins.bottom, fp.margins.top),
+            macros=[
+                {
+                    "inst": m.name,
+                    "cell": m.master,
+                    "pos": [m.x, m.y],
+                    "loc": [m.x, m.y],
+                    "orient": m.orientation.value,
+                    "halo": [m.halo.left, m.halo.right, m.halo.bottom, m.halo.top],
+                }
+                for m in fp.get_macros()
+            ],
+            regions=[
+                {
+                    "name": rname,
+                    "module": rinfo.get("module", rname),
+                    "box": list(rinfo["box"]),
+                    "halo": list(rinfo.get("halo", [0.0, 0.0, 0.0, 0.0])),
+                }
+                for rname, rinfo in fp.get_regions().items()
+            ],
+            blockages=list(getattr(fp, "blockages", [])),
+            power_domains=proj.get_power_domains() if hasattr(proj, "get_power_domains") else None,
+        )
+        preview_def = os.path.join(proj.results_dir, ".fps_preview.def")
+        fp.export_def(preview_def)
+
+        gv = self._route_gui(1, "layout", artifact_path=preview_def)
+        return self._envelope("floorplan_patch", t0, {
+            "dry_run": False, "simulation": sim_res, "preview_def_path": preview_def,
+            "next_action": "Configure io_configure + pdn_configure, then call flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']).",
+        }, gui_view=gv)
+
+    def _t_io_configure(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_io_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "io_configure")
+        try:
+            mode = args.get("mode", "chip")
+            pipe.spec_iopins(
+                mode=mode,
+                pad_strategy=args.get("pad_strategy", "single"),
+                pad_ring_margin=float(args.get("pad_ring_margin", 250.0)),
+                upf_aware=bool(args.get("upf_aware", True)),
+                supply_pairs_per_edge=args.get("supply_pairs_per_edge"),
+                edge_assignments=args.get("edge_assignments"),
+                pin_constraints=args.get("pin_constraints"),
+            )
+            return self._envelope("io_configure", t0, {
+                "staged": True, "mode": mode,
+                "next_action": "Staged in FloorplanSpec (_spec_fps). Call pdn_configure then flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']) to synthesize pad ring and PDN.",
+            })
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_power_intent(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_pwr_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "power_intent")
+        try:
+            from core.pdkmanagers.pdk.manager import SSAForge
+            _pdk_n = getattr(proj, "pdk", "sky130")
+            _ssa_tap = SSAForge.get(_pdk_n, "tap_cell", default=None)
+            _ssa_psw = SSAForge.get(_pdk_n, "power_switch", default="POWER_SWITCH")
+            _ssa_ls = SSAForge.get(_pdk_n, "level_shifter", default=None)
+            pnet = proj.get_power_network()
+            allowed_dom_keys = {"name", "voltage", "elements", "area", "isolation_rules", "level_shifters", "power_switches", "daisy_chain_stages", "tapcell"}
+            dom_taps: Dict[str, str] = {}
+            sw_domains: List[str] = []
+            ls_rules: List[Dict[str, Any]] = []
+            for dom in args.get("domains") or []:
+                bad_dk = sorted(set(dom.keys()) - allowed_dom_keys)
+                if bad_dk:
+                    raise ValueError(f"Unsupported domain key(s) {bad_dk} on '{dom.get('name', '?')}'. Allowed: {sorted(allowed_dom_keys)}")
+                pd = pnet.create_domain(dom["name"], primary_voltage=float(dom.get("voltage", 1.8)), elements=dom.get("elements"))
+                pd.set_primary_voltage(float(dom.get("voltage", 1.8)))
+                # Idempotent reset of domain rules/switches so retries never duplicate UPF entries
+                for _attr in ("isolation_rules", "level_shifter_rules", "level_shifters", "power_switches", "switches"):
+                    if hasattr(pd, _attr) and isinstance(getattr(pd, _attr), list):
+                        getattr(pd, _attr).clear()
+                if dom.get("area"):
+                    pd.set_area(list(dom["area"]))
+                for iso in dom.get("isolation_rules") or []:
+                    pd.add_isolation_rule(clamp_value=int(iso.get("clamp_value", 0)), applies_to=iso.get("applies_to", "outputs"))
+                for ls in dom.get("level_shifters") or []:
+                    pd.add_level_shifter_rule(sink_domain=ls["sink_domain"], direction=ls.get("direction", "both"))
+                    ls_rules.append({"source_domain": dom["name"], "sink_domain": ls["sink_domain"], "direction": ls.get("direction", "both")})
+                for sw in dom.get("power_switches") or []:
+                    pd.add_power_switch(
+                        name=sw.get("name"),
+                        cell_master=sw.get("cell_master", _ssa_psw),
+                        control_port=sw.get("control_port", "sleep"),
+                        control_net=sw.get("control_net"),
+                    )
+                    if dom["name"] not in sw_domains:
+                        sw_domains.append(dom["name"])
+                if dom.get("daisy_chain_stages"):
+                    pd.configure_daisy_chain(int(dom["daisy_chain_stages"]))
+                if dom.get("tapcell"):
+                    dom_taps[dom["name"]] = str(dom["tapcell"])
+            if dom_taps:
+                prev_tap = getattr(pipe, "_spec_fps", {}).get("tapcells", {})
+                merged_taps = dict(prev_tap.get("domain_tapcells") or {})
+                merged_taps.update(dom_taps)
+                pipe.spec_tapcells(
+                    distance=float(prev_tap.get("distance", 14.0)),
+                    tapcell_master=prev_tap.get("tapcell_master", _ssa_tap),
+                    domain_tapcells=merged_taps,
+                )
+            if sw_domains or args.get("power_switches"):
+                sw_cfg = args.get("power_switches") or {}
+                pipe.spec_power_switches(
+                    cell_master=sw_cfg.get("cell_master", _ssa_psw),
+                    columns=int(sw_cfg.get("columns", 2)),
+                    pitch_um=float(sw_cfg.get("pitch_um", 20.0)),
+                    domains=sw_cfg.get("domains") or sw_domains or None,
+                    adaptive_placement=bool(sw_cfg.get("adaptive_placement", True)),
+                    shrink_wrap=bool(sw_cfg.get("shrink_wrap", True)),
+                    tile_size_um=float(sw_cfg.get("tile_size_um", 50.0)),
+                )
+            _pnet_doms = list(pnet.domains.values()) if isinstance(getattr(pnet, "domains", None), dict) else list(getattr(pnet, "domains", []) or [])
+            if _pnet_doms:
+                pipe._configured_power_domains = _pnet_doms
+            if ls_rules or args.get("level_shifters"):
+                ls_cfg = args.get("level_shifters") or {}
+                pipe.spec_level_shifters(
+                    cell_master=ls_cfg.get("cell_master", _ssa_ls),
+                    rules=ls_cfg.get("rules") or ls_rules or None,
+                )
+
+            if "psts" in args or hasattr(pnet, "psts"):
+                if hasattr(pnet, "psts") and isinstance(pnet.psts, (list, dict)):
+                    pnet.psts.clear()
+            for pst in args.get("psts") or []:
+                if not isinstance(pst, dict) or "name" not in pst or "supplies" not in pst:
+                    raise ValueError("Each PST entry in 'psts' must be a dict with 'name' and 'supplies' (e.g. {'name': 'pst_main', 'supplies': {'VDD': 1.8, 'VDD_ALU': 1.2}}).")
+                pnet.create_pst(pst["name"], pst["supplies"])
+
+            if args.get("validate", True):
+                fp = proj.get_floorplan()
+                core = list(fp.get_core_bbox()) if fp and fp.die_width > 0 else None
+                pnet.validate_fence_drc(core_area=core)
+                pnet.verify_power_intent()
+
+            upf_out = None
+            tcl_out = None
+            if args.get("export", True):
+                os.makedirs(proj.power_dir, exist_ok=True)
+                upf_out = pnet.export_upf(os.path.join(proj.power_dir, f"{proj.top_module}.upf"))
+                tcl_out = pnet.export_domain_areas_tcl(os.path.join(proj.power_dir, "domain_areas.tcl"))
+                proj.import_upf(upf_out, copy=False)
+
+            gv = self._route_gui(1, "layout", artifact_path=proj.get_def())
+            return self._envelope("power_intent", t0, {"upf_path": upf_out, "domain_areas_tcl": tcl_out}, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_pdn_configure(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_pdn_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "pdn_configure")
+        try:
+            pipe.spec_pdn(
+                enable_ring=bool(args.get("enable_ring", True)),
+                ring_width=float(args.get("ring_width", 5.0)),
+                ring_spacing=float(args.get("ring_spacing", 2.0)),
+                ring_offset=float(args.get("ring_offset", 5.0)),
+                enable_trunks=bool(args.get("enable_trunks", True)),
+                trunk_layer=args.get("trunk_layer"),
+                trunk_width=float(args.get("trunk_width", 3.2)),
+            )
+            prev_taps = getattr(pipe, "_spec_fps", {}).get("tapcells", {})
+            dom_taps = dict(prev_taps.get("domain_tapcells") or {})
+            if args.get("domain_tapcells"):
+                dom_taps.update({str(k): str(v) for k, v in dict(args["domain_tapcells"]).items()})
+            if args.get("tap_distance") is not None or args.get("tapcell_master") is not None or args.get("domain_tapcells") is not None:
+                pipe.spec_tapcells(
+                    distance=float(args.get("tap_distance") if args.get("tap_distance") is not None else prev_taps.get("distance", 14.0)),
+                    tapcell_master=args.get("tapcell_master") if args.get("tapcell_master") is not None else prev_taps.get("tapcell_master"),
+                    domain_tapcells=dom_taps,
+                )
+            return self._envelope("pdn_configure", t0, {
+                "staged": True,
+                "enable_ring": bool(args.get("enable_ring", True)),
+                "next_action": "Staged in FloorplanSpec (_spec_fps) with power rings & tapcells. Call flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']) to synthesize cleanly.",
+            })
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_flow_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        steps = args.get("steps") or []
+        if isinstance(steps, str):
+            steps = [steps]
+        if not steps:
+            raise ValueError("steps must be a non-empty list of flow stage names")
+        wait_s = float(args.get("wait_seconds", 15.0))
+
+        def _run(prog, cancel):
+            n = len(steps)
+            extra: Dict[str, Any] = {}
+
+            def _route_for_step(step_name: str):
+                s = step_name.lower()
+                if s in ("synth", "synthesis", "compile_openram", "export_macro"):
+                    return self._route_gui(0, "log")
+                if s == "cts":
+                    return self._route_gui(1, "clock_tree")
+                if s == "gds":
+                    return self._route_gui(1, "gds3d", artifact_path=proj.get_gds())
+                if s in ("init", "floorplan", "fps", "tapcells", "pdn", "iopins", "place"):
+                    return self._route_gui(1, "layout", artifact_path=proj.get_def())
+                return self._route_gui(1, "layout", artifact_path=proj.get_def())
+
+            for idx, step in enumerate(steps):
+                if cancel.is_set():
+                    break
+                prog((idx / n) * 100.0, f"Running step '{step}'")
+                if step.lower() == "export_macro":
+                    pkg = pipe.export_macro(macro_name=args.get("macro_name") or proj.top_module)
+                    extra["export_macro"] = pkg
+                elif step.lower() == "compile_openram":
+                    pkg = pipe.compile_openram(
+                        word_size=int(args.get("word_size", 32)),
+                        num_words=int(args.get("num_words", 128)),
+                        write_size=int(args.get("write_size", 8)),
+                        num_rw_ports=int(args.get("num_rw_ports", 1)),
+                        num_r_ports=int(args.get("num_r_ports", 0)),
+                        num_w_ports=int(args.get("num_w_ports", 0)),
+                        macro_name=args.get("macro_name"),
+                    )
+                    extra["openram"] = pkg
+                elif step.lower() == "fps":
+                    self._run_qt_backend(lambda: pipe.run_fps())
+                elif step.lower() in ("sta", "pat"):
+                    self._run_qt_backend(lambda: pipe.signoff("pat"))
+                elif step.lower() in ("drc", "antenna"):
+                    self._run_qt_backend(lambda s=step.lower(): pipe.signoff(s))
+                elif step.lower() == "dft":
+                    self._run_qt_backend(lambda: pipe.dft())
+                elif step.lower() == "lvs":
+                    self._run_qt_backend(lambda: pipe.lvs())
+                elif step.lower() == "gls":
+                    self._run_qt_backend(lambda: pipe.gls())
+                elif step.lower() == "tapeout":
+                    self._run_qt_backend(lambda: pipe.tapeout())
+                elif step.lower() == "signoff_all":
+                    for s_gate in ("pat", "drc", "antenna"):
+                        self._run_qt_backend(lambda sg=s_gate: pipe.signoff(sg))
+                    self._run_qt_backend(lambda: pipe.dft())
+                    self._run_qt_backend(lambda: pipe.lvs())
+                    self._run_qt_backend(lambda: pipe.gls())
+                    self._run_qt_backend(lambda: pipe.tapeout())
+                else:
+                    self._run_qt_backend(lambda s=step: pipe.run_step(s))
+                gv = _route_for_step(step)
+            if self.ide is not None:
+                self._run_gui(lambda: setattr(self.ide, "_mcp_job_active", False), wait=False)
+            gv = _route_for_step(steps[-1])
+            return self._envelope(f"flow_{steps[-1]}", t0, {"steps_completed": steps, **extra}, gui_view=gv)
+
+        return self._submit_qt_job(f"flow_{'_'.join(steps[:3])}", _run, wait_seconds=wait_s)
+
+    def _t_job_control(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        action = args.get("action", "status")
+        qor_gates: Dict[str, Any] = {}
+        if self._project is not None:
+            try:
+                gate = self._pipeline.inspect_signoff_gate()
+                raw_gates = gate.get("gates", {})
+                all_gates = ["DRC", "LVS", "ANTENNA", "STA", "DFT", "GLS"]
+                completed = [g for g in all_gates if raw_gates.get(g, {}).get("status", "NOT_RUN") != "NOT_RUN"]
+                not_run = [g for g in all_gates if g not in completed]
+                qor_gates = {
+                    "flow_complete": len(not_run) == 0,
+                    "tapeout_ready": gate.get("tapeout_ready", False),
+                    "completed_gates": completed,
+                    "not_run_gates": not_run,
+                    "gate_details": {
+                        g.lower(): {
+                            "status": raw_gates.get(g, {}).get("status", "NOT_RUN"),
+                            "violations": None
+                            if raw_gates.get(g, {}).get("status", "NOT_RUN") == "NOT_RUN"
+                            else raw_gates.get(g, {}).get("violations"),
+                        }
+                        for g in all_gates
+                    },
+                }
+            except Exception:
+                pass
+        if action == "list":
+            return {"ok": True, "jobs": self.jobs.list_jobs(), **qor_gates}
+        if action not in ("status", "cancel", "kill"):
+            raise ValueError(f"Unsupported job_control action '{action}'. Use 'status', 'list', or 'cancel'/'kill'.")
+        jid = args["job_id"]
+        if action in ("cancel", "kill"):
+            return {"ok": True, "job": self.jobs.cancel(jid), **qor_gates}
+        return {"ok": True, "job": self.jobs.get_status(jid, tail_lines=int(args.get("tail_lines", 30))), **qor_gates}
+
+    def _t_checkpoint(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_ckpt_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "checkpoint")
+        try:
+            action = args.get("action", "save")
+            tag = args.get("tag", "stage")
+            if action == "save":
+                res = pipe.save_checkpoint(tag=tag)
+            elif action == "restore":
+                res = pipe.load_checkpoint(tag=tag)
+                self._route_gui(1, "layout", artifact_path=proj.get_def())
+            elif action == "stash":
+                res = pipe.stash(name=tag)
+            elif action == "undo":
+                res = pipe.undo(name=tag)
+                self._route_gui(1, "layout", artifact_path=proj.get_def())
+            else:
+                raise ValueError(f"Unsupported checkpoint action '{action}'")
+            return self._envelope(f"checkpoint_{action}", t0, {"result": res})
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_enquire_core_budget(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        _, pipe = self._require_project()
+        res = pipe.enquire_core_budget(
+            target_std_util=float(args.get("target_std_util", 0.60)),
+            pad_margin=float(args.get("pad_margin", 250.0)),
+            halo_um=float(args.get("halo_um", 5.0)),
+            die_area=args.get("die_area"),
+        )
+        return self._envelope("enquire_core_budget", t0, {"budget": res})
+
+    def _t_enquire_power_domain(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        _, pipe = self._require_project()
+        res = pipe.enquire_power_domain_utilization(
+            domain_name=args.get("domain_name"),
+            box=args.get("box"),
+            target_density=float(args.get("target_density", 0.55)),
+        )
+        return self._envelope("enquire_power_domain_utilization", t0, res)
+
+    def _t_enquire_fence_or_region(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        _, pipe = self._require_project()
+        res = pipe.enquire_fence_or_region(
+            name_or_box=args["name_or_box"],
+            modules=args.get("modules"),
+            target_density=float(args.get("target_density", 0.55)),
+        )
+        return self._envelope("enquire_fence_or_region", t0, res)
+
+    def _t_inspect_hierarchy(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        _, pipe = self._require_project()
+        res = pipe.inspect_hierarchy_and_netlist(
+            depth=int(args.get("depth", 2)),
+            top_module=args.get("top_module"),
+        )
+        return self._envelope("inspect_hierarchy", t0, res)
+
+    def _t_inspect_qor(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        kind = args.get("kind", "signoff_gate")
+        gv = None
+        if kind == "timing_paths":
+            data = pipe.get_critical_timing_paths(top_n=int(args.get("top_n", 5)))
+        elif kind == "congestion":
+            data = pipe.get_congestion_map(threshold=float(args.get("threshold", 0.80)))
+            gv = self._route_gui(1, "heatmap", artifact_path=proj.get_def(), heatmap="congestion")
+        elif kind == "ir_drop":
+            net_name = args.get("net", "VDD")
+            data = self._run_qt_backend(lambda: pipe.get_ir_drop_map(net=net_name))
+            gv = self._route_gui(1, "heatmap", artifact_path=proj.get_def(), heatmap="ir_drop")
+        elif kind == "drc_markers":
+            data = pipe.get_drc_markers()
+        elif kind == "io_ring":
+            data = pipe.inspect_io_ring()
+        elif kind == "pdn":
+            data = pipe.inspect_pdn(net=args.get("net", "VDD"))
+        elif kind == "clock_tree":
+            data = pipe.inspect_clock_tree()
+            gv = self._route_gui(1, "clock_tree")
+        elif kind == "routing_layers":
+            data = pipe.inspect_routing_and_antennas()
+        elif kind in ("signoff_gate", "signoff_summary"):
+            data = pipe.inspect_signoff_gate()
+        else:
+            raise ValueError(f"Unsupported inspect_qor kind '{kind}'")
+        return self._envelope(f"inspect_{kind}", t0, {"kind": kind, "data": data}, gui_view=gv)
+
+    def _t_run_drc_verify(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        fp = proj.get_floorplan()
+        allow_unplaced = bool(args.get("allow_unplaced", False))
+        def_p = proj.get_def(stage=args.get("stage")) if args.get("stage") and args.get("stage") != "latest" else proj.get_def()
+        if not allow_unplaced and (not def_p or not os.path.isfile(def_p)):
+            return self._envelope("run_drc_verify", t0, {
+                "is_clean": False, "violations": 1,
+                "summary": "UNPLACED_OR_INCOMPLETE_DESIGN: No committed DEF found. Run flow_run(['fps', 'place']) before signoff DRC.",
+            })
+        rpt = fp.check_drc(def_path=def_p, allow_unplaced=allow_unplaced)
+        return self._envelope("run_drc_verify", t0, {"is_clean": rpt.is_clean, "violations": rpt.violations_count, "summary": rpt.summary()})
+
+    def _t_decode_eda_error(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return decode_eda_error(args.get("code_or_log_line", ""))
+
+    def _t_execute_sdk_python(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") != "1":
+            raise PermissionError("execute_sdk_python is disabled by default; set SILIS_MCP_ALLOW_EXEC=1 to enable.")
+        import contextlib, io, uuid as _uuid
+        t0 = time.time()
+        code = args.get("code", "")
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError("code must be a non-empty Python snippet")
+        from core.sdk.project import Project
+        from core.sdk.pipeline import Pipeline
+        from core.pdkmanagers.pdk.manager import SSAForge
+
+        proj = self._project
+        pipe = self._pipeline
+        _lock_owner = f"sync_exec_{_uuid.uuid4().hex[:8]}"
+        if proj is not None:
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "execute_sdk_python")
+        try:
+            ns: Dict[str, Any] = {
+                "proj": proj,
+                "pipe": pipe,
+                "fp": proj.get_floorplan() if proj else None,
+                "pnet": proj.get_power_network() if proj else None,
+                "Project": Project,
+                "Pipeline": Pipeline,
+                "SSAForge": SSAForge,
+                "result": None,
+            }
+            buf = io.StringIO()
+            def _exec_with_out():
+                with contextlib.redirect_stdout(buf):
+                    exec(compile(code, "<mcp_execute_sdk_python>", "exec"), ns, ns)
+            _exec_with_out() if pipe is None else self._run_qt_backend(_exec_with_out)
+            gv = None
+            if args.get("refresh_gui", True) and self._project is not None:
+                gv = self._route_gui(1, "layout", artifact_path=self._project.get_def())
+            return self._envelope("execute_sdk_python", t0, {"result": ns.get("result"), "stdout": buf.getvalue()}, gui_view=gv)
+        finally:
+            if proj is not None:
+                self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _render_headless_snapshot(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        import base64
+        from PyQt6.QtGui import QImage, QPainter, QColor, QPen
+        from PyQt6.QtCore import QByteArray, QBuffer, QIODevice
+        from core.sdk.opendb_bridge import OpenDBBridge
+
+        proj, _ = self._require_project()
+        fp = proj.get_floorplan()
+        def_p = proj.get_def()
+        geom = OpenDBBridge.extract_layout_geometry(def_p) if (def_p and os.path.isfile(def_p)) else {}
+        dbu = float(geom.get("dbu") or 1000.0)
+        if geom.get("die"):
+            die = [v / dbu for v in geom["die"]]
+            core = [v / dbu for v in (geom.get("core") or geom["die"])]
+        elif fp and fp.die_width > 0:
+            die = list(fp.get_die_bbox())
+            core = list(fp.get_core_bbox())
+        else:
+            raise RuntimeError("No floorplan die or DEF geometry available for headless snapshot.")
+
+        max_w = max(256, int(args.get("max_width", 1280)))
+        dx = max(1e-3, die[2] - die[0])
+        dy = max(1e-3, die[3] - die[1])
+        h_px = max(256, min(max_w, int(round(max_w * (dy / dx)))))
+        img = QImage(max_w, h_px, QImage.Format.Format_ARGB32)
+        img.fill(QColor("#12161c"))
+        p = QPainter(img)
+
+        def _tx(x_um, y_um, w_um, h_um):
+            px1 = int(((x_um - die[0]) / dx) * max_w)
+            px2 = int(((x_um + w_um - die[0]) / dx) * max_w)
+            py1 = int((1.0 - ((y_um + h_um - die[1]) / dy)) * h_px)
+            py2 = int((1.0 - ((y_um - die[1]) / dy)) * h_px)
+            return min(px1, px2), min(py1, py2), max(1, abs(px2 - px1)), max(1, abs(py2 - py1))
+
+        def _draw_group(g, color_hex, stroke_only=False):
+            xs, ys, ws, hs = g.get("x", []), g.get("y", []), g.get("w", []), g.get("h", [])
+            step = max(1, len(xs) // 4000)  # shortcut: decimate >4k std cells to keep render <50ms
+            col = QColor(color_hex)
+            p.setPen(QPen(col, 1))
+            p.setBrush(Qt.BrushStyle.NoBrush if stroke_only else col)
+            for i in range(0, len(xs), step):
+                p.drawRect(*_tx(xs[i] / dbu, ys[i] / dbu, ws[i] / dbu, hs[i] / dbu))
+
+        p.setPen(QPen(QColor("#8b949e"), 2)); p.drawRect(*_tx(die[0], die[1], dx, dy))
+        p.setPen(QPen(QColor("#388bfd"), 1)); p.drawRect(*_tx(core[0], core[1], core[2] - core[0], core[3] - core[1]))
+        _draw_group(geom.get("std_cells", {}), "#2ea043")
+        _draw_group(geom.get("tap_cells", {}), "#6e7681")
+        _draw_group(geom.get("power", {}), "#d29922")
+        _draw_group(geom.get("regions", {}), "#a371f7", stroke_only=True)
+        _draw_group(geom.get("macros", {}), "#f85149")
+        _draw_group(geom.get("pins", {}), "#58a6ff")
+        if not geom.get("macros") and fp:
+            p.setPen(QPen(QColor("#f85149"), 1)); p.setBrush(QColor("#f85149"))
+            for m in fp.get_macros():
+                p.drawRect(*_tx(m.x, m.y, m.width, m.height))
+        for ov in args.get("overlays") or []:
+            b = ov.get("box")
+            if b and len(b) == 4:
+                rx, ry, rw, rh = _tx(b[0], b[1], b[2] - b[0], b[3] - b[1])
+                p.setPen(QPen(QColor(ov.get("color", "#ff3b30")), 2)); p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(rx, ry, rw, rh)
+                if ov.get("label") and QApplication is not None and QApplication.instance() is not None:
+                    p.drawText(rx + 4, max(14, ry - 4), str(ov["label"]))
+        p.end()
+
+        ba = QByteArray(); buf = QBuffer(ba); buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG"); buf.close()
+        return {
+            "mime_type": "image/png",
+            "data_b64": base64.b64encode(bytes(ba)).decode("ascii"),
+            "image_px": [max_w, h_px],
+            "view_state": {"world": 1, "subview": args.get("view", "layout"), "capture_mode": "headless_odb"},
+            "world_bbox_um": die,
+        }
+
+    def _t_get_gui_snapshot(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        snap = None
+        mode = "live_qt"
+        if self.ide is not None and hasattr(self.ide, "capture_agent_snapshot"):
+            snap = self._run_gui(
+                lambda: self.ide.capture_agent_snapshot(
+                    view=args.get("view", "active"),
+                    heatmap=args.get("heatmap"),
+                    zoom_box=args.get("zoom_box"),
+                    overlays=args.get("overlays"),
+                    max_width=int(args.get("max_width", 1280)),
+                )
+            )
+        if not snap or "data_b64" not in snap or "mime_type" not in snap:
+            mode = "headless_odb"
+            snap = self._render_headless_snapshot(args)
+        meta = {
+            "ok": True,
+            "capture_mode": mode,
+            "image_px": snap["image_px"],
+            "view_state": snap["view_state"],
+            "world_bbox_um": snap["world_bbox_um"],
+        }
+        return {
+            "__mcp_content__": [
+                {"type": "image", "data": snap["data_b64"], "mimeType": snap["mime_type"]},
+                {"type": "text", "text": json.dumps(meta)},
+            ]
+        }
+
+    def _t_gui_focus(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj = self._project
+        tab = args.get("tab") or args.get("subview") or args.get("view") or ""
+        world = args.get("world")
+        if world is None:
+            tab_l = tab.lower()
+            world = 0 if tab_l in ("editor", "log", "logs", "terminal", "waveform", "waves", "schematic", "schem") else 1
+        art = args.get("artifact_path")
+        if not art and proj and int(world) == 1:
+            art = proj.get_gds() if (tab.lower() in ("gds3d", "3d", "gds")) else proj.get_def()
+        gv = self._route_gui(
+            int(world),
+            tab,
+            artifact_path=art,
+            heatmap=args.get("heatmap"),
+            search_instance=args.get("search_instance"),
+            layer_visibility=args.get("layer_visibility"),
+        )
+        return self._envelope("gui_focus", t0, gui_view=gv)
+
+    def _build_tools(self) -> Dict[str, Tuple[str, Dict[str, Any], Callable[[Dict[str, Any]], Any]]]:
+        def _obj(props: Dict[str, Any], req: Optional[List[str]] = None) -> Dict[str, Any]:
+            s: Dict[str, Any] = {"type": "object", "properties": props}
+            if req:
+                s["required"] = req
+            return s
+
+        return {
+            "project_manage": ("List, load, create, register, or summarize Silis ASIC projects and sync IDE.", _obj({
+                "action": {"type": "string", "enum": ["list", "load", "create", "register", "summary"]},
+                "name": {"type": "string"}, "path": {"type": "string"}, "top": {"type": "string"},
+                "pdk": {"type": "string"}, "loc": {"type": "string"},
+                "rtl": {"type": "array", "items": {"type": "string"}},
+                "sdc": {"type": "array", "items": {"type": "string"}},
+                "macros": {"type": "array", "items": {"type": "string"}},
+            }, ["action"]), self._t_project_manage),
+            "sources_manage": ("Add (`action='add'`, `kind`, `filename`, `content`/`paths`) or list RTL/TB/SDC/UPF/IO/Macro assets.", _obj({
+                "action": {"type": "string", "enum": ["add", "list"]},
+                "kind": {"type": "string", "enum": ["rtl", "tb", "sdc", "upf", "io_config", "macro"]},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "filename": {"type": "string"}, "content": {"type": "string"}, "macro_name": {"type": "string"},
+                "lef": {"type": "string"}, "lib": {"type": "string"}, "gds": {"type": "string"},
+            }), self._t_sources_manage),
+            "sdc_configure": ("Synthesize and validate IEEE 1497 SDC constraints against the netlist.", _obj({
+                "design_name": {"type": "string"}, "filename": {"type": "string"},
+                "clocks": {"type": "array", "items": _obj({"name": {"type": "string"}, "period": {"type": "number"}, "pin": {"type": "string"}, "waveform": {"type": "array", "items": {"type": "number"}}, "uncertainty": {"type": "number"}, "transition": {"type": "number"}}, ["name", "period"])},
+                "inputs": {"type": "array", "items": _obj({"delay": {"type": "number"}, "pins": {}, "clock": {"type": "string"}}, ["delay", "pins"])},
+                "outputs": {"type": "array", "items": _obj({"delay": {"type": "number"}, "pins": {}, "clock": {"type": "string"}}, ["delay", "pins"])},
+                "false_paths": {"type": "array", "items": {"type": "object"}},
+                "multicycle_paths": {"type": "array", "items": {"type": "object"}},
+                "validate_netlist": {"type": "boolean"},
+            }), self._t_sdc_configure),
+            "rtl_lint": ("Run Verilator lint and route GUI to frontend Log view.", _obj({}), self._t_rtl_lint),
+            "rtl_simulate": ("Simulate RTL/TB to FST/VCD and load waveforms in SignalPeeker.", _obj({
+                "trace_format": {"type": "string"}, "coverage": {"type": "boolean"}, "timeout_sec": {"type": "number"},
+            }), self._t_rtl_simulate),
+            "rtl_synth": ("Run Yosys synthesis silently (no modal) and update frontend Log/Schematic.", _obj({
+                "corner": {"type": "string"}, "mcmm": {"type": "array", "items": {"type": "string"}},
+                "dft": {"type": "boolean"}, "flatten": {"type": "boolean"}, "wait_seconds": {"type": "number"},
+            }), self._t_rtl_synth),
+            "frontend_view": ("Switch SilisIDE cleanly to a frontend pane (editor/schematic/waveform/log).", _obj({
+                "target": {"type": "string", "enum": ["editor", "schematic", "waveform", "log", "terminal"]},
+                "file_path": {"type": "string"},
+            }, ["target"]), self._t_frontend_view),
+            "enquire_density": ("Enquire module utilization, required area, suggested box, and pad-limited die.", _obj({
+                "module_or_region": {"type": "string"}, "target_density": {"type": "number"},
+                "area": {}, "aspect_ratio": {"type": "number"}, "num_pads": {"type": "integer"},
+            }), self._t_enquire_density),
+            "spatial_inspect": ("Inspect empty cavities, macro pin COG/dominant face, channel tracks, or macro affinity.", _obj({
+                "query": {"type": "string", "enum": ["empty_cavities", "macro_pins", "channel_metrics", "macro_affinity"]},
+                "min_w": {"type": "number"}, "min_h": {"type": "number"},
+                "inst_or_master": {"type": "string"}, "inst_a": {}, "inst_b": {}, "min_channel_gap": {"type": "number"},
+            }, ["query"]), self._t_spatial_inspect),
+            "floorplan_patch": ("Stage die/margin/macro/region/blockage mutations into FloorplanSpec (`action='inspect'` reads `_spec_fps`, `dry_run=True` checks collisions, `dry_run=False` saves session + preview DEF for `flow_run(['fps'])`).", _obj({
+                "action": {"type": "string", "enum": ["patch", "inspect"]},
+                "dry_run": {"type": "boolean"}, "die_width": {"type": "number"}, "die_height": {"type": "number"},
+                "margins": {},
+                "macros": {"type": "array", "items": _obj({"name": {"type": "string"}, "master": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "orient": {"type": "string"}, "halo": {}}, ["name", "x", "y"])},
+                "regions": {"type": "array", "items": _obj({"name": {"type": "string"}, "module": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}}, "halo": {}}, ["name", "box"])},
+                "blockages": {"type": "array", "items": _obj({"box": {"type": "array", "items": {"type": "number"}}, "soft": {"type": "boolean"}, "max_density": {"type": "number"}, "name": {"type": "string"}}, ["box"])},
+                "auto_place": {"type": "boolean"},
+            }), self._t_floorplan_patch),
+            "io_configure": ("Stage single/staggered IO bond-pad ring or block pins into FloorplanSpec (then run `flow_run(['fps'])`).", _obj({
+                "mode": {"type": "string", "enum": ["chip", "block"]}, "pad_strategy": {"type": "string"}, "pad_ring_margin": {"type": "number"},
+                "upf_aware": {"type": "boolean"}, "supply_pairs_per_edge": {"type": "integer"},
+                "edge_assignments": {"type": "object"}, "pin_constraints": {"type": "array", "items": {"type": "object"}},
+                "execute": {"type": "boolean"}, "wait_seconds": {"type": "number"},
+            }), self._t_io_configure),
+            "power_intent": ("Configure IEEE 1801 UPF domains, isolation, level shifters, power switches, per-domain tapcells (aliases: tap1, tap2, sw1, ls_lh, ls_hl), and PST.", _obj({
+                "domains": {"type": "array", "items": _obj({
+                    "name": {"type": "string"}, "voltage": {"type": "number"}, "elements": {"type": "array", "items": {"type": "string"}},
+                    "area": {"type": "array", "items": {"type": "number"}},
+                    "isolation_rules": {"type": "array", "items": {"type": "object"}},
+                    "level_shifters": {"type": "array", "items": _obj({"sink_domain": {"type": "string"}, "direction": {"type": "string"}}, ["sink_domain"])},
+                    "power_switches": {"type": "array", "items": {"type": "object"}},
+                    "daisy_chain_stages": {"type": "integer"}, "tapcell": {"type": "string"},
+                }, ["name"])},
+                "psts": {"type": "array", "items": {"type": "object"}},
+                "validate": {"type": "boolean"}, "export": {"type": "boolean"},
+            }), self._t_power_intent),
+            "pdn_configure": ("Stage dual-layer PDN power rings, trunks, rails, and tapcells into FloorplanSpec (then run `flow_run(['fps'])`).", _obj({
+                "enable_ring": {"type": "boolean"}, "ring_width": {"type": "number"}, "ring_spacing": {"type": "number"},
+                "ring_offset": {"type": "number"}, "enable_trunks": {"type": "boolean"}, "trunk_layer": {"type": "string"},
+                "trunk_width": {"type": "number"}, "tapcells": {"type": "boolean"}, "tap_distance": {"type": "number"},
+                "tapcell_master": {"type": "string"}, "domain_tapcells": {"type": "object"},
+                "execute": {"type": "boolean"}, "wait_seconds": {"type": "number"},
+            }), self._t_pdn_configure),
+            "flow_run": ("Execute PnR & signoff stages (`synth`, `fps`, `place`, `cts`, `route`, `fill`, `gds`, `sta`, `drc`, `antenna`, `dft`, `lvs`, `gls`, `tapeout`, `signoff_all`, `compile_openram`, `export_macro`).", _obj({
+                "steps": {"type": "array", "items": {"type": "string"}}, "wait_seconds": {"type": "number"},
+                "macro_name": {"type": "string"}, "word_size": {"type": "integer"}, "num_words": {"type": "integer"},
+                "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"}, "num_r_ports": {"type": "integer"},
+                "num_w_ports": {"type": "integer"},
+            }, ["steps"]), self._t_flow_run),
+            "job_control": ("Inspect, tail, list, or cancel/kill asynchronous EDA jobs.", _obj({
+                "action": {"type": "string", "enum": ["status", "list", "cancel", "kill"]},
+                "job_id": {"type": "string"}, "tail_lines": {"type": "integer"},
+            }, ["action"]), self._t_job_control),
+            "checkpoint": ("Save, restore, stash, or undo physical design DB checkpoints.", _obj({
+                "action": {"type": "string", "enum": ["save", "restore", "stash", "undo"]},
+                "tag": {"type": "string"},
+            }, ["action"]), self._t_checkpoint),
+            "enquire_core_budget": ("Compute die/core/pad/macro-halo/switch budget and free std-cell utilization.", _obj({
+                "target_std_util": {"type": "number"}, "pad_margin": {"type": "number"},
+                "halo_um": {"type": "number"}, "die_area": {"type": "array", "items": {"type": "number"}},
+            }), self._t_enquire_core_budget),
+            "enquire_power_domain_utilization": ("Enquire UPF PowerDomain cell area vs fence utilization and suggested box.", _obj({
+                "domain_name": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}},
+                "target_density": {"type": "number"},
+            }), self._t_enquire_power_domain),
+            "enquire_fence_or_region": ("Enquire floorplan fence/region utilization, site capacity, and suggested box.", _obj({
+                "name_or_box": {}, "modules": {"type": "array", "items": {"type": "string"}}, "target_density": {"type": "number"},
+            }, ["name_or_box"]), self._t_enquire_fence_or_region),
+            "inspect_hierarchy_and_netlist": ("Inspect netlist hierarchy, seq/comb counts, SRAM macros, and clock ports.", _obj({
+                "depth": {"type": "integer"}, "top_module": {"type": "string"},
+            }), self._t_inspect_hierarchy),
+            "inspect_qor": ("Inspect timing, congestion, IR drop, DRC clusters, IO ring, PDN, CTS, routing, or signoff gate.", _obj({
+                "kind": {"type": "string", "enum": [
+                    "timing_paths", "congestion", "ir_drop", "drc_markers",
+                    "io_ring", "pdn", "clock_tree", "routing_layers", "signoff_gate", "signoff_summary",
+                ]},
+                "top_n": {"type": "integer"}, "threshold": {"type": "number"}, "net": {"type": "string"},
+            }, ["kind"]), self._t_inspect_qor),
+            "run_drc_verify": ("Run geometric + OpenROAD check_placement DRC verification on DEF.", _obj({
+                "stage": {"type": "string"}, "allow_unplaced": {"type": "boolean"},
+            }), self._t_run_drc_verify),
+            "decode_eda_error": ("Decode OpenROAD/Yosys/KLayout error codes using eda_error_registry.json.", _obj({
+                "code_or_log_line": {"type": "string"},
+            }, ["code_or_log_line"]), self._t_decode_eda_error),
+            "execute_sdk_python": ("Execute Python directly against live proj/fp/pipe/pnet SDK objects (assign `result`).", _obj({
+                "code": {"type": "string"}, "refresh_gui": {"type": "boolean"},
+            }, ["code"]), self._t_execute_sdk_python),
+            "get_gui_snapshot": ("Capture live Qt6/OpenGL PNG snapshot with calibrated micron bbox and optional CAD overlays.", _obj({
+                "view": {"type": "string"}, "heatmap": {"type": "string"},
+                "zoom_box": {"type": "array", "items": {"type": "number"}},
+                "overlays": {"type": "array", "items": {"type": "object"}}, "max_width": {"type": "integer"},
+            }), self._t_get_gui_snapshot),
+            "gui_focus": ("Focus Frontend/Backend IDE pane, heatmap, metal visibility, or search instance live.", _obj({
+                "world": {"type": "integer"}, "tab": {"type": "string"}, "artifact_path": {"type": "string"},
+                "heatmap": {"type": "string"}, "search_instance": {"type": "string"}, "layer_visibility": {"type": "object"},
+            }), self._t_gui_focus),
+        }

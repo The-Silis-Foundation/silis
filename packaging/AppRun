@@ -121,7 +121,10 @@ elif [ -d "$APPDIR/usr/lib/tcltk/x86_64-linux-gnu/tclreadline2.3.8" ]; then
     export TCLRL_LIBRARY="$APPDIR/usr/lib/tcltk/x86_64-linux-gnu/tclreadline2.3.8"
 fi
 
-# 7. Verilator compilation optimization & ccache fallback
+# 7. Verilator compilation optimization, bundled headers/libs (lz4/zlib), & ccache fallback
+export CPLUS_INCLUDE_PATH="$APPDIR/usr/include:$APPDIR/third-party/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
+export CPATH="$APPDIR/usr/include:$APPDIR/third-party/include${CPATH:+:$CPATH}"
+export LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/usr/lib/x86_64-linux-gnu:$APPDIR/third-party/ordlibs${LIBRARY_PATH:+:$LIBRARY_PATH}"
 if ! command -v ccache &>/dev/null; then
     export OBJCACHE=""
 fi

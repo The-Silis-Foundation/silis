@@ -328,12 +328,14 @@ class PowerDomain:
     def add_level_shifter_rule(
         self,
         sink_domain: str,
-        shifter_cell: str = "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_1",
+        shifter_cell: Optional[str] = None,
         direction: str = "both",
         rule_type: Optional[str] = None,
         location: str = "self"
     ) -> LevelShifterRule:
         """Declares an IEEE 1801 level shifter rule between this domain and sink_domain."""
+        if sink_domain == self.name:
+            raise ValueError(f"Level shifter sink_domain cannot equal source domain '{self.name}'.")
         rule_name = f"ls_{self.name}_to_{sink_domain}"
         rule = LevelShifterRule(
             name=rule_name,
@@ -617,7 +619,7 @@ class PowerNetwork:
                     )
 
         if violations:
-            raise DRCViolationError(violation_count=len(violations), report_path="; ".join(violations))
+            raise DRCViolationError(f"{len(violations)} DRC violation(s): {'; '.join(violations)}")
 
         return violations
 

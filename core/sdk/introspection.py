@@ -14,7 +14,7 @@ import os
 import re
 import json
 import subprocess
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Tuple, Union
 
 
 class PhysicalDesignIntrospector:
@@ -78,7 +78,8 @@ except Exception:
     pass
 """
                 try:
-                    cmd = ["openroad", "-exit", "-python", "-c", py_code]
+                    from .opendb_bridge import resolve_openroad_bin
+                    cmd = [resolve_openroad_bin(), "-exit", "-python", "-c", py_code]
                     p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
                     if "___CONGESTION___True" in p.stdout:
                         # Log indicates congestion exists
@@ -305,7 +306,8 @@ except Exception:
     pass
 """
             try:
-                cmd = ["openroad", "-exit", "-python", "-c", py_code]
+                from .opendb_bridge import resolve_openroad_bin
+                cmd = [resolve_openroad_bin(), "-exit", "-python", "-c", py_code]
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
                 if "___SILIS_DRC_MARKERS___" in res.stdout:
                     j_str = res.stdout.split("___SILIS_DRC_MARKERS___")[1].strip()
@@ -331,6 +333,539 @@ except Exception:
                         })
 
         return markers
+
+    # --------------------------------------------------------------------------
+    # 6. Core Budget, Power Domain & Fence/Region Enquiry Suite
+    # --------------------------------------------------------------------------
+    @staticmethod
+    def _snap(val: float, grid: float = 0.005) -> float:
+        return round(round(float(val) / grid) * grid, 3)
+
+    def _safe_module_area(self, module: str) -> Tuple[float, str]:
+        """Resolves module area from sizes.json or falls back cleanly to netlist cell estimation."""
+        try:
+            return float(self.project.get_module_area(module)), "sizes_json"
+        except Exception:
+            pass
+        nl = self.project.get_netlist() if hasattr(self.project, "get_netlist") else None
+        if nl and os.path.isfile(nl):
+            fp = self.project.get_floorplan() if hasattr(self.project, "get_floorplan") else None
+            sizes = fp._load_standard_cell_sizes() if fp and hasattr(fp, "_load_standard_cell_sizes") else {}
+            insts = fp._discover_netlist_instances() if fp and hasattr(fp, "_discover_netlist_instances") else []
+            mod_l = (module or "").lower()
+            area = 0.0
+            for iname, master in insts:
+                if "sram" in master.lower():
+                    continue
+                if mod_l in ("", "core", "top", "all", getattr(self.project, "top_module", "").lower()):
+                    w, h = sizes.get(master, (1.38, 2.72))
+                    area += w * h
+                elif iname.lower().startswith(f"{mod_l}/") or mod_l in iname.lower():
+                    w, h = sizes.get(master, (1.38, 2.72))
+                    area += w * h
+            return round(area, 3), "netlist_est"
+        return 0.0, "unavailable"
+
+    def enquire_core_budget(
+        self,
+        target_std_util: float = 0.60,
+        pad_margin: float = 250.0,
+        halo_um: float = 5.0,
+        die_area: Optional[List[float]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Pre-floorplan physical budget breakdown across die, pad ring, macros, halos,
+        power switches, and effective standard-cell row utilization.
+        """
+        import math
+        if target_std_util <= 0.0 or target_std_util > 1.0:
+            raise ValueError(f"target_std_util must be in (0.0, 1.0], got {target_std_util}")
+
+        fp = self.project.get_floorplan() if hasattr(self.project, "get_floorplan") else None
+        std_cell_area, area_src = self._safe_module_area("core")
+
+        # Resolve core/die bounds
+        if die_area and len(die_area) == 4:
+            dw = abs(float(die_area[2]) - float(die_area[0]))
+            dh = abs(float(die_area[3]) - float(die_area[1]))
+            core_w = max(0.0, dw - 2.0 * pad_margin)
+            core_h = max(0.0, dh - 2.0 * pad_margin)
+        elif fp and fp.die_width > 0.0 and fp.die_height > 0.0:
+            dw, dh = fp.die_width, fp.die_height
+            core_w, core_h = fp.get_core_dimensions()
+        else:
+            db_die = getattr(self.pipe.db, "die_area", (0.0, 0.0, 0.0, 0.0))
+            db_core = getattr(self.pipe.db, "core_area", (0.0, 0.0, 0.0, 0.0))
+            dw = max(0.0, db_die[2] - db_die[0])
+            dh = max(0.0, db_die[3] - db_die[1])
+            core_w = max(0.0, db_core[2] - db_core[0])
+            core_h = max(0.0, db_core[3] - db_core[1])
+
+        die_total = round(dw * dh, 3)
+        core_total = round(core_w * core_h, 3)
+        pad_ring_area = round(max(0.0, die_total - core_total), 3)
+
+        # Compute macro bodies + halos
+        macro_body_area = 0.0
+        macro_halo_area = 0.0
+        placed_macros = fp.get_macros() if fp else []
+        if placed_macros:
+            for m in placed_macros:
+                mw, mh = m.effective_width, m.effective_height
+                macro_body_area += mw * mh
+                macro_halo_area += (mw + m.halo.left + m.halo.right) * (mh + m.halo.bottom + m.halo.top) - (mw * mh)
+        else:
+            spatial = getattr(self.pipe, "spatial", None)
+            macros_cfg = getattr(self.project, "macros", []) or []
+            for m_cell in macros_cfg:
+                dim = self.project.get_macro_dimensions(m_cell) if hasattr(self.project, "get_macro_dimensions") else None
+                if dim:
+                    mw, mh = dim
+                    macro_body_area += mw * mh
+                    macro_halo_area += (mw + 2.0 * halo_um) * (mh + 2.0 * halo_um) - (mw * mh)
+                elif spatial:
+                    g = spatial._resolve_macro_geometry(m_cell)
+                    mw, mh = g.get("width", 0.0), g.get("height", 0.0)
+                    macro_body_area += mw * mh
+                    macro_halo_area += (mw + 2.0 * halo_um) * (mh + 2.0 * halo_um) - (mw * mh)
+
+        switch_overhead = 0.0
+        if fp and getattr(fp, "extra_components", None):
+            for cname, comp in fp.extra_components.items():
+                if "psw" in cname or "pwr_sw" in cname or "POWER_SWITCH" in comp.get("master", ""):
+                    switch_overhead += 24.84 * 5.44  # double-height switch keepout footprint
+
+        avail_row_area = max(0.0, core_total - macro_body_area - macro_halo_area - switch_overhead)
+        eff_std_util = round(std_cell_area / avail_row_area, 4) if avail_row_area > 0.0 else (999.0 if std_cell_area > 0 else 0.0)
+        total_util = round((std_cell_area + macro_body_area) / core_total, 4) if core_total > 0.0 else 0.0
+
+        req_row_area = (std_cell_area / target_std_util) if std_cell_area > 0 else 0.0
+        rec_core_area = max(1000.0, macro_body_area + macro_halo_area + switch_overhead + req_row_area)
+        rec_side = math.sqrt(rec_core_area)
+        rec_cw = self._snap(math.ceil(rec_side / 0.460) * 0.460)
+        rec_ch = self._snap(math.ceil(rec_side / 2.720) * 2.720)
+
+        regime = "unallocated"
+        if core_total > 0.0:
+            if avail_row_area < std_cell_area:
+                regime = "std_cell_overflow"
+            elif pad_ring_area > core_total:
+                regime = "pad_limited"
+            else:
+                regime = "core_limited"
+
+        return {
+            "die_area_um2": die_total,
+            "core_area_um2": core_total,
+            "pad_ring_area_um2": pad_ring_area,
+            "macro_body_area_um2": round(macro_body_area, 3),
+            "macro_halo_area_um2": round(macro_halo_area, 3),
+            "switch_overhead_area_um2": round(switch_overhead, 3),
+            "available_std_row_area_um2": round(avail_row_area, 3),
+            "std_cell_area_um2": round(std_cell_area, 3),
+            "std_cell_area_source": area_src,
+            "effective_std_utilization": eff_std_util,
+            "total_core_utilization": total_util,
+            "regime": regime,
+            "recommended_core_wh": [rec_cw, rec_ch],
+            "recommended_die_wh": [self._snap(rec_cw + 2 * pad_margin), self._snap(rec_ch + 2 * pad_margin)],
+        }
+
+    def enquire_power_domain_utilization(
+        self,
+        domain_name: Optional[str] = None,
+        box: Optional[List[float]] = None,
+        target_density: float = 0.55,
+    ) -> Dict[str, Any]:
+        """
+        Inspects cell area vs physical fence area for a UPF PowerDomain (or all non-top domains).
+        Factors in switch overhead and suggests grid/row-legal bounding boxes.
+        """
+        import math
+        if target_density <= 0.0 or target_density > 1.0:
+            raise ValueError(f"target_density must be in (0.0, 1.0], got {target_density}")
+
+        pnet = self.project.get_power_network() if hasattr(self.project, "get_power_network") else None
+        domains = pnet.get_domains() if pnet else []
+        if domain_name:
+            domains = [d for d in domains if d.name == domain_name]
+            if not domains:
+                raise KeyError(f"PowerDomain '{domain_name}' not found.")
+
+        out_domains = []
+        for dom in domains:
+            elements = list(getattr(dom, "elements", []) or [])
+            elem_area = 0.0
+            matched_elems = {}
+            for el in elements:
+                a, _ = self._safe_module_area(el)
+                elem_area += a
+                matched_elems[el] = round(a, 3)
+
+            sw_list = dom.get_power_switches() if hasattr(dom, "get_power_switches") else []
+            sw_area = len(sw_list) * (24.84 * 5.44)
+            f_box = box if (box and domain_name and len(box) == 4) else getattr(dom, "area_box", None)
+
+            fence_area = 0.0
+            actual_util = None
+            legal = True
+            if f_box and len(f_box) == 4:
+                fw = abs(float(f_box[2]) - float(f_box[0]))
+                fh = abs(float(f_box[3]) - float(f_box[1]))
+                fence_area = round(fw * fh, 3)
+                eff_fence = max(1.0, fence_area - sw_area)
+                actual_util = round(elem_area / eff_fence, 4)
+                if elem_area > eff_fence:
+                    legal = False
+
+            req_area = (elem_area / target_density) + sw_area
+            side = math.sqrt(max(100.0, req_area))
+            sug_w = self._snap(math.ceil(side / 0.460) * 0.460)
+            sug_h = self._snap(math.ceil(side / 2.720) * 2.720)
+            ox = self._snap(float(f_box[0])) if f_box and len(f_box) == 4 else 50.0
+            oy = self._snap(round(float(f_box[1]) / 2.720) * 2.720) if f_box and len(f_box) == 4 else 54.40
+
+            out_domains.append({
+                "domain": dom.name,
+                "voltage": getattr(dom, "voltage", 1.8),
+                "is_top": getattr(dom, "is_top", False),
+                "elements": matched_elems,
+                "total_element_area_um2": round(elem_area, 3),
+                "switch_count": len(sw_list),
+                "switch_overhead_um2": round(sw_area, 3),
+                "fence_box": list(f_box) if f_box else None,
+                "fence_area_um2": fence_area,
+                "utilization": actual_util,
+                "legal": legal,
+                "suggested_fence_box": [ox, oy, self._snap(ox + sug_w), self._snap(oy + sug_h)],
+            })
+
+        return {"domains": out_domains, "count": len(out_domains)}
+
+    def enquire_fence_or_region(
+        self,
+        name_or_box: Union[str, List[float]],
+        modules: Optional[List[str]] = None,
+        target_density: float = 0.55,
+    ) -> Dict[str, Any]:
+        """
+        Inspects a floorplan fence or region box for std-cell utilization, intersecting macro keepouts,
+        row/site capacity, and suggested grid/row-legal bounding box.
+        """
+        import math
+        fp = self.project.get_floorplan() if hasattr(self.project, "get_floorplan") else None
+        regions = fp.get_regions() if fp else {}
+        reg_name = None
+        box = None
+        mod_list = list(modules or [])
+
+        if isinstance(name_or_box, str):
+            reg_name = name_or_box
+            if reg_name in regions:
+                box = list(regions[reg_name]["box"])
+                if not mod_list and regions[reg_name].get("module"):
+                    mod_list = [regions[reg_name]["module"]]
+            elif not mod_list:
+                mod_list = [reg_name]
+        elif isinstance(name_or_box, (list, tuple)) and len(name_or_box) == 4:
+            box = [float(c) for c in name_or_box]
+        else:
+            raise ValueError(f"Expected region name or 4-element box, got {name_or_box}")
+
+        cell_area = 0.0
+        for m in (mod_list or ["core"]):
+            a, _ = self._safe_module_area(m)
+            cell_area += a
+
+        macro_overlap_area = 0.0
+        box_area = 0.0
+        site_capacity = 0
+        perimeter_um = 0.0
+        util = None
+
+        if box:
+            x1, y1, x2, y2 = box
+            w = max(0.0, x2 - x1)
+            h = max(0.0, y2 - y1)
+            box_area = round(w * h, 3)
+            perimeter_um = round(2.0 * (w + h), 3)
+            site_capacity = int(h // 2.720) * int(w // 0.460)
+            if fp:
+                for m in fp.get_macros():
+                    hx1, hy1, hx2, hy2 = m.get_halo_bbox()
+                    ox1, oy1 = max(x1, hx1), max(y1, hy1)
+                    ox2, oy2 = min(x2, hx2), min(y2, hy2)
+                    if ox2 > ox1 and oy2 > oy1:
+                        macro_overlap_area += (ox2 - ox1) * (oy2 - oy1)
+            eff = max(1.0, box_area - macro_overlap_area)
+            util = round(cell_area / eff, 4)
+
+        req_area = max(100.0, (cell_area / max(0.05, target_density)) + macro_overlap_area)
+        side = math.sqrt(req_area)
+        sug_w = self._snap(math.ceil(side / 0.460) * 0.460)
+        sug_h = self._snap(math.ceil(side / 2.720) * 2.720)
+        ox = self._snap(box[0]) if box else 20.0
+        oy = self._snap(round(box[1] / 2.720) * 2.720) if box else 21.76
+
+        return {
+            "name": reg_name or "custom_box",
+            "modules": mod_list,
+            "box": box,
+            "box_area_um2": box_area,
+            "macro_keepout_overlap_um2": round(macro_overlap_area, 3),
+            "site_capacity": site_capacity,
+            "perimeter_um": perimeter_um,
+            "cell_area_um2": round(cell_area, 3),
+            "utilization": util,
+            "suggested_box": [ox, oy, self._snap(ox + sug_w), self._snap(oy + sug_h)],
+        }
+
+    # --------------------------------------------------------------------------
+    # 7. Deep Hierarchy, I/O Ring, PDN, CTS, Routing & Signoff Gate Inspections
+    # --------------------------------------------------------------------------
+    def inspect_hierarchy_and_netlist(self, depth: int = 2, top_module: Optional[str] = None) -> Dict[str, Any]:
+        """Inspects netlist/RTL hierarchy, seq vs comb ratio, hard macros, and clock/reset candidates."""
+        top = top_module or getattr(self.project, "top_module", "top")
+        nl_path = self.project.get_netlist() if hasattr(self.project, "get_netlist") else None
+        from .sdc import extract_netlist_clock_ports
+
+        seq_cells = 0
+        comb_cells = 0
+        macros_found: List[Dict[str, str]] = []
+        submodules: Dict[str, int] = {}
+        clock_ports: List[str] = []
+
+        if nl_path and os.path.isfile(nl_path):
+            clock_ports = extract_netlist_clock_ports(nl_path, top_module=top)
+            fp = self.project.get_floorplan() if hasattr(self.project, "get_floorplan") else None
+            insts = fp._discover_netlist_instances() if fp and hasattr(fp, "_discover_netlist_instances") else []
+            macro_set = set(getattr(self.project, "macros", []) or [])
+            for iname, master in insts:
+                parts = iname.split("/")
+                if len(parts) > 1:
+                    prefix = "/".join(parts[: max(1, min(depth, len(parts) - 1))])
+                    submodules[prefix] = submodules.get(prefix, 0) + 1
+                m_low = master.lower()
+                if master in macro_set or "sram" in m_low:
+                    macros_found.append({"inst": iname, "master": master})
+                elif any(k in m_low for k in ("dfxtp", "dfrtp", "dfstp", "dfbbp", "dlxtp", "flop", "dff")):
+                    seq_cells += 1
+                else:
+                    comb_cells += 1
+
+        try:
+            mods = self.project.get_modules()
+        except Exception:
+            mods = sorted(list(submodules.keys()))
+
+        return {
+            "top_module": top,
+            "netlist_path": nl_path,
+            "modules": mods,
+            "submodule_cell_counts": submodules,
+            "sequential_cells": seq_cells,
+            "combinational_cells": comb_cells,
+            "macro_instances": macros_found,
+            "clock_ports": clock_ports,
+        }
+
+    def inspect_io_ring(self) -> Dict[str, Any]:
+        """Inspects per-edge I/O pin/pad counts, supply return presence, and corner keepouts."""
+        fp = self.project.get_floorplan() if hasattr(self.project, "get_floorplan") else None
+        dw = fp.die_width if fp and fp.die_width > 0 else 0.0
+        dh = fp.die_height if fp and fp.die_height > 0 else 0.0
+        if dw <= 0.0:
+            db_die = getattr(self.pipe.db, "die_area", (0.0, 0.0, 0.0, 0.0))
+            dw = max(0.0, db_die[2] - db_die[0])
+            dh = max(0.0, db_die[3] - db_die[1])
+
+        edges: Dict[str, List[Dict[str, Any]]] = {"NORTH": [], "SOUTH": [], "EAST": [], "WEST": []}
+        pads: List[Dict[str, Any]] = []
+        pg_pads: List[str] = []
+
+        db_pins = self.pipe.db.get_pins() if hasattr(self.pipe, "db") else []
+        for pin in db_pins:
+            px, py = pin.x, pin.y
+            d_n, d_s, d_w, d_e = abs(dh - py), abs(py), abs(px), abs(dw - px)
+            edge = min([("NORTH", d_n), ("SOUTH", d_s), ("WEST", d_w), ("EAST", d_e)], key=lambda kv: kv[1])[0]
+            edges[edge].append({"name": pin.name, "dir": pin.direction, "layer": pin.layer, "x": px, "y": py})
+
+        if fp and getattr(fp, "extra_components", None):
+            for cname, comp in fp.extra_components.items():
+                if "pad" in cname or "sky130_ef_io" in comp.get("master", ""):
+                    pads.append({"name": cname, "master": comp["master"], "x": comp["x"], "y": comp["y"]})
+                    if any(k in cname.lower() or k in comp["master"].lower() for k in ("vccd", "vssd", "vddio", "vssio", "vdd", "vss")):
+                        pg_pads.append(cname)
+
+        corner_ok = True
+        corner_err = None
+        if fp:
+            try:
+                fp.check_corner_collisions()
+            except Exception as e:
+                corner_ok = False
+                corner_err = str(e)
+
+        return {
+            "die_wh": [dw, dh],
+            "pin_count": len(db_pins),
+            "pins_per_edge": {k: len(v) for k, v in edges.items()},
+            "pad_count": len(pads),
+            "pg_pads": pg_pads,
+            "corner_clear": corner_ok,
+            "corner_error": corner_err,
+        }
+
+    def inspect_pdn(self, net: str = "VDD") -> Dict[str, Any]:
+        """Inspects PDN configuration, power domains/switches, and static IR drop status."""
+        ir = self.get_ir_drop_map(net=net)
+        pnet = self.project.get_power_network() if hasattr(self.project, "get_power_network") else None
+        doms = pnet.get_domains() if pnet else []
+        pdn_tcl = os.path.join(self.project.results_dir, "pdn.tcl")
+        if not os.path.isfile(pdn_tcl):
+            pdn_tcl = os.path.join(self.project.root_dir, "pdn.tcl")
+
+        return {
+            "net": net,
+            "ir_drop": ir,
+            "domain_count": len(doms),
+            "switched_domains": [d.name for d in doms if getattr(d, "power_switches", None)],
+            "pdn_tcl_present": os.path.isfile(pdn_tcl),
+            "threshold_pct": 5.0,
+            "clean": ir.get("status", "PASS") == "PASS",
+        }
+
+    def inspect_clock_tree(self) -> Dict[str, Any]:
+        """Inspects CTS skew/latency metrics and clock buffers from reports and DEF."""
+        reports_dir = self.project.reports_dir
+        skew_ps = None
+        max_lat_ns = None
+        clock_nets: List[str] = []
+        buf_count = 0
+
+        for rname in ("cts.rpt", "sta.rpt", "signoff.rpt", "timing.rpt"):
+            rp = os.path.join(reports_dir, rname)
+            if os.path.isfile(rp):
+                with open(rp, "r", errors="ignore") as f:
+                    txt = f.read()
+                m_skew = re.search(r"skew[:\s=]+([\d\.\-]+)\s*(ps|ns)?", txt, re.IGNORECASE)
+                if m_skew and skew_ps is None:
+                    val = float(m_skew.group(1))
+                    skew_ps = val * 1000.0 if (m_skew.group(2) or "").lower() == "ns" else val
+                m_lat = re.search(r"(?:max\s+)?latency[:\s=]+([\d\.\-]+)", txt, re.IGNORECASE)
+                if m_lat and max_lat_ns is None:
+                    max_lat_ns = float(m_lat.group(1))
+
+        db_res = self.pipe.db.inspect() if hasattr(self.pipe, "db") else {}
+        for inst in db_res.get("instances", []):
+            m = (inst.get("master") or "").lower()
+            n = (inst.get("name") or "").lower()
+            if "clkbuf" in m or "clkinv" in m or n.startswith("clkbuf"):
+                buf_count += 1
+
+        try:
+            nl = self.project.get_netlist()
+            if nl and os.path.isfile(nl):
+                from .sdc import extract_netlist_clock_ports
+                clock_nets = extract_netlist_clock_ports(nl, getattr(self.project, "top_module", None))
+        except Exception:
+            pass
+
+        return {
+            "clock_nets": clock_nets,
+            "clock_buffer_count": buf_count,
+            "worst_skew_ps": skew_ps,
+            "max_latency_ns": max_lat_ns,
+        }
+
+    def inspect_routing_and_antennas(self) -> Dict[str, Any]:
+        """Inspects per-layer route segments, congestion hotspots, spatial DRC clusters, and antennas."""
+        markers = self.get_drc_markers()
+        cong = self.get_congestion_map()
+        ant = self.project.get_antenna_report() if hasattr(self.project, "get_antenna_report") else None
+
+        clusters: Dict[str, Dict[str, Any]] = {}
+        for m in markers:
+            b = m.get("box", [0.0, 0.0, 0.0, 0.0])
+            bx, by = int(b[0] // 100) * 100, int(b[1] // 100) * 100
+            key = f"{bx}_{by}_{m.get('layer', 'unk')}"
+            c = clusters.setdefault(key, {"region_100um": [bx, by, bx + 100, by + 100], "layer": m.get("layer", ""), "count": 0, "types": set()})
+            c["count"] += 1
+            c["types"].add(m.get("type", "DRC"))
+
+        formatted_clusters = [
+            {**{k: v for k, v in c.items() if k != "types"}, "types": sorted(list(c["types"]))}
+            for c in sorted(clusters.values(), key=lambda x: -x["count"])
+        ]
+
+        layer_segments: Dict[str, int] = {}
+        def_path = self.project.get_def() if hasattr(self.project, "get_def") else None
+        if def_path and os.path.isfile(def_path):
+            with open(def_path, "r", errors="ignore") as f:
+                for line in f:
+                    for lay in ("li1", "met1", "met2", "met3", "met4", "met5"):
+                        if f" {lay} " in line:
+                            layer_segments[lay] = layer_segments.get(lay, 0) + 1
+
+        return {
+            "drc_marker_count": len(markers),
+            "drc_clusters": formatted_clusters[:15],
+            "congestion_hotspot_count": len(cong),
+            "congestion_hotspots": cong[:10],
+            "antenna_violations": getattr(ant, "violations_count", 0) if ant else 0,
+            "layer_segment_counts": layer_segments,
+        }
+
+    def inspect_signoff_gate(self) -> Dict[str, Any]:
+        """Unified pre-tapeout scoreboard with artifact presence and netlist staleness status."""
+        import hashlib
+        def _sha(p: Optional[str]) -> Optional[str]:
+            if not p or not os.path.isfile(p):
+                return None
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(65536), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        nl_path = self.project.get_netlist() if hasattr(self.project, "get_netlist") else None
+        nl_hash = _sha(nl_path)
+        sess_path = os.path.join(self.project.root_dir, ".silis_fp_session.json")
+        sess_hash = None
+        if os.path.isfile(sess_path):
+            try:
+                with open(sess_path, "r") as f:
+                    sess_hash = json.load(f).get("netlist_checksum")
+            except Exception:
+                pass
+        netlist_stale = bool(nl_hash and sess_hash and nl_hash != sess_hash)
+
+        gates: Dict[str, Dict[str, Any]] = {}
+        gates["SYNTH"] = {"status": "PASS" if (nl_path and os.path.isfile(nl_path)) else "NOT_RUN"}
+        def_path = self.project.get_def() if hasattr(self.project, "get_def") else None
+        gates["FLOORPLAN"] = {"status": "STALE" if netlist_stale else ("PASS" if def_path else "NOT_RUN")}
+
+        for label, getter, attr in [
+            ("DRC", self.project.get_drc_report, "is_clean"),
+            ("STA", self.project.get_signoff_report, "is_clean"),
+            ("DFT", self.project.get_dft_report, "is_clean"),
+            ("LVS", self.project.get_lvs_report, "is_clean"),
+            ("GLS", self.project.get_gls_report, "is_clean"),
+            ("ANTENNA", self.project.get_antenna_report, "is_clean"),
+        ]:
+            try:
+                rpt = getter()
+                if rpt and getattr(rpt, "file_path", None):
+                    gates[label] = {"status": "PASS" if getattr(rpt, attr, False) else "FAIL"}
+                else:
+                    gates[label] = {"status": "NOT_RUN"}
+            except Exception:
+                gates[label] = {"status": "NOT_RUN"}
+
+        gds_path = self.project.get_gds() if hasattr(self.project, "get_gds") else None
+        gates["GDS"] = {"status": "PASS" if (gds_path and os.path.isfile(gds_path)) else "NOT_RUN"}
+        ready = all(v["status"] == "PASS" for v in gates.values())
+        return {"tapeout_ready": ready, "netlist_stale": netlist_stale, "gates": gates}
 
 
 # Canonical and agentic aliases

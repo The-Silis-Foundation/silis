@@ -615,8 +615,8 @@ class Project:
                         m_name = match.group(1)
                         if m_name == cell_or_inst or cell_or_inst.endswith(m_name) or m_name.endswith(cell_or_inst):
                             return float(match.group(2)), float(match.group(3))
-                except Exception:
-                    pass
+                except Exception as _st_err:
+                    print(f"[WARN] OpenRAM stub port parse failed for {v_cand}: {_st_err}")
         return None
 
     def get_pdk_info(self) -> Optional[Dict[str, Any]]:
@@ -727,7 +727,7 @@ class Project:
         if not os.path.isfile(sizes_path):
             raise FileNotFoundError(
                 f"Design sizes report not found at '{sizes_path}'. "
-                f"Please run 'pipe.init()' or backend initialization first to extract cell sizes."
+                f"Please run 'pipe.run_fps()' or backend initialization first to extract cell sizes."
             )
 
         with open(sizes_path, "r") as f:
@@ -919,6 +919,54 @@ class Project:
         y2 = _snap(y1 + h)
         return [x1, y1, x2, y2]
 
+    def _introspector(self):
+        from types import SimpleNamespace
+        from .introspection import PhysicalDesignIntrospector
+        pipe_stub = SimpleNamespace(
+            project=self,
+            db=self.db,
+            spatial=None,
+        )
+        return PhysicalDesignIntrospector(pipe_stub)
+
+    def enquire_core_budget(
+        self,
+        target_std_util: float = 0.60,
+        pad_margin: float = 250.0,
+        halo_um: float = 5.0,
+        die_area: Optional[List[float]] = None,
+    ) -> Dict[str, Any]:
+        """Pre-floorplan budget breakdown across die, pad ring, macros, halos, and std rows."""
+        return self._introspector().enquire_core_budget(
+            target_std_util=target_std_util, pad_margin=pad_margin, halo_um=halo_um, die_area=die_area
+        )
+
+    def enquire_power_domain_utilization(
+        self,
+        domain_name: Optional[str] = None,
+        box: Optional[List[float]] = None,
+        target_density: float = 0.55,
+    ) -> Dict[str, Any]:
+        """Inspects cell area vs physical fence area for UPF PowerDomain(s)."""
+        return self._introspector().enquire_power_domain_utilization(
+            domain_name=domain_name, box=box, target_density=target_density
+        )
+
+    def enquire_fence_or_region(
+        self,
+        name_or_box: Union[str, List[float]],
+        modules: Optional[List[str]] = None,
+        target_density: float = 0.55,
+    ) -> Dict[str, Any]:
+        """Inspects a floorplan fence or region box for std-cell util and row capacity."""
+        return self._introspector().enquire_fence_or_region(
+            name_or_box=name_or_box, modules=modules, target_density=target_density
+        )
+
+    def inspect_hierarchy_and_netlist(self, depth: int = 2, top_module: Optional[str] = None) -> Dict[str, Any]:
+        """Inspects netlist/RTL module hierarchy, seq/comb counts, macros, and clocks."""
+        return self._introspector().inspect_hierarchy_and_netlist(depth=depth, top_module=top_module)
+
     # --------------------------------------------------------------------------
     # Mutation & Serialization
     # --------------------------------------------------------------------------
@@ -1010,10 +1058,40 @@ class Project:
         stub_path = os.path.join(target_dir, f"{macro_name}_stub.v")
 
         if generate_stub and not os.path.isfile(stub_path):
-            # Parse LEF if provided to build accurate Verilog stub port list
+            import re
             ports_str = ""
+            v_cand = None
+            for _cand_dir in [os.path.dirname(lef) if lef else "", os.path.expanduser(f"~/.silis/macrocache/sky130/{macro_name}")]:
+                if _cand_dir and os.path.isfile(os.path.join(_cand_dir, f"{macro_name}.v")):
+                    v_cand = os.path.join(_cand_dir, f"{macro_name}.v")
+                    break
+            if v_cand:
+                try:
+                    with open(v_cand, "r", errors="ignore") as vf:
+                        vtxt = vf.read()
+                    params: Dict[str, int] = {}
+                    for pm, pv in re.findall(r'parameter\s+(\w+)\s*=\s*(\d+)', vtxt):
+                        params[pm] = int(pv)
+                    # Strip `ifdef USE_POWER_PINS ... `endif blocks
+                    vclean = re.sub(r'`ifdef\s+USE_POWER_PINS.*?`endif', '', vtxt, flags=re.S)
+                    port_lines = []
+                    for pdir, prange, pname in re.findall(r'\b(input|output|inout)\s+(?:wire\s+|reg\s+)?(\[[^\]]+\])?\s*(\w+)', vclean):
+                        if pname in ("vccd1", "vssd1", "vdd", "gnd", "VPWR", "VGND"):
+                            continue
+                        rng = prange.strip() if prange else ""
+                        if rng:
+                            for pm, pv in params.items():
+                                rng = re.sub(rf'\b{pm}\b', str(pv), rng)
+                            rng = re.sub(r'\[(\d+)\s*-\s*1\s*:\s*0\]', lambda m: f"[{int(m.group(1))-1}:0]", rng)
+                            port_lines.append(f"    {pdir} {rng} {pname}")
+                        else:
+                            port_lines.append(f"    {pdir} {pname}")
+                    if port_lines:
+                        ports_str = ",\n".join(dict.fromkeys(port_lines))
+                except Exception as _st_err:
+                    print(f"[WARN] OpenRAM stub port parse failed for {v_cand}: {_st_err}")
             lef_cand = lef or os.path.join(target_dir, f"{macro_name}.lef")
-            if lef_cand and os.path.isfile(lef_cand):
+            if not ports_str and lef_cand and os.path.isfile(lef_cand):
                 try:
                     with open(lef_cand, "r", errors="ignore") as lf:
                         lcontent = lf.read()
@@ -1027,14 +1105,15 @@ class Project:
                                 port_lines.append(f"    {pdir_v} {pname}")
                         if port_lines:
                             ports_str = ",\n".join(port_lines)
-                except Exception:
-                    pass
+                except Exception as _st_err:
+                    print(f"[WARN] OpenRAM stub port parse failed for {v_cand}: {_st_err}")
 
             if not ports_str:
                 ports_str = "    // Empty black-box port signature\n"
 
             content = (
                 f"`timescale 1ns / 1ps\n"
+                f"(* blackbox *)\n"
                 f"module {macro_name} (\n"
                 f"{ports_str}\n"
                 f");\n"

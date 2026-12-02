@@ -134,14 +134,14 @@ ALUOutput simple_alu(bool a_in, bool b_in, bool op_sel) {
         print(f"             Synthesis status: {s_rep.status}, cells: {s_rep.cells}, area: {s_rep.area} um^2")
 
         print("[Macro Flow] 2. Floorplan (100 x 100 um)...")
-        macro_pipe.floorplan(die_area=(0, 0, 100, 100), core_margin=10.0)
+        macro_pipe.spec_floorplan(die_area=(0, 0, 100, 100), core_margin=10.0)
 
         print("[Macro Flow] 3. Tapcells and Power Grid (PDN)...")
-        macro_pipe.tapcells()
-        macro_pipe.pdn()
+        macro_pipe.spec_tapcells()
+        macro_pipe.spec_pdn()
 
         print("[Macro Flow] 4. IO Pin Placement...")
-        macro_pipe.iopins()
+        macro_pipe.spec_iopins()
 
         print("[Macro Flow] 5. Standard Cell Placement...")
         macro_pipe.place()
@@ -266,7 +266,7 @@ set_output_delay 2.0 -clock clk_pad [all_outputs]
         print(f"            Synthesis status: {c_rep.status}, cells: {c_rep.cells}, area: {c_rep.area} um^2")
 
         print("[Chip Flow] 2. Floorplan (180 x 180 um) with simple_alu macro placement...")
-        chip_pipe.floorplan(
+        chip_pipe.spec_floorplan(
             die_area=(0, 0, 180, 180),
             core_margin=15.0,
             macros=[
@@ -275,11 +275,11 @@ set_output_delay 2.0 -clock clk_pad [all_outputs]
         )
 
         print("[Chip Flow] 3. Tapcells and Power Grid (PDN)...")
-        chip_pipe.tapcells()
-        chip_pipe.pdn()
+        chip_pipe.spec_tapcells()
+        chip_pipe.spec_pdn()
 
         print("[Chip Flow] 4. IO Pin Placement...")
-        chip_pipe.iopins()
+        chip_pipe.spec_iopins()
 
         print("[Chip Flow] 5. Standard Cell Placement...")
         chip_pipe.place()

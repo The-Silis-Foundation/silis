@@ -47,10 +47,24 @@ class LayerLoadWorker(QThread):
         self.pdk_name = pdk_name
 
     def run(self):
-        from silis.core.pdkmanagers.pdk.manager import SSAForge
+        if not self.def_path or not os.path.isfile(self.def_path) or self.def_path.lower().endswith(".gds"):
+            return
+        from silis.core.pdkmanagers.pdk.manager import SSAForge, PDKManager
         pdk_paths = SSAForge.get_pdk_paths(self.pdk_name, self.pdk_base)
         tlef_path = pdk_paths.get("tech_lef", "")
         sc_lef_path = pdk_paths.get("std_cell_lef", "")
+        if not (tlef_path and os.path.isfile(tlef_path)) or not (sc_lef_path and os.path.isfile(sc_lef_path)):
+            try:
+                mgr = PDKManager()
+                req = (self.pdk_name or "sky130").lower()
+                cands = [c for c in mgr.configs if c.get("tlef") and c.get("lef") and (req in c.get("name", "").lower() or req in str(c.get("family", "")).lower())]
+                if not cands:
+                    cands = [c for c in mgr.configs if c.get("tlef") and c.get("lef")]
+                if cands:
+                    tlef_path = tlef_path or cands[0].get("tlef", "")
+                    sc_lef_path = sc_lef_path or cands[0].get("lef", "")
+            except Exception:
+                pass
         extra_lefs = list(pdk_paths.get("extra_lefs", []))
         io_site = SSAForge.get(self.pdk_name, "io_site") or "IO_SITE"
         io_csite = SSAForge.get(self.pdk_name, "io_corner_site") or "IO_CSITE"
@@ -80,6 +94,11 @@ odb_path = "{self.odb_path}"
 tlef_path = "{tlef_path}"
 sc_lef_path = "{sc_lef_path}"
 extra_lefs = {extra_lefs_json}
+_proj_macros_dir = os.path.join(os.path.dirname(os.path.dirname(def_path)), "macros")
+if os.path.isdir(_proj_macros_dir):
+    for _ml in sorted(glob.glob(os.path.join(_proj_macros_dir, "*.lef"))):
+        if _ml not in extra_lefs:
+            extra_lefs.append(_ml)
 io_site = "{io_site}"
 io_csite = "{io_csite}"
 
@@ -88,7 +107,7 @@ design = ord.Design(tech)
 db = design.getDb()
 
 loaded = False
-if os.path.isfile(odb_path) and os.path.getsize(odb_path) > 0:
+if os.path.isfile(odb_path) and os.path.getsize(odb_path) > 0 and (not os.path.isfile(def_path) or os.path.getmtime(odb_path) >= os.path.getmtime(def_path)):
     try:
         design.readDb(odb_path)
         loaded = True
@@ -130,10 +149,27 @@ dbu = float(design.getDb().getTech().getDbUnitsPerMicron())
 
 die_box = block.getDieArea()
 die = [die_box.xMin(), die_box.yMin(), die_box.xMax(), die_box.yMax()]
+core_box = block.getCoreArea()
+core = [core_box.xMin(), core_box.yMin(), core_box.xMax(), core_box.yMax()]
 
-layers_geom = {{"vias": []}}
+layers_geom = {{"vias": [], "prBoundary": [], "region": [], "blockage": []}}
 for tlayer in design.getDb().getTech().getLayers():
     layers_geom[tlayer.getName()] = []
+
+# Emit thin die/core outlines + floorplan regions/blockages so pre-place DEFs render clearly
+_bw = max(500, int((die[2] - die[0]) * 0.002))
+for _bx1, _by1, _bx2, _by2 in (die, core):
+    if _bx2 > _bx1 and _by2 > _by1:
+        layers_geom["prBoundary"].extend([
+            [_bx1, _by1, _bx2 - _bx1, _bw], [_bx1, _by2 - _bw, _bx2 - _bx1, _bw],
+            [_bx1, _by1, _bw, _by2 - _by1], [_bx2 - _bw, _by1, _bw, _by2 - _by1],
+        ])
+for _r in (block.getRegions() if hasattr(block, "getRegions") else []):
+    for _rb in _r.getBoundaries():
+        layers_geom["region"].append([_rb.xMin(), _rb.yMin(), _rb.xMax() - _rb.xMin(), _rb.yMax() - _rb.yMin()])
+for _bk in (block.getBlockages() if hasattr(block, "getBlockages") else []):
+    _bb = _bk.getBBox()
+    layers_geom["blockage"].append([_bb.xMin(), _bb.yMin(), _bb.xMax() - _bb.xMin(), _bb.yMax() - _bb.yMin()])
 
 def transform_rect(xform, x1, y1, x2, y2):
     p1 = odb.Point(x1, y1)
@@ -380,7 +416,8 @@ print("___SILIS_LAYER_JSON_START___")
 print(json.dumps(out))
 print("___SILIS_LAYER_JSON_END___")
 """
-        cmd = ["openroad", "-exit", "-python", "-c", py_script]
+        from core.sdk.opendb_bridge import resolve_openroad_bin
+        cmd = [resolve_openroad_bin(), "-exit", "-python", "-c", py_script]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
             if "___SILIS_LAYER_JSON_START___" in p.stdout:
@@ -405,16 +442,36 @@ print("___SILIS_LAYER_JSON_END___")
             inst_x, inst_y, inst_w, inst_h = [], [], [], []
             inst_names, inst_masters, is_macro, inst_categories = [], [], [], []
             inst_lookup = {}
-            for mx, my, mw, mh, mname in parser.macro_items:
-                inst_x.append(mx); inst_y.append(my); inst_w.append(mw); inst_h.append(mh)
-                inst_names.append(mname); inst_masters.append(parser.comp_masters.get(mname, "macro"))
-                is_macro.append(True); inst_categories.append(1)
-                inst_lookup[mname] = {
-                    "master": parser.comp_masters.get(mname, "macro"),
-                    "type": "BLOCK", "category": "MACRO",
-                    "x": mx, "y": my, "w": mw, "h": mh,
-                    "orient": parser.comp_orients.get(mname, "R0"), "terms": []
-                }
+            macro_set = {m[4] for m in getattr(parser, "macro_items", [])}
+            comps_map = getattr(parser, "comps_map", {}) or {}
+            comp_masters = getattr(parser, "comp_masters", {}) or {}
+            comp_orients = getattr(parser, "comp_orients", {}) or {}
+            if comps_map:
+                for cname, rect in comps_map.items():
+                    cx, cy, cw, ch = float(rect.left()), float(rect.top()), float(rect.width()), float(rect.height())
+                    is_mac = cname in macro_set
+                    mname = comp_masters.get(cname, "macro" if is_mac else "stdcell")
+                    inst_x.append(cx); inst_y.append(cy); inst_w.append(cw); inst_h.append(ch)
+                    inst_names.append(cname); inst_masters.append(mname)
+                    is_macro.append(is_mac); inst_categories.append(1 if is_mac else 0)
+                    inst_lookup[cname] = {
+                        "master": mname,
+                        "type": "BLOCK" if is_mac else "CORE",
+                        "category": "MACRO" if is_mac else "STDCELL",
+                        "x": cx, "y": cy, "w": cw, "h": ch,
+                        "orient": comp_orients.get(cname, "R0"), "terms": []
+                    }
+            else:
+                for mx, my, mw, mh, mname in getattr(parser, "macro_items", []):
+                    inst_x.append(mx); inst_y.append(my); inst_w.append(mw); inst_h.append(mh)
+                    inst_names.append(mname); inst_masters.append(comp_masters.get(mname, "macro"))
+                    is_macro.append(True); inst_categories.append(1)
+                    inst_lookup[mname] = {
+                        "master": comp_masters.get(mname, "macro"),
+                        "type": "BLOCK", "category": "MACRO",
+                        "x": mx, "y": my, "w": mw, "h": mh,
+                        "orient": comp_orients.get(mname, "R0"), "terms": []
+                    }
             fallback_data = {
                 "dbu": parser.dbu,
                 "die": die,
@@ -474,6 +531,7 @@ class LayerViewerPanel(QWidget):
         self._last_loaded_mtime = 0
         self._last_loaded_size = 0
         self._load_worker = None
+        self._pending_reload = None
 
         # Wire Signals
         self.canvas_widget.instance_clicked.connect(self.on_instance_selected)
@@ -499,13 +557,13 @@ class LayerViewerPanel(QWidget):
             bool(self.inst_lookup)):
             return
 
-        # Avoid redundant concurrent workers
+        # Queue latest reload if a worker is already active so final post-step DEF is never dropped
         if self._load_worker and self._load_worker.isRunning():
+            self._pending_reload = (def_path, pdk_root)
             return
 
-        self._last_loaded_path = def_path
-        self._last_loaded_mtime = mtime
-        self._last_loaded_size = size
+        self._pending_reload = None
+        self._inflight_meta = (def_path, mtime, size)
 
         home_dir = os.path.expanduser("~")
         pdk_base = pdk_root or os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
@@ -546,13 +604,23 @@ class LayerViewerPanel(QWidget):
 
         self._load_worker = LayerLoadWorker(def_path, odb_path, pdk_base, proj_dir, pdk_name=proj_pdk, parent=self)
         self._load_worker.data_loaded.connect(self._on_worker_data_loaded)
+        self._load_worker.finished.connect(self._drain_pending_reload)
         self._load_worker.start()
 
     def _on_worker_data_loaded(self, data: dict):
         if data:
+            meta = getattr(self, "_inflight_meta", None)
+            if meta:
+                self._last_loaded_path, self._last_loaded_mtime, self._last_loaded_size = meta
             self._apply_opendb_data(data)
         if self.ide and hasattr(self.ide, 'statusBar'):
             self.ide.statusBar().showMessage("Layer Geometry Ready", 3000)
+
+    def _drain_pending_reload(self):
+        pending = getattr(self, "_pending_reload", None)
+        self._pending_reload = None
+        if pending and (not self._load_worker or not self._load_worker.isRunning()):
+            self.load_layout_from_opendb(pending[0], pdk_root=pending[1])
 
     def _apply_opendb_data(self, data: dict):
         self.core.clear()

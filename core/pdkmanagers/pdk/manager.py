@@ -324,21 +324,142 @@ class SSAForge:
         }
 
     @classmethod
+    def _get_raw_alias_dict(cls, pdk_name: Optional[str] = None) -> dict:
+        if not hasattr(cls, "_RAW_ALIASES_CACHE"):
+            import json
+            _p = os.path.join(os.path.dirname(__file__), "pdk_aliases.json")
+            try:
+                cls._RAW_ALIASES_CACHE = json.load(open(_p))
+            except Exception:
+                cls._RAW_ALIASES_CACHE = {}
+        family = cls.resolve_pdk_key(pdk_name)
+        raw = cls._RAW_ALIASES_CACHE.get(family)
+        if not raw and pdk_name:
+            raw = cls._RAW_ALIASES_CACHE.get(str(pdk_name).lower())
+        return raw if isinstance(raw, dict) else {}
+
+    @classmethod
     def get_interconnect(cls, pdk_name: Optional[str] = None) -> dict:
         """Returns normalized routing and PDN metal layer names for the PDK."""
         cls._ensure_initialized()
         family = cls.resolve_pdk_key(pdk_name)
         cfg = cls._CONFIGS.get(family, {})
         ic = dict(cfg.get("interconnect", {}))
-        min_l = ic.get("min_layer") or cls.get(pdk_name, "min_layer", default="met1")
-        max_l = ic.get("max_layer") or cls.get(pdk_name, "max_layer", default="met5")
+        alias_ic = cls._get_raw_alias_dict(pdk_name).get("interconnect", {})
+        if isinstance(alias_ic, dict):
+            for k, v in alias_ic.items():
+                ic.setdefault(k, v)
+        min_l = ic.get("min_layer") or ic.get("signal_min_layer") or cls.get(pdk_name, "min_layer", default="met1")
+        max_l = ic.get("max_layer") or ic.get("signal_max_layer") or cls.get(pdk_name, "max_layer", default="met5")
         return {
             "min_layer": min_l,
             "max_layer": max_l,
             "rail_layer": ic.get("rail_layer", min_l),
+            "rail_width": ic.get("rail_width", 0.48),
+            "v_stripe_layer": ic.get("v_stripe_layer", ic.get("trunk_layer", "met4" if min_l == "met1" else min_l)),
+            "h_stripe_layer": ic.get("h_stripe_layer", max_l),
+            "ring_v_layer": ic.get("ring_v_layer", ic.get("trunk_layer", "met4" if min_l == "met1" else min_l)),
+            "ring_h_layer": ic.get("ring_h_layer", max_l),
             "trunk_layer": ic.get("trunk_layer", "met4" if min_l == "met1" else min_l),
             "top_mesh_layer": ic.get("top_mesh_layer", max_l),
+            "pin_hor_layer": ic.get("pin_hor_layer", "met3" if min_l == "met1" else min_l),
+            "pin_ver_layer": ic.get("pin_ver_layer", "met2" if min_l == "met1" else min_l),
+            "pad_pin_hor_layer": ic.get("pad_pin_hor_layer", "met2" if min_l == "met1" else min_l),
+            "pad_pin_ver_layer": ic.get("pad_pin_ver_layer", "met3" if min_l == "met1" else min_l),
+            "signal_min_layer": ic.get("signal_min_layer", min_l),
+            "signal_max_layer": ic.get("signal_max_layer", max_l),
+            "clock_min_layer": ic.get("clock_min_layer", "met3" if min_l == "met1" else min_l),
+            "clock_max_layer": ic.get("clock_max_layer", max_l),
+            "rc_layer": ic.get("rc_layer", "met3" if min_l == "met1" else min_l),
+            "default_layer_adjustments": ic.get("default_layer_adjustments", {}),
         }
+
+    @classmethod
+    def get_metal_stack(cls, pdk_name: Optional[str] = None) -> list:
+        """Returns ordered bottom-to-top metal stack definitions for the PDK."""
+        cls._ensure_initialized()
+        stack = cls._get_raw_alias_dict(pdk_name).get("metal_stack")
+        if isinstance(stack, list) and stack:
+            return [dict(item) for item in stack]
+        ic = cls.get_interconnect(pdk_name)
+        return [
+            {"name": ic["rail_layer"], "direction": "H", "pitch_um": 0.34, "min_width_um": 0.14},
+            {"name": ic["pin_ver_layer"], "direction": "V", "pitch_um": 0.46, "min_width_um": 0.14},
+            {"name": ic["pin_hor_layer"], "direction": "H", "pitch_um": 0.68, "min_width_um": 0.30},
+            {"name": ic["trunk_layer"], "direction": "V", "pitch_um": 0.92, "min_width_um": 0.30},
+            {"name": ic["top_mesh_layer"], "direction": "H", "pitch_um": 3.40, "min_width_um": 1.60},
+        ]
+
+    @classmethod
+    def get_layer_range(cls, pdk_name: Optional[str], low_layer: str, high_layer: str) -> list:
+        """Returns ordered list of layer names from low_layer to high_layer inclusive."""
+        stack = cls.get_metal_stack(pdk_name)
+        names = [l["name"] for l in stack]
+        if low_layer not in names or high_layer not in names:
+            raise ValueError(f"Invalid layer range '{low_layer}'..'{high_layer}' for PDK '{pdk_name}'. Valid: {names}")
+        i1, i2 = names.index(low_layer), names.index(high_layer)
+        if i1 > i2:
+            raise ValueError(f"Layer '{low_layer}' is above '{high_layer}' in PDK '{pdk_name}'.")
+        return names[i1 : i2 + 1]
+
+    @classmethod
+    def validate_layer(cls, pdk_name: Optional[str], layer_name: str, expected_dir: Optional[str] = None) -> dict:
+        """Validates layer existence and optional H/V preferred direction against PDK metal_stack."""
+        stack = cls.get_metal_stack(pdk_name)
+        by_name = {l["name"]: l for l in stack}
+        if layer_name not in by_name:
+            raise ValueError(f"Unknown metal layer '{layer_name}' for PDK '{pdk_name}'. Valid: {list(by_name.keys())}")
+        info = by_name[layer_name]
+        if expected_dir and info.get("direction") and info["direction"].upper() != expected_dir.upper():
+            raise ValueError(
+                f"Layer '{layer_name}' has direction '{info['direction']}' in PDK '{pdk_name}', expected '{expected_dir}'."
+            )
+        return dict(info)
+
+    @classmethod
+    def get_site_config(cls, pdk_name: Optional[str] = None) -> dict:
+        """Returns standard-cell site geometry and manufacturing grid for the PDK."""
+        cls._ensure_initialized()
+        sc = cls._get_raw_alias_dict(pdk_name).get("site_config")
+        if isinstance(sc, dict) and sc:
+            return dict(sc)
+        return {
+            "name": cls.get(pdk_name, "site", default="unithd"),
+            "double_height_site": cls.get(pdk_name, "site_double", default="unithddbl"),
+            "width": 0.460,
+            "height": 2.720,
+            "double_height": 5.440,
+            "mfg_grid": 0.005,
+            "dbu": 1000,
+        }
+
+    @classmethod
+    def get_io_pad_config(cls, pdk_name: Optional[str] = None) -> dict:
+        """Returns IO bond-pad masters, dimensions, and pin patterns for the PDK."""
+        cls._ensure_initialized()
+        io_cfg = cls._get_raw_alias_dict(pdk_name).get("io_pads")
+        if isinstance(io_cfg, dict) and io_cfg:
+            return dict(io_cfg)
+        return {}
+
+    @classmethod
+    def get_power_cell_config(cls, pdk_name: Optional[str] = None) -> dict:
+        """Returns power switch, level shifter, and isolation cell metadata for the PDK."""
+        cls._ensure_initialized()
+        pc = cls._get_raw_alias_dict(pdk_name).get("power_cells")
+        if isinstance(pc, dict) and pc:
+            return dict(pc)
+        return {
+            "power_switch": {"master": cls.get(pdk_name, "power_switch", default="POWER_SWITCH")},
+            "level_shifters": {"default": cls.get(pdk_name, "level_shifter", default=""), "fallbacks": []},
+            "isolation_cells": {"default": ""},
+        }
+
+    @classmethod
+    def get_pdk_lef_paths(cls, pdk_name: Optional[str] = None, pdk_root: Optional[str] = None) -> dict:
+        """Returns resolved tech/stdcell/io/power_switch LEF paths for the PDK."""
+        paths = cls.get_pdk_paths(pdk_name, pdk_base=pdk_root)
+        return dict(paths) if isinstance(paths, dict) else {}
 
     @classmethod
     def get_exempt_cell_keywords(cls, pdk_name: Optional[str] = None) -> tuple:
@@ -371,6 +492,7 @@ class SSAForge:
         paths_cfg = cfg.get("paths", {})
 
         # Base directory resolution (preserve sky130B if explicitly requested)
+        variant_dir = "sky130B" if "sky130b" in req_lower else ("sky130A" if "sky130" in str(family).lower() else str(family))
         cfg_root = paths_cfg.get("pdk_root", "")
         if "sky130b" in req_lower:
             cand_b = os.path.expanduser("~/.silis/pdks/sky130B")
@@ -379,9 +501,18 @@ class SSAForge:
         if cfg_root:
             cfg_root = os.path.expanduser(os.path.expandvars(cfg_root))
         if pdk_base and os.path.isdir(pdk_base):
-            cfg_root = pdk_base
+            base_leaf = os.path.basename(os.path.normpath(pdk_base)).lower()
+            if os.path.isdir(os.path.join(pdk_base, "libs.ref")) or base_leaf in (variant_dir.lower(), str(family).lower()):
+                cfg_root = pdk_base
+            else:
+                for sub in (variant_dir, str(family), "sky130A", "sky130B"):
+                    cand_sub = os.path.join(pdk_base, sub)
+                    if sub and os.path.isdir(os.path.join(cand_sub, "libs.ref")):
+                        cfg_root = cand_sub
+                        break
+                else:
+                    cfg_root = pdk_base
         elif not cfg_root or not os.path.isdir(cfg_root):
-            variant_dir = "sky130B" if "sky130b" in req_lower else ("sky130A" if "sky130" in str(family).lower() else family)
             for base_cand in [
                 os.path.expanduser(f"~/.silis/pdks/{variant_dir}"),
                 os.path.expanduser(f"~/.silis/pdks/{family}"),

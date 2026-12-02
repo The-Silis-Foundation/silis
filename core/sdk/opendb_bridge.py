@@ -5,7 +5,13 @@ Wraps the embedded OpenROAD python/OpenDB environment to query die boundaries,
 cells, macros, placed instances, routing layers, pins, and exact utilization.
 """
 
-import os
+import os, shutil, json
+from core.pdkmanagers.pdk.manager import SSAForge
+
+def resolve_openroad_bin() -> str:
+    """Returns bundled third-party/bin/openroad if present, else PATH openroad."""
+    bundled = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "third-party", "bin", "openroad")
+    return bundled if os.path.isfile(bundled) else (shutil.which("openroad") or "openroad")
 import sys
 import json
 import subprocess
@@ -90,8 +96,14 @@ tlef = "{getattr(proj, 'pdk_paths', {}).get('tlef', '')}"
 home_dir = os.path.expanduser("~")
 pdk_base = os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
 if not tlef:
-    tlef = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef")
-sc_lef = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef")
+    from pdkmanagers.pdk.manager import SSAForge
+    _pdk_paths = SSAForge.get_pdk_lef_paths(getattr(proj, "pdk", None), pdk_root=pdk_base)
+    tlef = _pdk_paths.get("tlef") or _pdk_paths.get("tech_lef", "")
+    sc_lef = _pdk_paths.get("lef") or _pdk_paths.get("stdcell_lef", "")
+else:
+    from pdkmanagers.pdk.manager import SSAForge
+    _pdk_paths = SSAForge.get_pdk_lef_paths(getattr(proj, "pdk", None), pdk_root=pdk_base)
+    sc_lef = _pdk_paths.get("lef") or _pdk_paths.get("stdcell_lef", "")
 
 try:
     odb.read_lef(db, tlef)
@@ -115,6 +127,9 @@ for sdir in ["{proj.root_dir}/rtl", "{proj.root_dir}/constr", "{proj.root_dir}/s
         except: pass
 
 # Project macro LEFs
+for mf in sorted(glob.glob(os.path.join("{getattr(proj, 'root_dir', '')}", "macros", "*.lef"))):
+    try: odb.read_lef(db, mf)
+    except Exception: pass
 proj_macros = {repr(getattr(proj, "macros", []))}
 for m in proj_macros:
     m_lef1 = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_sram_macros", "lef", f"{{m}}.lef")
@@ -124,16 +139,7 @@ for m in proj_macros:
             try: odb.read_lef(db, mf)
             except Exception: pass
 
-extra_lefs = [
-    os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_power_switch", "lef", "power_switch.lef"),
-    os.path.join(pdk_base, "sky130B", "libs.ref", "sky130_power_switch", "lef", "power_switch.lef"),
-    os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_power_switch.lef"),
-    os.path.join(pdk_base, "sky130B", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_power_switch.lef"),
-    os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_io", "lef", "sky130_fd_io.lef"),
-    os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_fd_io", "lef", "sky130_ef_io.lef"),
-    os.path.join(pdk_base, "sky130B", "libs.ref", "sky130_fd_io", "lef", "sky130_fd_io.lef"),
-    os.path.join(pdk_base, "sky130B", "libs.ref", "sky130_fd_io", "lef", "sky130_ef_io.lef"),
-]
+extra_lefs = {json.dumps(SSAForge.get_pdk_paths(getattr(proj, "pdk", "sky130") or "sky130").get("extra_lefs") or [])}
 for f in extra_lefs:
     if os.path.isfile(f):
         try: odb.read_lef(db, f)
@@ -220,15 +226,17 @@ print("___SILIS_OPENDB_JSON_START___")
 print(json.dumps(res))
 print("___SILIS_OPENDB_JSON_END___")
 """
-        cmd = ["openroad", "-exit", "-python", "-c", py_script]
+        cmd = [resolve_openroad_bin(), "-exit", "-python", "-c", py_script]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             if "___SILIS_OPENDB_JSON_START___" in p.stdout:
                 j_str = p.stdout.split("___SILIS_OPENDB_JSON_START___")[1].split("___SILIS_OPENDB_JSON_END___")[0].strip()
                 self._cached_data = json.loads(j_str)
                 return self._cached_data
-        except Exception:
-            pass
+            if p.returncode != 0 or p.stderr:
+                sys.stderr.write(f"[OpenDBBridge WARN] inspect({def_path}) rc={p.returncode}: {(p.stderr or '').strip()[-300:]}\n")
+        except Exception as e:
+            sys.stderr.write(f"[OpenDBBridge WARN] inspect({def_path}) exception: {e}\n")
 
         return {
             "die_area": [0.0, 0.0, 0.0, 0.0],
@@ -321,9 +329,8 @@ import odb
 
 db = ord.get_db()
 pdk_base = "{pdk_base}"
-pdk_var = "sky130B" if os.path.isdir(os.path.join(pdk_base, "sky130B")) else "sky130A"
-tlef = os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef")
-sc_lef = os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef")
+tlef = {repr(SSAForge.get_pdk_paths("sky130").get("tech_lef") or "")}
+sc_lef = {repr(SSAForge.get_pdk_paths("sky130").get("std_cell_lef") or "")}
 
 try:
     odb.read_lef(db, tlef)
@@ -338,13 +345,8 @@ try:
 except Exception:
     pass
 
-io_lefs = [
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_io", "lef", "sky130_fd_io.lef"),
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_io", "lef", "sky130_ef_io.lef"),
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef"),
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_power_switch.lef")
-]
-sram_macro_lefs = glob.glob(os.path.join(pdk_base, "**", "sky130_sram_macros", "lef", "*.lef"), recursive=True)
+io_lefs = {json.dumps(SSAForge.get_pdk_paths("sky130").get("extra_lefs") or [])}
+sram_macro_lefs = sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname("{def_path}")), "macros", "*.lef"))) + glob.glob(os.path.join(pdk_base, "**", "sky130_sram_macros", "lef", "*.lef"), recursive=True)
 for f in io_lefs + sram_macro_lefs:
     if os.path.isfile(f):
         try: odb.read_lef(db, f)
@@ -466,12 +468,14 @@ print("___SILIS_LAYOUT_JSON_START___")
 print(json.dumps(out))
 print("___SILIS_LAYOUT_JSON_END___")
 """
-        cmd = ["openroad", "-exit", "-python", "-c", py_script]
+        cmd = [resolve_openroad_bin(), "-exit", "-python", "-c", py_script]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if "___SILIS_LAYOUT_JSON_START___" in p.stdout:
                 j_str = p.stdout.split("___SILIS_LAYOUT_JSON_START___")[1].split("___SILIS_LAYOUT_JSON_END___")[0].strip()
                 return json.loads(j_str)
+            if p.returncode != 0 or p.stderr:
+                sys.stderr.write(f"[OpenDBBridge WARN] extract_layout_geometry({def_path}) rc={p.returncode}: {(p.stderr or '').strip()[-300:]}\n")
         except Exception as e:
-            pass
+            sys.stderr.write(f"[OpenDBBridge WARN] extract_layout_geometry({def_path}) exception: {e}\n")
         return {}

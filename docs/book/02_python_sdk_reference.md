@@ -41,12 +41,12 @@ project = silis.Project("sram_soc_system", project_dir="/path/to/project", pdk="
 `Pipeline` executes each stage of the physical implementation flow sequentially or selectively.
 
 ### Flow Execution Methods
-- `pipe.init()`: Generates initial directories, builds synthesis scripts, and extracts design sizing metrics.
+- `pipe._init_db()`: Generates initial directories, builds synthesis scripts, and extracts design sizing metrics.
 - `pipe.synth(dft=False, scan_in="scan_in", scan_out="scan_out", scan_en="scan_en") -> bool`: Executes Yosys logic synthesis and optional scan insertion.
 
 ### Declarative Floorplan Synthesis (FPS) API
 > [!IMPORTANT]
-> **FPS Parity Law**: Sequential imperative calls (`pipe.floorplan() -> pipe.tapcells() -> pipe.pdn() -> pipe.iopins()`) are deprecated in production scripts in favor of the **Unified Declarative FPS Engine (`pipe.spec_*().run_fps()`)**. Declarative FPS executes die sizing, macro halos, multi-domain voltage fences, tapcells, power meshes, and peripheral pad rings in a single, verified pass, preventing coordinate drift and DRC race conditions.
+> **FPS Parity Law**: Sequential imperative calls (`pipe.spec_floorplan() -> pipe.spec_tapcells() -> pipe.spec_pdn() -> pipe.spec_iopins()`) are deprecated in production scripts in favor of the **Unified Declarative FPS Engine (`pipe.spec_*().run_fps()`)**. Declarative FPS executes die sizing, macro halos, multi-domain voltage fences, tapcells, power meshes, and peripheral pad rings in a single, verified pass, preventing coordinate drift and DRC race conditions.
 
 - `pipe.spec_floorplan(die_area, core_margin, macros=None, regions=None, blockages=None, power_domains=None, site="unithd") -> Pipeline`: Declaratively stages die bounds, core utilization, macro placement, halos, blockages, and voltage domains.
 - `pipe.spec_iopins(mode="ring", pad_strategy="staggered", hor_layers="met3", ver_layers="met4", pin_constraints=None) -> Pipeline`: Declaratively stages peripheral I/O pad ring or block-level boundary pins.

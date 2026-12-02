@@ -578,8 +578,18 @@ class SpatialReasoningEngine:
             db_res = self.pipe.db.inspect()
             for inst in db_res.get("instances", []):
                 if inst.get("is_macro"):
-                    name = inst.get("name")
+                    name = inst.get("name") or ""
                     master = inst.get("master", "")
+                    low_name = name.lower()
+                    low_master = master.lower()
+                    from pdkmanagers.pdk.manager import SSAForge
+                    _io_pats = tuple(p.lower() for p in SSAForge.get_io_pad_config(getattr(self.project, "pdk", None)).get("io_prefix_patterns", []))
+                    if (
+                        low_name.startswith(("pad_", "io_fill_", "corner_"))
+                        or "corner" in low_name
+                        or any(p in low_master for p in _io_pats)
+                    ):
+                        continue
                     x = float(inst.get("x", 0.0))
                     y = float(inst.get("y", 0.0))
                     orient = inst.get("orient", "R0")
@@ -682,12 +692,14 @@ class SpatialReasoningEngine:
             return res
 
         # Default fallback if master LEF was not found
+        from pdkmanagers.pdk.manager import SSAForge
+        _stack = SSAForge.get_metal_stack(getattr(self.project, "pdk", None))
         fallback = {
             "master": master_name,
             "width": 100.0,
             "height": 100.0,
             "pins": {},
-            "layers": ["met2", "met3", "met4"],
+            "layers": [l["name"] for l in _stack[1:4]] if len(_stack) >= 4 else [l["name"] for l in _stack],
         }
         self._lef_cache[master_name] = fallback
         return fallback

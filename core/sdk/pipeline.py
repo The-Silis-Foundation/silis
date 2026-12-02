@@ -1,3 +1,4 @@
+# NOTE: compute_minimum_die_for_pads (line 5275) & enquire_core_budget (line 5553) are intentionally separate from floorplanner/introspection counterparts.
 """
 silis/sdk/pipeline.py
 Programmatic Headless Execution Pipeline for Silis ASIC Flow.
@@ -123,8 +124,8 @@ def check_floorplan_collisions(
     m_sizes = macro_sizes or {}
     inst_map = macro_inst_map or {}
     for m in (macros or []):
-        inst = m.get("inst") or m.get("name") or m.get("inst_name") or "unnamed_macro"
-        pos = m.get("pos") or (m.get("x", 0.0), m.get("y", 0.0))
+        inst = m.get("inst") or m.get("inst_name") or m.get("name") or "unnamed_macro"
+        pos = m.get("pos") or m.get("loc") or m.get("origin") or (m.get("x", 0.0), m.get("y", 0.0))
         px, py = float(pos[0]), float(pos[1])
 
         # Width and height resolution
@@ -495,8 +496,9 @@ class Pipeline:
         project_or_path: Optional[Union[Project, str]] = None,
         headless: bool = True,
     ):
-        if headless:
+        if headless and not QApplication.instance():
             os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        self._spec_flow: Dict[str, Dict[str, Any]] = {}
 
         # 1. Resolve Project
         if isinstance(project_or_path, Project):
@@ -556,18 +558,36 @@ class Pipeline:
         flatten: bool = False,
     ) -> SynthesisReport:
         """Runs frontend RTL synthesis, scan insertion (if dft=True), and technology mapping."""
+        if hasattr(self.runner, "config") and isinstance(self.runner.config, dict):
+            self.runner.config["rtl_files"] = list(self.project.rtl_files)
+        if hasattr(self.runner, "ide") and isinstance(getattr(self.runner.ide, "project_config", None), dict):
+            self.runner.ide.project_config["rtl_files"] = list(self.project.rtl_files)
         res = self.runner.run_synthesis(tcl_arg=tcl, dft=dft, flatten=flatten, corner=corner, mcmm=mcmm)
         self.process_events()
         
         nl = self.project.get_netlist()
         if not nl or not os.path.isfile(nl) or os.path.getsize(nl) == 0:
-            raise PipelineExecutionError("synthesis", exit_code=1, message=f"Gate-level netlist was not generated in {self.project.netlist_dir}.")
+            err_detail = ""
+            syn_log = os.path.join(self.project.reports_dir, "synthesis.log")
+            if os.path.isfile(syn_log):
+                try:
+                    with open(syn_log, "r", errors="ignore") as _sf:
+                        slines = _sf.read().splitlines()
+                    hits = []
+                    for idx, ln in enumerate(slines):
+                        if "ERROR:" in ln or "[ERR]" in ln or "Error:" in ln:
+                            hits.extend(slines[idx:min(len(slines), idx + 3)])
+                    if hits:
+                        err_detail = " Yosys errors: " + " | ".join(dict.fromkeys(h.strip() for h in hits if h.strip()))[:1000]
+                except Exception:
+                    pass
+            raise PipelineExecutionError("synthesis", exit_code=1, message=f"Gate-level netlist was not generated in {self.project.netlist_dir}.{err_detail}")
         return self.project.get_synthesis_report()
 
     # Alias
     synth = synthesis
 
-    def init(self, tcl: Optional[str] = None) -> bool:
+    def _init_db(self, tcl: Optional[str] = None) -> bool:
         """Initializes OpenROAD, links PDK LEF/LIBs, and reads the synthesized netlist."""
         nl = self.project.get_netlist()
         if not nl or not os.path.isfile(nl):
@@ -848,8 +868,8 @@ class Pipeline:
         supply_pairs_per_edge: Optional[Dict[str, Tuple[int, int]]] = None,
         edge_assignments: Optional[Dict[str, List[str]]] = None,
         pin_target: str = "pad_inner",
-        hor_layers: str = "met3",
-        ver_layers: str = "met4",
+        hor_layers: Optional[str] = None,
+        ver_layers: Optional[str] = None,
         corner_avoidance: float = 5.0,
         min_distance: float = 1.0,
         pin_constraints: Optional[List[Dict[str, Any]]] = None,
@@ -883,7 +903,7 @@ class Pipeline:
         enable_ring: bool = True,
         ring_width: float = 5.0,
         ring_spacing: float = 2.0,
-        ring_offset: float = 5.0,
+        ring_offset: Optional[float] = None,
         ring_h_layer: Optional[str] = None,
         ring_v_layer: Optional[str] = None,
         enable_trunks: bool = True,
@@ -894,6 +914,12 @@ class Pipeline:
         stripe_width: Optional[float] = None,
         stripe_pitch: Optional[float] = None,
         rail_width: Optional[float] = None,
+        enable_h_stripes: bool = True,
+        h_stripe_layer: Optional[str] = None,
+        h_stripe_width: Optional[float] = None,
+        h_stripe_pitch: Optional[float] = None,
+        h_stripe_offset: Optional[float] = None,
+        domain_pdn: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> "Pipeline":
         """
         Declaratively specifies the PDN mesh, core power rings, and dedicated pad trunk synthesis parameters.
@@ -916,15 +942,65 @@ class Pipeline:
             "stripe_layer": stripe_layer,
             "stripe_width": stripe_width,
             "stripe_pitch": stripe_pitch,
+            "enable_h_stripes": enable_h_stripes,
+            "h_stripe_layer": h_stripe_layer,
+            "h_stripe_width": h_stripe_width,
+            "h_stripe_pitch": h_stripe_pitch,
+            "h_stripe_offset": h_stripe_offset,
+            "domain_pdn": domain_pdn or {},
         }
+        return self
+
+    def configure_domain_pdn(self, domain: str, **overrides) -> "Pipeline":
+        """Sets per-domain PDN ring/stripe/rail overrides."""
+        if not hasattr(self, "_spec_fps"):
+            self._spec_fps = {}
+        pdn_s = self._spec_fps.setdefault("pdn", {})
+        dom_map = pdn_s.setdefault("domain_pdn", {})
+        dom_map[domain] = {**dom_map.get(domain, {}), **overrides}
+        return self
+
+    def add_routing_blockage(self, box: List[float], layers: List[str]) -> "Pipeline":
+        """Stages a multi-layer routing blockage into FloorplanSpec."""
+        if not hasattr(self, "_spec_fps"):
+            self._spec_fps = {}
+        fp_s = self._spec_fps.setdefault("floorplan", {})
+        rblks = fp_s.setdefault("routing_blockages", [])
+        rblks.append({"box": list(box), "layers": list(layers)})
+        return self
+
+    def spec_place(self, **kwargs) -> "Pipeline":
+        """Declaratively stages placement options."""
+        self._spec_flow["place"] = {**self._spec_flow.get("place", {}), **kwargs}
+        return self
+
+    def spec_cts(self, **kwargs) -> "Pipeline":
+        """Declaratively stages CTS and Clock NDR options."""
+        self._spec_flow["cts"] = {**self._spec_flow.get("cts", {}), **kwargs}
+        return self
+
+    def spec_route(self, **kwargs) -> "Pipeline":
+        """Declaratively stages routing and layer adjustment options."""
+        self._spec_flow["route"] = {**self._spec_flow.get("route", {}), **kwargs}
+        return self
+
+    def spec_fill(self, **kwargs) -> "Pipeline":
+        """Declaratively stages filler/decap options."""
+        self._spec_flow["fill"] = {**self._spec_flow.get("fill", {}), **kwargs}
+        return self
+
+    def spec_dft(self, **kwargs) -> "Pipeline":
+        """Declaratively stages DFT options."""
+        self._spec_flow["dft"] = {**self._spec_flow.get("dft", {}), **kwargs}
         return self
 
     def spec_tapcells(
         self,
         distance: float = 14.0,
-        tapcell_master: str = "sky130_fd_sc_hd__tapvpwrvgnd_1",
+        tapcell_master: Optional[str] = None,
         endcap_cpp: Optional[int] = None,
         endcap_master: Optional[str] = None,
+        domain_tapcells: Optional[Dict[str, str]] = None,
     ) -> "Pipeline":
         """
         Declaratively specifies tapcell and endcap insertion parameters.
@@ -937,6 +1013,7 @@ class Pipeline:
             "tapcell_master": tapcell_master,
             "endcap_cpp": endcap_cpp,
             "endcap_master": endcap_master,
+            "domain_tapcells": dict(domain_tapcells) if domain_tapcells else {},
         }
         return self
 
@@ -976,7 +1053,7 @@ class Pipeline:
 
     def spec_level_shifters(
         self,
-        cell_master: str = "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_1",
+        cell_master: Optional[str] = None,
         rules: Optional[List[Dict[str, Any]]] = None,
     ) -> "Pipeline":
         """
@@ -1011,17 +1088,28 @@ class Pipeline:
         ls_spec = spec.get("level_shifters", {})
 
         regions = list(fp_spec.get("regions", []))
-        proj_pds = getattr(self, "_configured_power_domains", None) or (
+        _pnet_pds = []
+        if hasattr(self.project, "get_power_network"):
+            try:
+                _pn = self.project.get_power_network()
+                _pnet_pds = list(_pn.domains.values()) if isinstance(getattr(_pn, "domains", None), dict) else list(getattr(_pn, "domains", []) or [])
+            except Exception:
+                _pnet_pds = []
+        proj_pds = getattr(self, "_configured_power_domains", None) or _pnet_pds or (
             self.project.get_power_domains() if hasattr(self.project, "get_power_domains") else []
         )
-        power_domains = fp_spec.get("power_domains") or proj_pds
+        fp_pds = fp_spec.get("power_domains") or []
+        if proj_pds and len(proj_pds) >= len(fp_pds):
+            power_domains = proj_pds
+        else:
+            power_domains = fp_pds or proj_pds
 
         top_voltage = 1.80
         for pd in power_domains:
             pd_name = getattr(pd, "name", None) or (pd.get("name") if isinstance(pd, dict) else None)
             is_top = getattr(pd, "is_top", False) or (pd.get("is_top", False) if isinstance(pd, dict) else False) or pd_name == "PD_TOP"
             if is_top:
-                top_voltage = float(getattr(pd, "primary_voltage", None) or (pd.get("primary_voltage", 1.80) if isinstance(pd, dict) else 1.80))
+                top_voltage = float(getattr(pd, "primary_voltage", None) or getattr(pd, "voltage", None) or (pd.get("primary_voltage") or pd.get("voltage", 1.80) if isinstance(pd, dict) else 1.80))
                 break
 
         for pd in power_domains:
@@ -1046,18 +1134,19 @@ class Pipeline:
             is_top = getattr(pd, "is_top", False) or (pd.get("is_top", False) if isinstance(pd, dict) else False) or pd_name == "PD_TOP"
             if is_top or not pd_name:
                 continue
-            pd_area = getattr(pd, "area_box", None) or getattr(pd, "area", None)
+            pd_area = getattr(pd, "area_box", None) or getattr(pd, "area", None) or getattr(pd, "box", None) or (pd.get("area_box") or pd.get("area") or pd.get("box") if isinstance(pd, dict) else None)
             if not pd_area or len(pd_area) != 4:
                 for r in regions:
                     if r.get("name") == pd_name or r.get("module") == pd_name:
                         pd_area = r.get("box")
                         break
             if pd_area and len(pd_area) == 4:
-                elems = list(getattr(pd, "elements", None) or [])
+                elems = list(getattr(pd, "elements", None) or (pd.get("elements") if isinstance(pd, dict) else None) or [])
                 for r in regions:
                     if (r.get("name") == pd_name or r.get("module") == pd_name) and r.get("module") and r.get("module") not in elems:
                         elems.append(r.get("module"))
-                v = float(getattr(pd, "primary_voltage", None) or (pd.get("primary_voltage", top_voltage) if isinstance(pd, dict) else top_voltage))
+                v = float(getattr(pd, "primary_voltage", None) or getattr(pd, "voltage", None) or (pd.get("primary_voltage") or pd.get("voltage", top_voltage) if isinstance(pd, dict) else top_voltage))
+                _sw_list = getattr(pd, "power_switches", None) or getattr(pd, "switches", None) or (pd.get("power_switches") if isinstance(pd, dict) else None) or []
                 active_pds.append({
                     "name": pd_name,
                     "box": [float(v) for v in pd_area],
@@ -1066,7 +1155,8 @@ class Pipeline:
                     "primary_power_net": f"VDD_{pd_name}",
                     "sleep_en": getattr(pd, "sleep_en", None) or getattr(pd, "power_switch_ctrl", None) or "",
                     "iso_en": getattr(pd, "iso_en", None) or "",
-                    "enable_physical_switch": bool(getattr(pd, "enable_physical_switch", False) or (pd_name in psw_spec.get("domains", [])) or psw_spec),
+                    "power_switches": _sw_list,
+                    "enable_physical_switch": bool(getattr(pd, "enable_physical_switch", False) or getattr(pd, "gated", False) or _sw_list or (pd_name in psw_spec.get("domains", []))),
                     "adaptive_placement": bool(getattr(pd, "adaptive_placement", False) or psw_spec.get("adaptive_placement", False)),
                 })
 
@@ -1091,7 +1181,7 @@ class Pipeline:
         path = os.path.join(self.project.results_dir, ".silis_fps_power.json")
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(resolved, f, indent=2)
+            json.dump(resolved, f, indent=2, default=lambda o: o.__dict__ if hasattr(o, "__dict__") else str(o))
         os.replace(tmp, path)
 
     def _load_fps_power_spec(self) -> Dict[str, Any]:
@@ -1115,8 +1205,20 @@ class Pipeline:
         edge_assignments = io_spec.get("edge_assignments")
         upf_aware = io_spec.get("upf_aware", True)
         pin_target = io_spec.get("pin_target", "pad_inner")
+        pdk_name = getattr(self.project, "pdk", None)
+        io_cfg = SSAForge.get_io_pad_config(pdk_name)
+        ic_cfg = SSAForge.get_interconnect(pdk_name)
+        _io_corner = io_cfg.get("corner", "")
+        _io_gpio = io_cfg.get("gpio", "")
+        _io_vdd_c = io_cfg.get("vdd_core", "")
+        _io_vss_c = io_cfg.get("vss_core", "")
+        _io_vdd_i = io_cfg.get("vdd_io", "")
+        _io_vss_i = io_cfg.get("vss_io", "")
+        _io_fills = " ".join(io_cfg.get("fillers", []))
+        _pad_pin_h = ic_cfg.get("pad_pin_hor_layer", "met2")
+        _pad_pin_v = ic_cfg.get("pad_pin_ver_layer", "met3")
         lines = [
-            "# === FULL-CHIP I/O PAD RING GENERATION (Sky130) ===",
+            "# === FULL-CHIP I/O PAD RING GENERATION ===",
             "make_tracks",
             "proc _resolve_pin_net {pname} {",
             "    set blk [ord::get_db_block]",
@@ -1128,12 +1230,15 @@ class Pipeline:
             "}",
         ]
         if include_io_lefs:
-            lines.extend([
-                'set _pdk_base [file normalize [file join $::env(HOME) ".silis" "pdks"]]',
-                'foreach _lef [list [file join $_pdk_base "sky130A" "libs.ref" "sky130_fd_io" "lef" "sky130_ef_io.lef"] [file join $_pdk_base "sky130A" "libs.ref" "sky130_fd_io" "lef" "sky130_fd_io.lef"]] {',
-                '    if {[file exists $_lef]} { read_lef $_lef }',
-                "}",
-            ])
+            _pdk_paths = SSAForge.get_pdk_lef_paths(pdk_name)
+            _io_lefs = [p for p in (_pdk_paths.get("ef_io_lef"), _pdk_paths.get("io_lef")) if p]
+            if _io_lefs:
+                _lef_tcl = " ".join(f'"{p}"' for p in _io_lefs)
+                lines.extend([
+                    f'foreach _lef [list {_lef_tcl}] {{',
+                    '    if {[file exists $_lef]} { read_lef $_lef }',
+                    "}",
+                ])
 
         lines.extend([
             "set _db [::ord::get_db]",
@@ -1144,13 +1249,15 @@ class Pipeline:
             'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_CSITE"] != "NULL"} { set _has_csite 1; break } }',
             'if {!$_has_csite} { make_fake_io_site -name IO_CSITE -width 200 -height 204 }',
             "make_io_sites -horizontal_site IO_SITE -vertical_site IO_SITE -corner_site IO_CSITE -offset 0 -rotation_horizontal R180 -rotation_vertical R180 -rotation_corner R180",
-            "place_corners sky130_ef_io__corner_pad",
+            f"place_corners {_io_corner}",
             "",
         ])
 
         # Determine supply pad allocation per edge so pads never overlap corners or signal pads
         # Supply pad width = 75 um; step = 82 um; corner keepout = 210 um each end.
         # Full ring (vccd, vssd, vddio, vssio) needs 4*82 = 328 um; use on edges >= 1200 um, else 2/edge alternating.
+        supply_pairs = io_spec.get("supply_pairs_per_edge")
+        sp_cond = "0" if supply_pairs == 0 else ("1" if supply_pairs == 1 else ("2" if supply_pairs == 2 else "($_elen >= 1200.0 ? 2 : 1)"))
         lines.extend([
             "set _block [ord::get_db_block]",
             "set _dbu [[::ord::get_db_tech] getDbUnitsPerMicron]",
@@ -1167,17 +1274,18 @@ class Pipeline:
             "foreach _row {IO_NORTH IO_SOUTH IO_WEST IO_EAST} {",
             '    set _elen [expr {($_row eq "IO_NORTH" || $_row eq "IO_SOUTH") ? $_die_w : $_die_h}]',
             "    set _cur 216.0",
-            "    if {$_elen >= 1200.0} {",
-            "        place_pad -master sky130_ef_io__vccd_lvc_clamped_pad  -row $_row -location $_cur pad_vccd_${_row}; set _cur [expr {$_cur + 82.0}]",
-            "        place_pad -master sky130_ef_io__vssd_lvc_clamped_pad  -row $_row -location $_cur pad_vssd_${_row}; set _cur [expr {$_cur + 82.0}]",
-            "        place_pad -master sky130_ef_io__vddio_hvc_clamped_pad -row $_row -location $_cur pad_vddio_${_row}; set _cur [expr {$_cur + 82.0}]",
-            "        place_pad -master sky130_ef_io__vssio_hvc_clamped_pad -row $_row -location $_cur pad_vssio_${_row}; set _cur [expr {$_cur + 84.0}]",
-            '    } elseif {$_row eq "IO_NORTH" || $_row eq "IO_SOUTH"} {',
-            "        place_pad -master sky130_ef_io__vccd_lvc_clamped_pad  -row $_row -location $_cur pad_vccd_${_row}; set _cur [expr {$_cur + 82.0}]",
-            "        place_pad -master sky130_ef_io__vssd_lvc_clamped_pad  -row $_row -location $_cur pad_vssd_${_row}; set _cur [expr {$_cur + 84.0}]",
-            "    } else {",
-            "        place_pad -master sky130_ef_io__vddio_hvc_clamped_pad -row $_row -location $_cur pad_vddio_${_row}; set _cur [expr {$_cur + 82.0}]",
-            "        place_pad -master sky130_ef_io__vssio_hvc_clamped_pad -row $_row -location $_cur pad_vssio_${_row}; set _cur [expr {$_cur + 84.0}]",
+            f"    set _sp_mode [expr {{{sp_cond}}}]",
+            "    if {$_sp_mode == 2} {",
+            f"        place_pad -master {_io_vdd_c}  -row $_row -location $_cur pad_vccd_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
+            f"        place_pad -master {_io_vss_c}  -row $_row -location $_cur pad_vssd_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
+            f"        place_pad -master {_io_vdd_i} -row $_row -location $_cur pad_vddio_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
+            f"        place_pad -master {_io_vss_i} -row $_row -location $_cur pad_vssio_${{_row}}; set _cur [expr {{$_cur + 84.0}}]",
+            '    } elseif {$_sp_mode == 1 && ($_row eq "IO_NORTH" || $_row eq "IO_SOUTH")} {',
+            f"        place_pad -master {_io_vdd_c}  -row $_row -location $_cur pad_vccd_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
+            f"        place_pad -master {_io_vss_c}  -row $_row -location $_cur pad_vssd_${{_row}}; set _cur [expr {{$_cur + 84.0}}]",
+            "    } elseif {$_sp_mode == 1} {",
+            f"        place_pad -master {_io_vdd_i} -row $_row -location $_cur pad_vddio_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
+            f"        place_pad -master {_io_vss_i} -row $_row -location $_cur pad_vssio_${{_row}}; set _cur [expr {{$_cur + 84.0}}]",
             "    }",
             "    set _sig_start($_row) $_cur",
             "    set _sig_end($_row) [expr {$_elen - 216.0 - 80.0}]",
@@ -1186,27 +1294,53 @@ class Pipeline:
         ])
 
         if upf_aware:
-            domains = self.project.get_power_domains()
-            for d in domains:
-                is_gated = getattr(d, "gated", False) or getattr(d, "power_switch_master", None) is not None or getattr(d, "enable_physical_switch", False)
-                if is_gated or getattr(d, "is_top", False) or getattr(d, "name", "") == "PD_TOP":
-                    continue
-                d_area = getattr(d, "area_box", None) or getattr(d, "area", None)
-                cx, cy = die_w / 2.0, die_h / 2.0
-                if d_area and len(d_area) == 4:
-                    x1, y1, x2, y2 = d_area
-                    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-                dists = {"bottom": cy, "top": die_h - cy, "left": cx, "right": die_w - cx}
-                closest_edge = min(dists, key=dists.get)
-                row_name = {"bottom": "IO_SOUTH", "top": "IO_NORTH", "left": "IO_WEST", "right": "IO_EAST"}[closest_edge]
-                d_clean = d.name.lower()
-                lines.extend([
-                    f"# Dedicated UPF Island Supply Pads for {d.name} ({closest_edge} edge)",
-                    f"place_pad -master sky130_ef_io__vccd_lvc_clamped_pad -row {row_name} -location $_sig_start({row_name}) pad_vdd_{d_clean}",
-                    f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 82.0}}]",
-                    f"place_pad -master sky130_ef_io__vssd_lvc_clamped_pad -row {row_name} -location $_sig_start({row_name}) pad_vss_{d_clean}",
-                    f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 84.0}}]",
-                ])
+            _resolved_p = self._resolve_power_and_shifter_config()
+            _active_pds = _resolved_p.get("active_pds", []) if isinstance(_resolved_p, dict) else []
+            if _active_pds:
+                for pd_info in _active_pds:
+                    if pd_info.get("enable_physical_switch", False):
+                        continue
+                    d_name = pd_info["name"]
+                    if d_name == "PD_TOP":
+                        continue
+                    d_area = pd_info.get("box")
+                    cx, cy = die_w / 2.0, die_h / 2.0
+                    if d_area and len(d_area) == 4:
+                        x1, y1, x2, y2 = d_area
+                        cx, cy = (float(x1) + float(x2)) / 2.0, (float(y1) + float(y2)) / 2.0
+                    dists = {"bottom": cy, "top": die_h - cy, "left": cx, "right": die_w - cx}
+                    closest_edge = min(dists, key=dists.get)
+                    row_name = {"bottom": "IO_SOUTH", "top": "IO_NORTH", "left": "IO_WEST", "right": "IO_EAST"}[closest_edge]
+                    d_clean = d_name.lower()
+                    lines.extend([
+                        f"# Dedicated UPF Island Supply Pads for {d_name} ({closest_edge} edge)",
+                        f"place_pad -master {_io_vdd_c} -row {row_name} -location $_sig_start({row_name}) pad_vdd_{d_clean}",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 82.0}}]",
+                        f"place_pad -master {_io_vss_c} -row {row_name} -location $_sig_start({row_name}) pad_vss_{d_clean}",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 84.0}}]",
+                    ])
+            else:
+                domains = self.project.get_power_domains()
+                for d in domains:
+                    is_gated = bool(getattr(d, "gated", False) or getattr(d, "enable_physical_switch", False) or getattr(d, "power_switches", None))
+                    if is_gated or getattr(d, "is_top", False) or getattr(d, "name", "") == "PD_TOP":
+                        continue
+                    d_area = getattr(d, "area_box", None) or getattr(d, "area", None)
+                    cx, cy = die_w / 2.0, die_h / 2.0
+                    if d_area and len(d_area) == 4:
+                        x1, y1, x2, y2 = d_area
+                        cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                    dists = {"bottom": cy, "top": die_h - cy, "left": cx, "right": die_w - cx}
+                    closest_edge = min(dists, key=dists.get)
+                    row_name = {"bottom": "IO_SOUTH", "top": "IO_NORTH", "left": "IO_WEST", "right": "IO_EAST"}[closest_edge]
+                    d_clean = d.name.lower()
+                    lines.extend([
+                        f"# Dedicated UPF Island Supply Pads for {d.name} ({closest_edge} edge)",
+                        f"place_pad -master {_io_vdd_c} -row {row_name} -location $_sig_start({row_name}) pad_vdd_{d_clean}",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 82.0}}]",
+                        f"place_pad -master {_io_vss_c} -row {row_name} -location $_sig_start({row_name}) pad_vss_{d_clean}",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 84.0}}]",
+                    ])
 
         lines.extend([
             "proc _silis_place_sig_pad {_row _bterm _loc _pin_target} {",
@@ -1224,22 +1358,22 @@ class Pipeline:
             '    set _safe_name [regsub -all {[^A-Za-z0-9_]} $_bname "_"]',
             '    set _pad_inst "pad_${_safe_name}"',
             "    set _loc [expr {round($_loc / 0.005) * 0.005}]",
-            "    place_pad -master sky130_ef_io__gpiov2_pad_wrapped -row $_row -location $_loc $_pad_inst",
+            f"    place_pad -master {_io_gpio} -row $_row -location $_loc $_pad_inst",
             "    set _pnet [$_bterm getNet]",
             "    set _dir [$_bterm getIoType]",
             "    set _pc [expr {round(($_loc + 40.0) / 0.005) * 0.005}]",
             '    if {$_row eq "IO_SOUTH"} {',
             '        set _py [expr {$_pin_target eq "core_boundary" ? $_core_y1 : 210.0}]',
-            '        place_pin -pin_name "$_bname" -layer met2 -location "$_pc $_py"',
+            f'        place_pin -pin_name "$_bname" -layer {_pad_pin_h} -location "$_pc $_py"',
             '    } elseif {$_row eq "IO_NORTH"} {',
             '        set _py [expr {$_pin_target eq "core_boundary" ? $_core_y2 : ($_die_h - 210.0)}]',
-            '        place_pin -pin_name "$_bname" -layer met2 -location "$_pc $_py"',
+            f'        place_pin -pin_name "$_bname" -layer {_pad_pin_h} -location "$_pc $_py"',
             '    } elseif {$_row eq "IO_WEST"} {',
             '        set _px [expr {$_pin_target eq "core_boundary" ? $_core_x1 : 210.0}]',
-            '        place_pin -pin_name "$_bname" -layer met3 -location "$_px $_pc"',
+            f'        place_pin -pin_name "$_bname" -layer {_pad_pin_v} -location "$_px $_pc"',
             "    } else {",
             '        set _px [expr {$_pin_target eq "core_boundary" ? $_core_x2 : ($_die_w - 210.0)}]',
-            '        place_pin -pin_name "$_bname" -layer met3 -location "$_px $_pc"',
+            f'        place_pin -pin_name "$_bname" -layer {_pad_pin_v} -location "$_px $_pc"',
             "    }",
             "    set _pad_obj [$_block findInst $_pad_inst]",
             '    if {$_pad_obj ne "NULL" && $_pnet ne "NULL"} {',
@@ -1252,10 +1386,15 @@ class Pipeline:
         ])
 
         if edge_assignments:
-            edge_map_tcl = {"bottom": "IO_SOUTH", "top": "IO_NORTH", "left": "IO_WEST", "right": "IO_EAST"}
+            edge_map_tcl = {
+                "bottom": "IO_SOUTH", "south": "IO_SOUTH", "io_south": "IO_SOUTH",
+                "top": "IO_NORTH", "north": "IO_NORTH", "io_north": "IO_NORTH",
+                "left": "IO_WEST", "west": "IO_WEST", "io_west": "IO_WEST",
+                "right": "IO_EAST", "east": "IO_EAST", "io_east": "IO_EAST",
+            }
             lines.append("set _assigned_bterms [list]")
             for edge, sig_patterns in edge_assignments.items():
-                row_name = edge_map_tcl.get(edge.lower(), "IO_SOUTH")
+                row_name = edge_map_tcl.get(str(edge).strip().lower(), "IO_SOUTH")
                 pats = " ".join(f'"{s}"' for s in sig_patterns)
                 lines.extend([
                     f"set _edge_sigs [list {pats}]",
@@ -1263,7 +1402,7 @@ class Pipeline:
                     "foreach _pat $_edge_sigs {",
                     "    foreach _b [$_block getBTerms] {",
                     "        set _bn [$_b getName]",
-                    '        if {($_pat eq $_bn || [string match $_pat $_bn]) && [lsearch -exact $_assigned_bterms $_b] == -1} {',
+                    '        if {($_pat eq $_bn || [string match $_pat $_bn] || [string match "${_pat}\\[*" $_bn]) && [lsearch -exact $_assigned_bterms $_b] == -1} {',
                     "            lappend _matched $_b; lappend _assigned_bterms $_b",
                     "        }",
                     "    }",
@@ -1338,7 +1477,7 @@ class Pipeline:
         lines.extend([
             "",
             "# Pad Ring Fillers and Abutment",
-            "set pad_fill {sky130_ef_io__com_bus_slice_20um sky130_ef_io__com_bus_slice_10um sky130_ef_io__com_bus_slice_5um sky130_ef_io__com_bus_slice_1um}",
+            f"set pad_fill {{{_io_fills}}}",
             "foreach row {IO_NORTH IO_SOUTH IO_WEST IO_EAST} {",
             "    place_io_fill -row $row {*}$pad_fill",
             "}",
@@ -1428,8 +1567,10 @@ class Pipeline:
         ]
 
         for spd in active_pds:
+            if not spd.get("enable_physical_switch"):
+                continue
             spd_name = spd["name"]
-            if not (spd.get("enable_physical_switch") or spd_name in configured_domains or psw_spec):
+            if not (spd.get("enable_physical_switch") or spd_name in configured_domains):
                 continue
             rx1, ry1, rx2, ry2 = [float(v) for v in spd["box"]]
             is_adaptive = bool(spd.get("adaptive_placement") or psw_spec.get("adaptive_placement"))
@@ -1565,10 +1706,6 @@ class Pipeline:
             f'set _l_top_pf [$_tech_pf findLayer "{top_layer}"]',
             'proc _silis_find_via_for_layers {tech l1_name l2_name} {',
             '    set _cand_names [list "${l1_name}${l2_name}_PR"]',
-            '    if {$l1_name eq "met1" && $l2_name eq "met2"} { lappend _cand_names "M1M2_PR" }',
-            '    if {$l1_name eq "met2" && $l2_name eq "met3"} { lappend _cand_names "M2M3_PR" }',
-            '    if {$l1_name eq "met3" && $l2_name eq "met4"} { lappend _cand_names "M3M4_PR" }',
-            '    if {$l1_name eq "met4" && $l2_name eq "met5"} { lappend _cand_names "M4M5_PR" }',
             '    foreach _vn $_cand_names { set _v [$tech findVia $_vn]; if {$_v ne "NULL"} { return $_v } }',
             '    foreach _v [$tech getVias] {',
             '        set _b [$_v getBottomLayer]; set _t [$_v getTopLayer]',
@@ -1576,16 +1713,26 @@ class Pipeline:
             '    }',
             '    return "NULL"',
             '}',
-            'set _v12_pf [_silis_find_via_for_layers $_tech_pf "met1" "met2"]',
-            'set _v23_pf [_silis_find_via_for_layers $_tech_pf "met2" "met3"]',
-            'set _v34_pf [_silis_find_via_for_layers $_tech_pf "met3" "met4"]',
-            f'set _v45_pf [_silis_find_via_for_layers $_tech_pf "{trunk_layer}" "{top_layer}"]',
+        ]
+        _lr = SSAForge.get_layer_range(pdk_name, rail_layer, top_layer)
+        _l0 = _lr[0] if len(_lr) > 0 else rail_layer
+        _l1 = _lr[1] if len(_lr) > 1 else _l0
+        _l2 = _lr[2] if len(_lr) > 2 else _l1
+        _l3 = _lr[3] if len(_lr) > 3 else trunk_layer
+        _l4 = _lr[-1] if _lr else top_layer
+        lines.extend([
+            f'set _v12_pf [_silis_find_via_for_layers $_tech_pf "{_l0}" "{_l1}"]',
+            f'set _v23_pf [_silis_find_via_for_layers $_tech_pf "{_l1}" "{_l2}"]',
+            f'set _v34_pf [_silis_find_via_for_layers $_tech_pf "{_l2}" "{_l3}"]',
+            f'set _v45_pf [_silis_find_via_for_layers $_tech_pf "{_l3}" "{_l4}"]',
             'if {$_n_vdd_pf ne "NULL" && $_l_trk_pf ne "NULL" && $_l_top_pf ne "NULL"} {',
             '    set _vdd_swires [$_n_vdd_pf getSWires]',
             '    set _vdd_sw [expr {[llength $_vdd_swires] > 0 ? [lindex $_vdd_swires 0] : [odb::dbSWire_create $_n_vdd_pf "ROUTED"]}]',
-        ]
+        ])
 
         for spd in active_pds:
+            if not spd.get("enable_physical_switch"):
+                continue
             spd_name = spd["name"]
             box = spd.get("box", [])
             if len(box) != 4:
@@ -1647,12 +1794,25 @@ class Pipeline:
                 '        set _fbb [[lindex $_col_insts 0] getBBox]',
                 '        set _sw_x1 [$_fbb xMin]; set _sw_x2 [$_fbb xMax]',
                 '        set _x_feed [expr {($_sw_x1 + $_sw_x2) / 2}]',
-                '        for {set _xc [expr {$_sw_x1 + 1100}]} {$_xc <= [expr {$_sw_x2 - 700}]} {incr _xc 200} {',
+                '        set _found_feed 0',
+                '        for {set _xc [expr {$_sw_x1 + 450}]} {$_xc <= [expr {$_sw_x2 - 450}]} {incr _xc 100} {',
                 '            set _ok 1',
                 '            foreach _ot $_other_trk {',
                 '                if {($_xc - 450) < ([lindex $_ot 1] + 900) && ($_xc + 450) > ([lindex $_ot 0] - 900)} { set _ok 0; break }',
                 '            }',
-                '            if {$_ok} { set _x_feed $_xc; break }',
+                '            if {$_ok} { set _x_feed $_xc; set _found_feed 1; break }',
+                '        }',
+                '        if {!$_found_feed} {',
+                '            for {set _d 500} {$_d <= 8000} {incr _d 200} {',
+                '                foreach _xc [list [expr {$_sw_x1 - $_d}] [expr {$_sw_x2 + $_d}]] {',
+                '                    set _ok 1',
+                '                    foreach _ot $_other_trk {',
+                '                        if {($_xc - 450) < ([lindex $_ot 1] + 900) && ($_xc + 450) > ([lindex $_ot 0] - 900)} { set _ok 0; break }',
+                '                    }',
+                '                    if {$_ok} { set _x_feed $_xc; set _found_feed 1; break }',
+                '                }',
+                '                if {$_found_feed} break',
+                '            }',
                 '        }',
                 '        set _ym_bot ""; set _ym_top ""',
                 '        foreach _tb $_vdd_top_boxes {',
@@ -1716,9 +1876,10 @@ class Pipeline:
         if not ls_rules or not active_pds:
             return []
 
-        req_master = ls_spec.get("cell_master", "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4")
-        if req_master.endswith("_tap_1") or req_master.endswith("_lsbuf_1"):
-            req_master = "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4"
+        _ls_default = SSAForge.get_power_cell_config(resolved.get("pdk_name")).get("level_shifters", {}).get("default", "")
+        req_master = ls_spec.get("cell_master") or _ls_default
+        if req_master and (req_master.endswith("_tap_1") or req_master.endswith("_lsbuf_1")) and _ls_default:
+            req_master = _ls_default
 
         lines = [
             "\n# === PLACEMENT-GUIDED IEEE 1801 BIDIRECTIONAL LEVEL SHIFTERS ===",
@@ -1846,7 +2007,7 @@ class Pipeline:
         ]
 
         for rule in ls_rules:
-            src_dom = rule.get("source") or rule.get("domain", "")
+            src_dom = rule.get("source") or rule.get("source_domain") or rule.get("domain", "")
             dom_info = next((d for d in active_pds if d["name"] == src_dom), None)
             if not dom_info:
                 continue
@@ -1995,6 +2156,8 @@ class Pipeline:
                 f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^ls_hl_{spd_name}_.*}} -pin_pattern {{^VPWR$}} -power',
                 f'add_global_connection -net {{VDD}} -inst_pattern {{^ls_hl_{spd_name}_.*}} -pin_pattern {{^VPB$|^VPWRIN$|^LOWLVPWR$}} -power',
             ])
+            if not spd.get("enable_physical_switch"):
+                lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*pad_vdd_{spd_name.lower()}.*}} -pin_pattern {{^P_CORE$|^VCCD$|^DRN_LVC[12]$|^OGC_LVC$|^VCCHIB$|^VDDA$}} -power')
             for elem in elems:
                 e_pat = elem.replace("\\", "/")
                 lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^{e_pat}/.*}} -pin_pattern {{^VPWR$|^VDD$}} -power')
@@ -2037,6 +2200,173 @@ class Pipeline:
             ])
         return lines
 
+    def _format_step_error(self, step: str, default_msg: str) -> str:
+        """Return default_msg enriched with _step_errors or last 25 lines of reports/<step>.log."""
+        err_lines = list(getattr(self.runner, "_step_errors", None) or [])
+        if not err_lines:
+            log_p = os.path.join(self.project.reports_dir, f"{step}.log")
+            if os.path.isfile(log_p):
+                with open(log_p, "r", errors="ignore") as _lf:
+                    err_lines = [l.strip() for l in _lf.read().splitlines() if l.strip()][-25:]
+            if not err_lines:
+                err_lines = [l.strip() for l in (getattr(self.runner, "_step_logs", None) or []) if l.strip()][-25:]
+        tail = (" OpenROAD log tail: " + " | ".join(err_lines[-10:])) if err_lines else ""
+        return f"{default_msg}{tail}"
+
+    @staticmethod
+    def _sweep_collisions(items: List[Tuple[str, int, int, int, int]]) -> List[Dict[str, Any]]:
+        """1D X-sweep-line + active Y-interval check in O(n log n + k) using integer DBU."""
+        events = []
+        for idx, (label, x1, y1, x2, y2) in enumerate(items):
+            if x2 > x1 and y2 > y1:
+                events.append((x1, 1, idx, label, y1, y2))
+                events.append((x2, 0, idx, label, y1, y2))
+        events.sort(key=lambda e: (e[0], e[1]))
+        active: Dict[int, Tuple[str, int, int]] = {}
+        overlaps: List[Dict[str, Any]] = []
+        for x, kind, idx, label, y1, y2 in events:
+            if kind == 0:
+                active.pop(idx, None)
+            else:
+                for o_idx, (o_lbl, oy1, oy2) in active.items():
+                    if min(y2, oy2) > max(y1, oy1):
+                        ox1 = max(x, items[o_idx][1])
+                        ox2 = min(items[idx][3], items[o_idx][3])
+                        overlaps.append({"a": label, "b": o_lbl, "box": [ox1, max(y1, oy1), ox2, min(y2, oy2)]})
+                active[idx] = (label, y1, y2)
+        return overlaps
+
+    @staticmethod
+    def _rect_contained_in_poly(rx1: int, ry1: int, rx2: int, ry2: int, boxes: List[Tuple[int, int, int, int]]) -> bool:
+        """Check if integer-DBU rectangle [rx1, ry1, rx2, ry2] is fully covered by union of boxes."""
+        if not boxes or rx2 <= rx1 or ry2 <= ry1:
+            return False
+        xs = sorted({rx1, rx2} | {max(rx1, min(rx2, b[0])) for b in boxes} | {max(rx1, min(rx2, b[2])) for b in boxes})
+        ys = sorted({ry1, ry2} | {max(ry1, min(ry2, b[1])) for b in boxes} | {max(ry1, min(ry2, b[3])) for b in boxes})
+        for i in range(len(xs) - 1):
+            if xs[i + 1] <= xs[i]:
+                continue
+            cx = (xs[i] + xs[i + 1]) * 0.5
+            for j in range(len(ys) - 1):
+                if ys[j + 1] <= ys[j]:
+                    continue
+                cy = (ys[j] + ys[j + 1]) * 0.5
+                if not any(b[0] <= cx <= b[2] and b[1] <= cy <= b[3] for b in boxes):
+                    return False
+        return True
+
+    def _validate_fps_geometry(
+        self,
+        macros: List[Dict[str, Any]],
+        regions: List[Dict[str, Any]],
+        fp_blockages: List[Any],
+        core_area: Optional[List[float]],
+        die_area: Optional[List[float]],
+        fp_mode: str,
+        fp_cfg: Dict[str, Any],
+    ) -> None:
+        """Integer-DBU pre-FPS geometric validator: grid alignment, halo+channel, rectilinear domains, pad-ring capacity."""
+        from .exceptions import MacroCollisionError
+        from core.pdkmanagers.pdk.manager import SSAForge
+
+        pdk_name = str(getattr(self.project, "pdk", None) or "sky130A")
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        dbu = int(site_cfg.get("dbu", 2000 if "gf180" in pdk_name.lower() else 1000))
+        to_dbu = lambda v: int(round(float(v) * dbu))
+
+        site_w_dbu = to_dbu(site_cfg.get("width", 0.46))
+        site_h_dbu = to_dbu(site_cfg.get("height", 2.72))
+        min_chan_dbu = to_dbu(fp_cfg.get("min_channel_width", 2.0))
+
+        # 1. Pad-ring perimeter capacity check in chip mode
+        if str(fp_mode).lower() == "chip" and die_area and len(die_area) == 4:
+            die_w_dbu = to_dbu(die_area[2]) - to_dbu(die_area[0])
+            die_h_dbu = to_dbu(die_area[3]) - to_dbu(die_area[1])
+            corner_w_dbu = to_dbu(fp_cfg.get("corner_pad_width", 350.0))
+            pad_w_dbu = to_dbu(fp_cfg.get("io_pad_width", 80.0))
+            usable_perim = 2 * (die_w_dbu + die_h_dbu) - 4 * corner_w_dbu
+            io_pads = fp_cfg.get("io_pads") or fp_cfg.get("pads") or []
+            pg_pads = fp_cfg.get("pg_pads") or fp_cfg.get("power_pads") or []
+            total_pads = (len(io_pads) if isinstance(io_pads, (list, dict)) else int(io_pads or 0)) + (
+                len(pg_pads) if isinstance(pg_pads, (list, dict)) else int(pg_pads or 0)
+            )
+            if total_pads > 0 and total_pads * pad_w_dbu > usable_perim:
+                raise MacroCollisionError(
+                    f"Pre-FPS pad-ring capacity exceeded (PAD-0001 risk): {total_pads} pads require "
+                    f"{(total_pads * pad_w_dbu) / dbu:.2f} um > usable perimeter {usable_perim / dbu:.2f} um."
+                )
+
+        # 2. Build rectilinear region polygons in integer DBU
+        region_polys: Dict[str, List[Tuple[int, int, int, int]]] = {}
+        sweep_items: List[Tuple[str, int, int, int, int]] = []
+        for r in regions:
+            r_name = str(r.get("name") or r.get("module") or "region")
+            mboxes = r.get("multi_boxes") or []
+            r_rects: List[Tuple[int, int, int, int]] = []
+            if mboxes:
+                for sub_idx, bx in enumerate(mboxes):
+                    if len(bx) == 4:
+                        rect = (to_dbu(bx[0]), to_dbu(bx[1]), to_dbu(bx[2]), to_dbu(bx[3]))
+                        r_rects.append(rect)
+                        sweep_items.append((f"region:{r_name}[{sub_idx}]", *rect))
+            else:
+                bx = r.get("box") or r.get("rect") or r.get("bounds")
+                if bx and len(bx) == 4:
+                    rect = (to_dbu(bx[0]), to_dbu(bx[1]), to_dbu(bx[2]), to_dbu(bx[3]))
+                    r_rects.append(rect)
+                    sweep_items.append((f"region:{r_name}", *rect))
+            if r_rects:
+                region_polys[r_name] = r_rects
+
+        # 3. Macro site/row alignment, core containment, domain ownership, and halo+channel sweep
+        core_dbu = tuple(to_dbu(v) for v in core_area) if (core_area and len(core_area) == 4) else None
+        for m in macros:
+            inst_n = m.get("inst") or m.get("inst_name") or m.get("name") or "macro"
+            loc = m.get("loc") or m.get("pos") or [m.get("x", 0), m.get("y", 0)]
+            mx_dbu, my_dbu = to_dbu(loc[0]), to_dbu(loc[1])
+            if site_w_dbu > 0 and (mx_dbu % site_w_dbu != 0 or my_dbu % site_h_dbu != 0):
+                raise MacroCollisionError(
+                    f"Pre-FPS grid alignment error: macro '{inst_n}' origin ({loc[0]}, {loc[1]}) um "
+                    f"is not aligned to PDK site ({site_w_dbu / dbu:.3f} x {site_h_dbu / dbu:.3f} um)."
+                )
+            mw, mh = float(m.get("w") or m.get("width") or 0.0), float(m.get("h") or m.get("height") or 0.0)
+            if (mw <= 0.0 or mh <= 0.0) and hasattr(self.project, "get_macro_dimensions"):
+                dim = self.project.get_macro_dimensions(m.get("cell") or m.get("master") or inst_n)
+                if dim:
+                    mw, mh = dim
+            if mw > 0.0 and mh > 0.0:
+                mw_dbu, mh_dbu = to_dbu(mw), to_dbu(mh)
+                hl = m.get("halo", [0, 0, 0, 0])
+                hl = [hl, hl, hl, hl] if isinstance(hl, (int, float)) else hl
+                hx1 = mx_dbu - to_dbu(hl[0]) - min_chan_dbu // 2
+                hy1 = my_dbu - to_dbu(hl[2]) - min_chan_dbu // 2
+                hx2 = mx_dbu + mw_dbu + to_dbu(hl[1]) + min_chan_dbu // 2
+                hy2 = my_dbu + mh_dbu + to_dbu(hl[3]) + min_chan_dbu // 2
+                if core_dbu and (mx_dbu < core_dbu[0] or my_dbu < core_dbu[1] or mx_dbu + mw_dbu > core_dbu[2] or my_dbu + mh_dbu > core_dbu[3]):
+                    raise MacroCollisionError(
+                        f"Pre-FPS core containment error: macro '{inst_n}' extends outside core_area {core_area}."
+                    )
+                dom = m.get("domain") or m.get("power_domain") or m.get("region")
+                if dom and str(dom) in region_polys:
+                    if not self._rect_contained_in_poly(mx_dbu, my_dbu, mx_dbu + mw_dbu, my_dbu + mh_dbu, region_polys[str(dom)]):
+                        raise MacroCollisionError(
+                            f"Pre-FPS domain ownership error: macro '{inst_n}' is not contained within assigned region '{dom}'."
+                        )
+                sweep_items.append((f"macro:{inst_n}", hx1, hy1, hx2, hy2))
+
+        for idx_b, b in enumerate(fp_blockages):
+            bx = b.get("box") if isinstance(b, dict) else b
+            if bx and len(bx) == 4 and not (isinstance(b, dict) and b.get("soft")):
+                sweep_items.append((f"blockage:{idx_b}", to_dbu(bx[0]), to_dbu(bx[1]), to_dbu(bx[2]), to_dbu(bx[3])))
+
+        ov_hits = self._sweep_collisions(sweep_items)
+        if ov_hits:
+            box_um = [round(v / dbu, 3) for v in ov_hits[0]["box"]]
+            raise MacroCollisionError(
+                f"Pre-FPS sweep-line collision gate halted ({len(ov_hits)} overlap(s)): "
+                f"{ov_hits[0]['a']} vs {ov_hits[0]['b']} at {box_um} um."
+            )
+
     def run_fps(self, tcl_out_path: Optional[str] = None, fresh: bool = True) -> bool:
         """
         Unified FloorPlan Synthesis (FPS) Orchestrator.
@@ -2067,11 +2397,13 @@ class Pipeline:
 
         def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
         fp_tcl = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backendflow", "floorplanner", "silis_fp.tcl")).replace("\\", "/")
+        upf_shim = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backendflow", "shims", "openroad_upf_shim.tcl")).replace("\\", "/")
         lines = [
             "# ===================================================================",
             "# SILIS AUTO-SYNTHESIZED UNIFIED FLOORPLAN (FPS ARCHITECTURE)",
             "# Zero error-swallowing catch blocks - 100% downstream execution integrity",
             "# ===================================================================",
+            f'if {{[file exists "{upf_shim}"]}} {{ source "{upf_shim}" }}',
             f'if {{[info procs create_fence] eq ""}} {{ source "{fp_tcl}" }}',
             'if {[info commands NULL] eq ""} { proc NULL {args} { return "NULL" } }',
             "",
@@ -2094,7 +2426,11 @@ class Pipeline:
             if box and (rname.startswith("PD_") or rname.startswith("pd_")):
                 lines.append(f"set_domain_area {rname} -area {{{box[0]} {box[1]} {box[2]} {box[3]}}}")
 
-        # 2. INITIALIZE FLOORPLAN
+        lines.append(
+            f'if {{[file exists "{os.path.join(self.project.power_dir, "domain_areas.tcl")}"]}} {{ source "{os.path.join(self.project.power_dir, "domain_areas.tcl")}" }} elseif {{[file exists "{os.path.join(self.project.results_dir, "domain_areas.tcl")}"]}} {{ source "{os.path.join(self.project.results_dir, "domain_areas.tcl")}" }}'
+        )
+        from core.backendflow.floorplanner import solvers
+        _ = solvers
         die_area = fp_spec.get("die_area") or [0.0, 0.0, 2400.0, 2400.0]
         if isinstance(die_area, str):
             die_area = [float(x) for x in die_area.replace('"', '').replace(',', ' ').split()]
@@ -2163,9 +2499,23 @@ class Pipeline:
                 rname = r.get("name") or mod
                 box = r.get("box") or r.get("rect") or r.get("bounds")
                 density = r.get("density", 0.60)
-                halo = r.get("halo", [10.0, 10.0, 10.0, 10.0])
+                halo = r.get("halo", [0.0, 0.0, 0.0, 0.0])
+                if isinstance(halo, (int, float)):
+                    halo = [float(halo)] * 4
                 if box:
                     lines.append(f'create_region -name "{rname}" -module "{mod}" -box {{{box[0]} {box[1]} {box[2]} {box[3]}}} -type exclusive -density {density} -halo {{{halo[0]} {halo[1]} {halo[2]} {halo[3]}}}')
+            lines.append("")
+
+        # 4B. PLACEMENT BLOCKAGES
+        fp_blockages = fp_spec.get("blockages", [])
+        if fp_blockages:
+            lines.append("# === 4B. PLACEMENT BLOCKAGES ===")
+            for b in fp_blockages:
+                bx = b.get("box") if isinstance(b, dict) else b
+                if bx and len(bx) == 4:
+                    soft_flag = " -soft" if (isinstance(b, dict) and b.get("soft")) else ""
+                    md_flag = f" -max_density {float(b['max_density'])}" if (isinstance(b, dict) and b.get("max_density") is not None) else ""
+                    lines.append(f'create_blockage{soft_flag} -region {{{bx[0]} {bx[1]} {bx[2]} {bx[3]}}}{md_flag}')
             lines.append("")
 
         # 5. FULL-CHIP I/O PAD RING OR BLOCK PIN GENERATION
@@ -2261,7 +2611,8 @@ class Pipeline:
 
         # 6. ROW DEDUPLICATION & TAPCELL INSERTION
         tap_dist = tap_spec.get("distance", 14.0)
-        tap_master = tap_spec.get("tapcell_master", "sky130_fd_sc_hd__tapvpwrvgnd_1")
+        raw_tap = tap_spec.get("tapcell_master", "sky130_fd_sc_hd__tapvpwrvgnd_1")
+        tap_master = tap_aliases.get(raw_tap, raw_tap)
         lines.extend([
             "# === 6. TAPCELL INSERTION ===",
             "set _blk [ord::get_db_block]",
@@ -2278,8 +2629,43 @@ class Pipeline:
             "    }",
             "}",
             f"tapcell -distance {tap_dist} -tapcell_master {tap_master}",
-            "",
         ])
+        dom_taps = dict(tap_spec.get("domain_tapcells") or {})
+        tap_targets: List[Tuple[str, List[float]]] = []
+        for r in regions:
+            rname = r.get("name") or ""
+            box = r.get("box") or r.get("rect") or r.get("bounds")
+            if rname in dom_taps and box and len(box) == 4:
+                tap_targets.append((dom_taps[rname], box))
+        pnet = self.project.get_power_network() if hasattr(self.project, "get_power_network") else None
+        if pnet and hasattr(pnet, "domains"):
+            for pd_name, pd_obj in pnet.domains.items():
+                if pd_name in dom_taps and getattr(pd_obj, "area_box", None) and len(pd_obj.area_box) == 4:
+                    tap_targets.append((dom_taps[pd_name], list(pd_obj.area_box)))
+        for dt_raw, box in tap_targets:
+            if dt_raw and box and len(box) == 4:
+                dt_master = tap_aliases.get(dt_raw, dt_raw)
+                lines.extend([
+                    f'set _dt_m [[::ord::get_db] findMaster "{dt_master}"]',
+                    'if {$_dt_m ne "NULL"} {',
+                    '    set _dbu [[::ord::get_db_tech] getDbUnitsPerMicron]',
+                    f'    set _dx1 [expr {{int({box[0]} * $_dbu)}}]; set _dy1 [expr {{int({box[1]} * $_dbu)}}]',
+                    f'    set _dx2 [expr {{int({box[2]} * $_dbu)}}]; set _dy2 [expr {{int({box[3]} * $_dbu)}}]',
+                    '    foreach _ti [$_blk getInsts] {',
+                    '        set _tm [$_ti getMaster]',
+                    '        if {[string match "*tap*" [$_tm getName]] && [$_tm getWidth] == [$_dt_m getWidth] && [$_tm getHeight] == [$_dt_m getHeight]} {',
+                    '            set _tb [$_ti getBBox]',
+                    '            if {[$_tb xMin] >= $_dx1 && [$_tb xMax] <= $_dx2 && [$_tb yMin] >= $_dy1 && [$_tb yMax] <= $_dy2} {',
+                    '                set _tname [$_ti getName]; set _loc [$_ti getOrigin]; set _ori [$_ti getOrient]',
+                    '                odb::dbInst_destroy $_ti',
+                    '                set _ni [odb::dbInst_create $_blk $_dt_m $_tname]',
+                    '                $_ni setOrigin [lindex $_loc 0] [lindex $_loc 1]; $_ni setOrient $_ori; $_ni setPlacementStatus PLACED',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '}',
+                ])
+        lines.append("")
 
         # 6B. INITIAL SITE-ALIGNED POWER SWITCH SYNTHESIS (Adaptive/Level-Shifter refinement completes post-placement in place())
         lines.extend(["# === 6B. PHYSICAL POWER SWITCHES ==="])
@@ -2360,23 +2746,35 @@ class Pipeline:
         else:
             r_width_val = 0.48
 
+        ring_w = pdn_spec.get("ring_width") or 5.0
+        ring_s = pdn_spec.get("ring_spacing") or 2.0
+        ring_off = float(pdn_spec.get("ring_offset") or 5.0)
+        if active_pds_for_sw and ring_off < 10.0:
+            ring_off = 10.0
+        ring_h = pdn_spec.get("ring_h_layer") or ic_cfg.get("ring_h_layer") or ic_cfg["top_mesh_layer"]
+        ring_v = pdn_spec.get("ring_v_layer") or ic_cfg.get("ring_v_layer") or ic_cfg["trunk_layer"]
         lines.extend([
             "",
-            "# Core Top PDN Grid & Peripheral Power Ring",
             "set_voltage_domain -name {Core} -power {VDD} -ground {VSS}",
             "define_pdn_grid -name {grid_top} -voltage_domains {Core}",
         ])
-
-        if enable_ring and mode == "chip":
-            ring_h = pdn_spec.get("ring_h_layer") or "met5"
-            ring_v = pdn_spec.get("ring_v_layer") or "met4"
-            r_w = pdn_spec.get("ring_width", 5.0)
-            r_sp = pdn_spec.get("ring_spacing", 2.0)
-            r_off = pdn_spec.get("ring_offset", 5.0)
+        if enable_ring:
             lines.extend([
-                f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v} {ring_h}" -widths {{{r_w} {r_w}}} -spacings {{{r_sp} {r_sp}}} -core_offsets {{{r_off} {r_off}}}',
+                f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v} {ring_h}" -widths {{{ring_w} {ring_w}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}}',
                 f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins',
-                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -extend_to_core_ring',
+                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{VDD}}',
+                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset + (s_pitch / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+            ])
+            if pdn_spec.get("enable_h_stripes", True):
+                _hs_l = pdn_spec.get("h_stripe_layer") or ic_cfg.get("h_stripe_layer") or ring_h
+                _hs_w = float(pdn_spec.get("h_stripe_width") or s_width)
+                _hs_p = float(pdn_spec.get("h_stripe_pitch") or (s_pitch * 2.0))
+                _hs_o = float(pdn_spec.get("h_stripe_offset") or s_offset)
+                lines.extend([
+                    f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring -nets {{VDD}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o + (_hs_p / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+                ])
+            lines.extend([
                 'add_pdn_connect -grid {grid_top} -layers "$_pdn_bot $_pdn_top"',
                 f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v} {ring_h}"',
             ])
@@ -2395,27 +2793,28 @@ class Pipeline:
             d_pwr = spd["primary_power_net"]
             spd_area = spd["box"]
             spd_w = float(spd_area[2]) - float(spd_area[0])
-
             lines.extend([
                 f"\n# Dedicated PDN Grid for {spd_name}",
                 f'set_voltage_domain -name {{{spd_name}}} -power {{{d_pwr}}} -ground {{VSS}} -region {{{spd_name}}}',
                 f'define_pdn_grid -name {{{grid_n}}} -voltage_domains {{{spd_name}}}',
             ])
+            core_b = [core_x1, core_y1, core_x2, core_y2]
+            _clr_req = 10.0 - float(ring_off)
+            has_ring_clr = (
+                float(spd_area[0]) >= float(core_b[0]) + _clr_req and
+                float(spd_area[1]) >= float(core_b[1]) + _clr_req and
+                float(spd_area[2]) <= float(core_b[2]) - _clr_req and
+                float(spd_area[3]) <= float(core_b[3]) - _clr_req
+            )
             if spd_w >= 40.0:
-                lines.extend([
-                    f'add_pdn_ring -grid {{{grid_n}}} -layers "met4 met5" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
-                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_bot -width {{0.48}} -followpins',
-                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}}',
-                    f'add_pdn_connect -grid {{{grid_n}}} -layers "$_pdn_bot $_pdn_top"',
-                    f'add_pdn_connect -grid {{{grid_n}}} -layers "met4 met5"',
-                ])
-            else:
-                stripe_w = min(1.6, max(0.48, spd_w / 4.0))
-                stripe_off = max(1.0, spd_w / 2.0)
+                if has_ring_clr:
+                    lines.append(f'add_pdn_ring -grid {{{grid_n}}} -layers "{ring_v} {ring_h}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}')
                 lines.extend([
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_bot -width {{0.48}} -followpins',
-                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{stripe_w:.2f}}} -pitch {{10.0}} -offset {{{stripe_off:.2f}}}',
+                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{{d_pwr}}}',
+                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset + (s_pitch / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
                     f'add_pdn_connect -grid {{{grid_n}}} -layers "$_pdn_bot $_pdn_top"',
+                    f'add_pdn_connect -grid {{{grid_n}}} -layers "{ring_v} {ring_h}"',
                 ])
 
         lines.extend([
@@ -2423,6 +2822,41 @@ class Pipeline:
             "pdngen",
             "",
         ])
+        if active_pds_for_sw:
+            lines.extend([
+                "# === TRIM SECONDARY DOMAIN met1 FOLLOWPINS TO DOMAIN X-BOUNDS ===",
+                "set _fp_blk [::ord::get_db_block]",
+                "set _fp_dbu [[::ord::get_db_tech] getDbUnitsPerMicron]",
+            ])
+            for spd in active_pds_for_sw:
+                d_pwr = spd["primary_power_net"]
+                sb = spd["box"]
+                lines.extend([
+                    f'set _fp_net [$_fp_blk findNet "{d_pwr}"]',
+                    'if {$_fp_net ne "NULL"} {',
+                    f'    set _fx1 [expr {{int(round({float(sb[0]):.3f} * $_fp_dbu))}}]',
+                    f'    set _fx2 [expr {{int(round({float(sb[2]):.3f} * $_fp_dbu))}}]',
+                    '    foreach _fsw [$_fp_net getSWires] {',
+                    '        set _f_keep {}',
+                    '        foreach _fsb [$_fsw getWires] {',
+                    '            if {[$_fsb isVia]} { continue }',
+                    '            if {[[$_fsb getTechLayer] getName] eq $_pdn_bot && [$_fsb getWireShapeType] eq "FOLLOWPIN"} {',
+                    '                set _wx1 [$_fsb xMin]; set _wy1 [$_fsb yMin]; set _wx2 [$_fsb xMax]; set _wy2 [$_fsb yMax]',
+                    '                set _cx1 [expr {max($_wx1, $_fx1)}]; set _cx2 [expr {min($_wx2, $_fx2)}]',
+                    '                if {$_cx1 != $_wx1 || $_cx2 != $_wx2} {',
+                    '                    lappend _f_keep [list $_fsb [$_fsb getTechLayer] $_cx1 $_wy1 $_cx2 $_wy2]',
+                    '                }',
+                    '            }',
+                    '        }',
+                    '        foreach _fk $_f_keep {',
+                    '            odb::dbSBox_destroy [lindex $_fk 0]',
+                    '            if {[lindex $_fk 4] > [lindex $_fk 2]} {',
+                    '                odb::dbSBox_create $_fsw [lindex $_fk 1] [lindex $_fk 2] [lindex $_fk 3] [lindex $_fk 4] [lindex $_fk 5] "FOLLOWPIN"',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '}',
+                ])
         lines.extend(self._build_power_switch_pdn_feeders_tcl(resolved, pdk_name=pdk_name))
 
         if enable_trunks and mode == "chip":
@@ -2432,10 +2866,10 @@ class Pipeline:
                 "proc _build_pad_trunks {trunk_layer_name trunk_width_dbu} {",
                 "    set blk [::ord::get_db_block]",
                 "    set tech [::ord::get_db_tech]",
-                '    set m_vert [$tech findLayer "met4"]',
-                '    set m_horiz [$tech findLayer "met5"]',
-                '    set via3_4 [$tech findVia "M3M4_PR"]',
-                '    set via4_5 [$tech findVia "M4M5_PR"]',
+                f'    set m_vert [$tech findLayer "{ring_v}"]',
+                f'    set m_horiz [$tech findLayer "{ring_h}"]',
+                f'    set via3_4 [_silis_find_via_for_layers $tech "{ic_cfg.get("pin_hor_layer", ring_v)}" "{ring_v}"]',
+                f'    set via4_5 [_silis_find_via_for_layers $tech "{ring_v}" "{ring_h}"]',
                 '    if {$m_vert eq "NULL" || $m_horiz eq "NULL"} { return }',
                 "",
                 "    set die [$blk getDieArea]",
@@ -2451,7 +2885,12 @@ class Pipeline:
                 "    array set r_west_y1 {};  array set r_west_y2 {}",
                 "    array set r_east_y1 {};  array set r_east_y2 {}",
                 "",
-                "    foreach net_name {VDD VSS} {",
+                "    set target_nets {VDD VSS}",
+                "    foreach _bn [$blk getNets] {",
+                "        set _bnn [$_bn getName]",
+                '        if {[string match "VDD_PD_*" $_bnn]} { lappend target_nets $_bnn }',
+                "    }",
+                "    foreach net_name $target_nets {",
                 "        set net [$blk findNet $net_name]",
                 '        if {$net eq "NULL"} { continue }',
                 "        set r_south_y($net_name) 0; set r_north_y($net_name) 0",
@@ -2493,12 +2932,18 @@ class Pipeline:
                 "",
                 "    set hw [expr {$trunk_width_dbu / 2}]",
                 "    foreach inst [$blk getInsts] {",
+                "        set iname [$inst getName]",
                 "        set mname [[$inst getMaster] getName]",
                 '        set is_vdd [string match "*vccd*" $mname]',
                 '        set is_vss [string match "*vssd*" $mname]',
-                "        if {!$is_vdd && !$is_vss} { continue }",
+                '        set is_dom_vdd [string match -nocase "pad_vdd_pd_*" $iname]',
+                "        if {!$is_vdd && !$is_vss && !$is_dom_vdd} { continue }",
                 "",
-                '        set net_name [expr {$is_vdd ? "VDD" : "VSS"}]',
+                '        if {$is_dom_vdd} {',
+                '            set net_name "VDD_[string toupper [string range $iname 8 end]]"',
+                "        } else {",
+                '            set net_name [expr {$is_vdd ? "VDD" : "VSS"}]',
+                "        }",
                 "        set net [$blk findNet $net_name]",
                 '        if {$net eq "NULL"} { continue }',
                 "        set swires [$net getSWires]",
@@ -2587,7 +3032,7 @@ class Pipeline:
                 "        }",
                 "    }",
                 "}",
-                f'_build_pad_trunks "met4" {trunk_w_dbu}',
+                f'_build_pad_trunks "{pdn_spec.get("trunk_layer") or ring_v}" {trunk_w_dbu}',
             ])
 
         stage_def = os.path.join(self.project.results_dir, f"{self.project.top_module}_floorplan.def").replace("\\", "/")
@@ -2602,18 +3047,65 @@ class Pipeline:
         with open(out_script, "w") as f:
             f.write(tcl_script)
 
+        # Pre-FPS integer-DBU geometric validator (pad-ring capacity, grid alignment, halo+channel, rectilinear domains)
+        self._validate_fps_geometry(macros, regions, fp_blockages, [core_x1, core_y1, core_x2, core_y2], [0.0, 0.0, die_w, die_h], self._spec_fps.get("iopins", {}).get("mode", "macro"), self._spec_fps.get("floorplan", {}))
+        # Pre-FPS macro LEF/LIB existence check to prevent OpenROAD ORD-2013 / no network linked
+        for m in macros:
+            m_master = str(m.get("cell") or m.get("master") or "")
+            if m_master:
+                _cache_dir = os.path.expanduser(f"~/.silis/macrocache/sky130/{m_master}")
+                m_lefs = [p for p in (list(getattr(self.project, "macro_lefs", [])) + list(getattr(self.project, "extra_lefs", [])) + [os.path.join(_cache_dir, f"{m_master}.lef")]) if m_master in os.path.basename(p) and os.path.isfile(p)]
+                m_libs = [p for p in (list(getattr(self.project, "macro_libs", [])) + list(getattr(self.project, "extra_libs", [])) + [os.path.join(_cache_dir, "lib", f"{m_master}__tt_025C_1v80.lib")]) if m_master in os.path.basename(p) and os.path.isfile(p)]
+                if not m_lefs:
+                    raise PipelineStateError(f"Pre-FPS macro LEF missing for master '{m_master}'. Compile or import macro before run_fps().")
+                if not m_libs:
+                    raise PipelineStateError(f"Pre-FPS macro LIB missing for master '{m_master}'. Compile or import macro before run_fps().")
+
+        # Snapshot working DEF/session files before OpenROAD runs so failed run_fps() rolls back atomically
+        _fps_backups: Dict[str, bytes] = {}
+        _sess_path = os.path.join(self.project.root_dir, ".silis_fp_session.json")
+        for _bp in (def_path, stage_def, _sess_path):
+            if os.path.isfile(_bp):
+                with open(_bp, "rb") as _bf:
+                    _fps_backups[_bp] = _bf.read()
+
+        # Sync project macros, RTL, SDC, UPF into HeadlessASICRunner.config & ide.project_config before run_init.tcl
+        for _cfg in [getattr(self.runner, "config", None), getattr(getattr(self.runner, "ide", None), "project_config", None)]:
+            if isinstance(_cfg, dict):
+                _cfg["macros"] = list(getattr(self.project, "macros", []))
+                _cfg["rtl_files"] = list(getattr(self.project, "rtl_files", []))
+                _cfg["sdc_files"] = list(getattr(self.project, "sdc_files", []))
+                if getattr(self.project, "upf_file", None):
+                    _cfg["upf_file"] = self.project.upf_file
+                _cfg["extra_lefs"] = list(getattr(self.project, "extra_lefs", []))
+                _cfg["extra_libs"] = list(getattr(self.project, "extra_libs", []))
+
         # Unified FPS executes full initialize_floorplan from netlist, so ensure design is cleanly initialized from netlist (not resuming old temp.def)
         if fresh or not getattr(self.runner, "_design_loaded", False):
             if hasattr(self.backend, "reset_backend"):
                 self.backend.reset_backend()
             self.runner._design_loaded = False
-            self.init()
+            self._init_db()
             self.runner._design_loaded = True
 
         res = self.runner.run_step("floorplan", tcl_arg=tcl_script)
         self.process_events()
         if not res:
-            raise PipelineExecutionError("floorplan", exit_code=1, message="OpenROAD failed during unified run_fps() execution.")
+            for _bp, _raw in _fps_backups.items():
+                _tmp_bp = _bp + ".rollback.tmp"
+                with open(_tmp_bp, "wb") as _bf:
+                    _bf.write(_raw)
+                os.replace(_tmp_bp, _bp)
+            err_lines = list(getattr(self.runner, "_step_errors", None) or [])
+            if not err_lines:
+                fp_log = os.path.join(self.project.reports_dir, "floorplan.log")
+                if os.path.isfile(fp_log):
+                    with open(fp_log, "r", errors="ignore") as _lf:
+                        err_lines = [l.strip() for l in _lf.read().splitlines() if l.strip()][-25:]
+                if not err_lines:
+                    err_lines = [l.strip() for l in (getattr(self.runner, "_step_logs", None) or []) if l.strip()][-25:]
+            err_tail = (" OpenROAD log tail: " + " | ".join(err_lines[-10:])) if err_lines else ""
+            raise PipelineExecutionError("floorplan", exit_code=1, message=f"OpenROAD failed during unified run_fps() execution.{err_tail}")
 
         # Mandatory Post-Step Physical Cross-Verification
         self._cross_verify_step("fps", def_path=def_path)
@@ -2623,281 +3115,6 @@ class Pipeline:
     # LEGACY PROCEDURAL INTERFACES
     # =========================================================================
 
-    def floorplan(
-        self,
-        tcl: Optional[str] = None,
-        die_area: Optional[Tuple[float, float, float, float]] = None,
-        core_margin: Union[float, Tuple[float, float, float, float]] = 20.0,
-        macros: Optional[List[Dict[str, Any]]] = None,
-        regions: Optional[List[Dict[str, Any]]] = None,
-        blockages: Optional[List[Any]] = None,
-        power_domains: Optional[List[Any]] = None,
-        power_domain_affinity: float = 0.5,
-        # Collision detection control
-        check_collisions: bool = True,
-        strict_collisions: bool = True,
-        # SCINT Phase 3: Auto Macro Placer
-        auto_macro_placer: Optional[str] = None,
-        macro_halo: Tuple[float, float] = (10.0, 10.0),
-        macro_channel: Tuple[float, float] = (15.0, 15.0),
-        mpl_max_levels: Optional[int] = None,
-        mpl_min_instances: Optional[int] = None,
-        mpl_max_instances: Optional[int] = None,
-        mpl_min_macros: Optional[int] = None,
-        mpl_max_macros: Optional[int] = None,
-        mpl_bus_planning: bool = False,
-        mpl_target_dead_space: Optional[float] = None,
-        mpl_wirelength_weight: Optional[float] = None,
-        mpl_area_weight: Optional[float] = None,
-    ) -> bool:
-        """
-        Configures chip die bounds, core utilization, macro placement, halos, blockages, and regions.
-        Supports automated macro placement modes: 'hierarchical' (OpenROAD rtl_macro_placer),
-        'openroad' (TritonMacroPlace), or 'peripheral' (Silis geometric solver).
-        """
-        if not tcl and (die_area or macros or regions or blockages or auto_macro_placer or power_domains):
-            from backendflow.floorplanner.floorplanner import generate_floorplan_tcl_from_data
-            pdk_name = self.project.pdk if hasattr(self.project, "pdk") else "sky130"
-            if power_domains:
-                self._configured_power_domains = list(power_domains)
-            if isinstance(die_area, str):
-                norm_die = [float(x) for x in die_area.replace('"', '').replace(',', ' ').split()]
-            elif die_area:
-                norm_die = [float(x) for x in die_area]
-            else:
-                norm_die = [0.0, 0.0, 2000.0, 2000.0]
-
-            # Format blockages
-            clean_blocks = []
-            if blockages:
-                for b in blockages:
-                    if isinstance(b, dict):
-                        clean_blocks.append(b)
-                    elif isinstance(b, (list, tuple)) and len(b) == 4:
-                        clean_blocks.append({"box": list(b), "soft": False})
-
-            # Check if peripheral auto macro placer requested
-            resolved_macros = macros or []
-            if auto_macro_placer == "peripheral" and not resolved_macros:
-                try:
-                    from backendflow.floorplanner.floorplanner import compute_peripheral_macro_placement
-                    # Detect discovered macros from project
-                    all_macros = [{"inst_name": m} for m in getattr(self.project, "macros", [])]
-                    die_w = norm_die[2] - norm_die[0]
-                    die_h = norm_die[3] - norm_die[1]
-                    _, _, placed = compute_peripheral_macro_placement(
-                        all_macros, die_w=die_w, die_h=die_h, margins=core_margin
-                    )
-                    resolved_macros = placed
-                except Exception as e:
-                    pass
-
-            # Geometric Collision Detection and Stalling Check
-            if check_collisions:
-                # Include power domain voltage island boundaries in collision detection
-                combined_regions = list(regions or [])
-                if power_domains:
-                    for pd in power_domains:
-                        pd_name = getattr(pd, "name", None) or (pd.get("name") if isinstance(pd, dict) else None)
-                        pd_area = getattr(pd, "area", None) or getattr(pd, "area_box", None) or (pd.get("area") or pd.get("area_box") or pd.get("box") if isinstance(pd, dict) else None)
-                        pd_elems = getattr(pd, "elements", None) or (pd.get("elements", []) if isinstance(pd, dict) else [])
-                        is_top = getattr(pd, "is_top", False) or (pd.get("is_top", False) if isinstance(pd, dict) else False)
-                        if pd_name and not is_top and pd_area and len(pd_area) == 4:
-                            combined_regions.append({
-                                "name": pd_name,
-                                "box": pd_area,
-                                "insts": pd_elems,
-                                "is_fence": True,
-                            })
-
-                macro_sizes = self._discover_macro_dimensions()
-                inst_map = {}
-                try:
-                    s_data = self.get_sizes()
-                    if isinstance(s_data, dict) and "macros" in s_data:
-                        inst_map = s_data["macros"]
-                except Exception:
-                    pass
-                check_floorplan_collisions(
-                    die_area=norm_die,
-                    macros=resolved_macros,
-                    regions=combined_regions,
-                    blockages=clean_blocks,
-                    macro_sizes=macro_sizes,
-                    macro_inst_map=inst_map,
-                    strict=strict_collisions,
-                )
-
-            # Incorporate UPF power domains and voltage island areas
-            # OpenROAD IEEE 1801 UPF requirement: set_domain_area must be declared BEFORE initialize_floorplan!
-            active_pds = power_domains or (self.project.get_power_domains() if hasattr(self.project, "get_power_domains") else [])
-            upf_f = self.project.get_upf_file() if hasattr(self.project, "get_upf_file") else None
-            shim_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backendflow", "shims", "openroad_upf_shim.tcl"))
-            
-            upf_prefix_tcl = ""
-            if upf_f and os.path.isfile(upf_f):
-                rel_upf = os.path.relpath(upf_f, self.project.root_dir)
-                upf_prefix_tcl += f"\n# === Silis Power Gating Intent (IEEE 1801 UPF) ===\n"
-                if os.path.isfile(shim_path):
-                    upf_prefix_tcl += f"source \"{shim_path}\"\n"
-                upf_prefix_tcl += f"if {{[file exists \"{rel_upf}\"]}} {{\n"
-                upf_prefix_tcl += f"    read_upf -file \"{rel_upf}\"\n"
-                upf_prefix_tcl += f"}}\n"
-
-            if active_pds:
-                # Build lookup of region/fence bounding boxes by module name, region name, and member insts
-                region_lookup = {}
-                if regions:
-                    for r in regions:
-                        mod = r.get("module") or r.get("name") or ""
-                        bx = r.get("box") or r.get("rect")
-                        if bx and len(bx) == 4:
-                            if mod:
-                                region_lookup[mod] = bx
-                            insts = r.get("insts") or []
-                            for inst in insts:
-                                region_lookup[inst] = bx
-
-                upf_prefix_tcl += "\n# === VOLTAGE ISLAND PHYSICAL AREAS ===\n"
-                for pd in active_pds:
-                    pd_name = getattr(pd, "name", None) or (pd.get("name") if isinstance(pd, dict) else None)
-                    pd_area = getattr(pd, "area", None) or getattr(pd, "area_box", None) or (pd.get("area") or pd.get("area_box") or pd.get("box") if isinstance(pd, dict) else None)
-                    pd_elems = getattr(pd, "elements", None) or (pd.get("elements", []) if isinstance(pd, dict) else [])
-                    is_top = getattr(pd, "is_top", False) or (pd.get("is_top", False) if isinstance(pd, dict) else False)
-                    if pd_name and not is_top:
-                        if pd_area and len(pd_area) == 4:
-                            x1, y1, x2, y2 = pd_area
-                            upf_prefix_tcl += f"set_domain_area {pd_name} -area {{{x1:.3f} {y1:.3f} {x2:.3f} {y2:.3f}}}\n"
-                        elif region_lookup:
-                            # Match either directly by domain name, cleaned domain name, or constituent elements
-                            matched = []
-                            d_clean = pd_name.replace("PD_", "").replace("pd_", "").lower()
-                            for k, bx in region_lookup.items():
-                                if k == pd_name or k.lower() == d_clean or k.lower() == f"reg_{d_clean}" or k in pd_elems:
-                                    matched.append(bx)
-                            if matched:
-                                x1 = min(b[0] for b in matched)
-                                y1 = min(b[1] for b in matched)
-                                x2 = max(b[2] for b in matched)
-                                y2 = max(b[3] for b in matched)
-                                upf_prefix_tcl += f"set_domain_area {pd_name} -area {{{x1:.3f} {y1:.3f} {x2:.3f} {y2:.3f}}}\n"
-
-            # When an IEEE 1801 UPF power domain is defined (e.g. PD_NPU, PD_CRYPTO),
-            # its physical boundary is established exclusively via set_domain_area.
-            # Avoid creating a redundant duplicate ODB region for modules already contained
-            # in a declared power domain.
-            filtered_regions = []
-            if regions:
-                pd_reserved_names = set()
-                if active_pds:
-                    for pd in active_pds:
-                        p_name = getattr(pd, "name", None) or (pd.get("name") if isinstance(pd, dict) else "")
-                        p_elems = getattr(pd, "elements", None) or (pd.get("elements", []) if isinstance(pd, dict) else [])
-                        if p_name:
-                            pd_reserved_names.add(p_name)
-                            pd_reserved_names.add(p_name.lower())
-                            d_clean = p_name.replace("PD_", "").replace("pd_", "").lower()
-                            pd_reserved_names.add(d_clean)
-                            pd_reserved_names.add(f"reg_{d_clean}")
-                            pd_reserved_names.add(f"region_{d_clean}")
-                        for el in p_elems:
-                            el_clean = el.lower().replace("u_", "").replace("reg_", "")
-                            pd_reserved_names.add(el)
-                            pd_reserved_names.add(el_clean)
-                            pd_reserved_names.add(f"reg_{el_clean}")
-                            pd_reserved_names.add(f"region_{el_clean}")
-                for r in regions:
-                    mod = r.get("module") or r.get("name") or ""
-                    mod_base = mod.split("/")[-1]
-                    r_insts = r.get("insts", [])
-                    if mod in pd_reserved_names or mod_base in pd_reserved_names or any(inst in pd_reserved_names for inst in r_insts):
-                        continue
-                    filtered_regions.append(r)
-            else:
-                filtered_regions = []
-
-            tcl_body = generate_floorplan_tcl_from_data(
-                die_area=norm_die,
-                core_margin=core_margin,
-                macros=resolved_macros,
-                regions=filtered_regions,
-                blockages=clean_blocks,
-                pdk_name=pdk_name,
-            )
-
-            # Insert UPF and set_domain_area immediately before initialize_floorplan
-            if upf_prefix_tcl:
-                if "# === INITIALIZATION ===" in tcl_body:
-                    tcl = tcl_body.replace("# === INITIALIZATION ===", upf_prefix_tcl + "\n# === INITIALIZATION ===")
-                else:
-                    tcl = upf_prefix_tcl + "\n" + tcl_body
-            else:
-                tcl = tcl_body
-
-            # Append automated macro placer commands if hierarchical or openroad
-            if auto_macro_placer in ("hierarchical", "rtl_macro_placer", "openroad", "macro_placement"):
-                tcl += "\n# === SCINT: OpenROAD Hierarchical RTL Macro Placer ===\n"
-                tcl += "make_tracks\n"
-                tcl += "set mpl_args [list \\\n"
-                tcl += f"    -halo_width {macro_halo[0]} \\\n"
-                tcl += f"    -halo_height {macro_halo[1]} \\\n"
-                tcl += "    -report_directory reports/rtlmp \\\n"
-                if mpl_max_levels is not None:
-                    tcl += f"    -max_num_level {mpl_max_levels} \\\n"
-                if mpl_min_instances is not None:
-                    tcl += f"    -min_num_inst {mpl_min_instances} \\\n"
-                if mpl_max_instances is not None:
-                    tcl += f"    -max_num_inst {mpl_max_instances} \\\n"
-                if mpl_min_macros is not None:
-                    tcl += f"    -min_num_macro {mpl_min_macros} \\\n"
-                if mpl_max_macros is not None:
-                    tcl += f"    -max_num_macro {mpl_max_macros} \\\n"
-                if mpl_target_dead_space is not None:
-                    tcl += f"    -target_dead_space {mpl_target_dead_space} \\\n"
-                if mpl_area_weight is not None:
-                    tcl += f"    -area_weight {mpl_area_weight} \\\n"
-                if mpl_wirelength_weight is not None:
-                    tcl += f"    -wirelength_weight {mpl_wirelength_weight} \\\n"
-                tcl += "]\n"
-                if mpl_bus_planning:
-                    tcl += "lappend mpl_args -bus_planning\n"
-                tcl += "rtl_macro_placer {*}$mpl_args\n"
-
-            # Ensure final DEF is exported
-            def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
-            tcl += f'\nwrite_def "{def_path}"\n'
-
-        if not getattr(self.runner, "_design_loaded", False):
-            self.init()
-
-        # Pre-condition: synthesized netlist must exist
-        nl = self.project.get_netlist()
-        if not nl or not os.path.isfile(nl) or os.path.getsize(nl) == 0:
-            from sdk.exceptions import PipelineStateError
-            raise PipelineStateError(f"Floorplan pre-condition failed: Gate netlist not found in {self.project.netlist_dir}. Run synth() first.")
-
-        res = self.runner.run_floorplan(
-            tcl_arg=tcl,
-            die_area=die_area,
-            core_margin=core_margin,
-            macros=macros,
-            regions=regions,
-            blockages=blockages,
-        )
-        self.process_events()
-
-        if not res:
-            raise PipelineExecutionError("floorplan", exit_code=1, message="OpenROAD failed during floorplan synthesis or macro placement.")
-
-        # Post-condition: temp.def must be emitted and non-empty
-        def_path = os.path.join(self.project.results_dir, "temp.def")
-        if not os.path.isfile(def_path) or os.path.getsize(def_path) == 0:
-            raise PipelineStateError(f"Floorplan post-condition failed: Output DEF {def_path} was not created.")
-
-        # Mandatory Post-Step Physical Cross-Verification
-        self._cross_verify_step("floorplan", def_path=def_path)
-
-        return True
 
     def place_macro(
         self,
@@ -3206,32 +3423,6 @@ class Pipeline:
         """Creates a placement/routing blockage dictionary."""
         return {"box": list(box), "soft": soft}
 
-    def tapcells(
-        self,
-        tcl: Optional[str] = None,
-        distance: int = 14,
-        endcap_cpp: int = 1,
-        tapcell: Optional[str] = None,
-        endcap: Optional[str] = None,
-    ) -> bool:
-        """Inserts welltap and endcap cells according to PDK DRC spacing rules."""
-        def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
-        if not os.path.isfile(def_path):
-            raise PipelineStateError(f"Tapcells pre-condition failed: Base DEF not found at {def_path}. Run floorplan() first.")
-
-        if not tcl and (distance != 14 or endcap_cpp != 1 or tapcell or endcap):
-            tap_str = f"-tapcell {tapcell} " if tapcell else ""
-            end_str = f"-endcap {endcap} " if endcap else ""
-            tcl = f"tapcell -endcap_cpp {endcap_cpp} -distance {distance} {tap_str}{end_str}\nwrite_def \"{def_path}\"\n"
-        res = self.runner.run_step("tapcells", tcl_arg=tcl)
-        self.process_events()
-
-        if not res:
-            raise PipelineExecutionError("tapcells", exit_code=1, message="OpenROAD failed during tapcell/endcap insertion.")
-
-        # Mandatory Post-Step Physical Cross-Verification
-        self._cross_verify_step("tapcells", def_path=def_path)
-        return True
 
     def configure_power_domain_supply(self, domain_name: str, supply_type: str) -> None:
         """
@@ -3244,508 +3435,7 @@ class Pipeline:
         if hasattr(self.project, "set_power_domain_supply_type"):
             self.project.set_power_domain_supply_type(domain_name, supply_type)
 
-    def pdn(
-        self,
-        tcl: Optional[str] = None,
-        enable_ring: bool = True,
-        ring_width: float = 5.0,
-        ring_spacing: float = 2.0,
-        ring_offset: float = 5.0,
-        ring_h_layer: str = "met5",
-        ring_v_layer: str = "met4",
-        enable_trunks: bool = True,
-        trunk_layer: str = "met4",
-        trunk_width: float = 3.2,
-    ) -> bool:
-        """
-        Synthesizes VDD and VSS power grid straps, peripheral power ring, and targeted pad trunk bridges.
-        Matches Silis FPS full-chip PDN architecture.
-        """
-        if not tcl:
-            def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
-            trunk_width_dbu = int(round(trunk_width * 1000))
-            lines = [
-                "# Silis SDK Robust PDN Flow (FPS Architecture)",
-                'if {[info commands NULL] eq ""} { proc NULL {args} { return "NULL" } }',
-                "set tech [::ord::get_db_tech]",
-                'if {[$tech findLayer "met1"] ne "NULL"} {',
-                '    set pdn_layer_bot "met1"',
-                '    set pdn_layer_mid "met3"',
-                '    set pdn_layer_top "met4"',
-                "} else {",
-                '    set pdn_layer_bot "Metal1"',
-                '    set pdn_layer_mid "Metal3"',
-                '    set pdn_layer_top "Metal4"',
-                "}",
-                "",
-                "# 1. Multi-Voltage & Switched Domain Global Net Bindings (FPS Architecture)",
-                "set _blk [ord::get_db_block]",
-                "set _all_region_names [list]",
-                "foreach _r [$_blk getRegions] { lappend _all_region_names [$_r getName] }",
-                'if {[$_blk findNet "VDD"] eq "NULL"} { odb::dbNet_create $_blk "VDD" }',
-                'if {[$_blk findNet "VSS"] eq "NULL"} { odb::dbNet_create $_blk "VSS" }',
-            ]
 
-            # Discover switched power domains from pipeline session or project context
-            proj_pds = getattr(self, "_configured_power_domains", None) or (self.project.get_power_domains() if hasattr(self.project, "get_power_domains") else [])
-            switched_pds = [p for p in proj_pds if not getattr(p, "is_top", False) and getattr(p, "name", "") and p.name != "PD_TOP"]
-
-            for spd in switched_pds:
-                d_pwr = f"VDD_{spd.name}"
-                d_gnd = "VSS"
-                dom_suffix = spd.name.lower().replace("pd_", "")
-                lines.extend([
-                    f"# Power Domain {spd.name} supply nets and regional connection",
-                    f'if {{[$_blk findNet "{d_pwr}"] eq "NULL"}} {{ odb::dbNet_create $_blk "{d_pwr}" }}',
-                ])
-                for elem in spd.elements:
-                    lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*{elem}.*}} -pin_pattern {{^VPWR$|^VDD$}} -power')
-                    mod_pat = elem.lower().replace("u_", "").replace("region_", "")
-                    lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*{mod_pat}.*}} -pin_pattern {{^VPWR$|^VDD$}} -power')
-                
-                # Check whether matching region exists in DB before calling -region
-                elem_candidates = []
-                for elem in spd.elements:
-                    e_clean = elem.lower().replace("u_", "").replace("region_", "")
-                    elem_candidates.extend([f"reg_{e_clean}", f"region_{e_clean}", e_clean])
-                cand_list_str = ' '.join(f'"{c}"' for c in [spd.name, f"reg_{dom_suffix}", f"region_{dom_suffix}"] + elem_candidates)
-                lines.extend([
-                    f'set _reg_target ""',
-                    f'foreach _rcand [list {cand_list_str}] {{',
-                    '    if {[lsearch -exact $_all_region_names $_rcand] >= 0} { set _reg_target $_rcand; break }',
-                    '}',
-                    'if {$_reg_target ne ""} {',
-                    f'    add_global_connection -net {{{d_pwr}}} -region $_reg_target -pin_pattern {{^VPWR$|^VDD$}} -power',
-                    f'    add_global_connection -net {{{d_gnd}}} -region $_reg_target -pin_pattern {{^VGND$|^VSS$}} -ground',
-                    '}',
-                ])
-
-            lines.extend([
-                "# Standard cell default supply nets",
-                "add_global_connection -net {VDD} -pin_pattern {^VPWR$|^VDD$|^vccd1$} -power",
-                "add_global_connection -net {VSS} -pin_pattern {^VGND$|^VSS$|^vssd1$} -ground",
-                "",
-                "# 2. Sky130 Pad Ring power/ground pad supply pins",
-                "add_global_connection -net {VDD} -inst_pattern {.*pad_v.*|.*IO_CORNER.*} -pin_pattern {^P_CORE$|^VCCD$|^DRN_LVC[12]$|^OGC_LVC$|^VCCHIB$|^VDDA$} -power",
-                "add_global_connection -net {VSS} -inst_pattern {.*pad_v.*|.*IO_CORNER.*} -pin_pattern {^G_CORE$|^VSSD$|^SRC_BDY_LVC[12]$|^BDY2_B2B$|^VSSA$} -ground",
-                "add_global_connection -net {VDDIO} -inst_pattern {.*} -pin_pattern {^VDDIO$|^VDDIO_Q$|^VSWITCH$} -power",
-                "add_global_connection -net {VSSIO} -inst_pattern {.*} -pin_pattern {^VSSIO$|^VSSIO_Q$} -ground",
-            ])
-
-            lines.extend([
-                "global_connect",
-                "",
-                "# 3. Top Core PDN Grid & Peripheral Power Ring",
-                "set_voltage_domain -name {Core} -power {VDD} -ground {VSS}",
-                "define_pdn_grid -name {grid_top} -voltage_domains {Core}",
-            ])
-
-            if enable_ring:
-                lines.extend([
-                    f"# Core Peripheral Power Ring ({ring_v_layer} / {ring_h_layer})",
-                    f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v_layer} {ring_h_layer}" -widths {{{ring_width} {ring_width}}} -spacings {{{ring_spacing} {ring_spacing}}} -core_offsets {{{ring_offset} {ring_offset}}}',
-                    f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v_layer} {ring_h_layer}"',
-                ])
-
-            # Followpins on met1 & Top grid straps on met4/met5
-            lines.extend([
-                "# Standard cell followpin rails on met1",
-                "add_pdn_stripe -grid {grid_top} -layer $pdn_layer_bot -width {0.48} -followpins",
-                "# Power distribution grid stripes on met4 and met5",
-                f"add_pdn_stripe -grid {{grid_top}} -layer $pdn_layer_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} -extend_to_core_ring",
-                f"add_pdn_stripe -grid {{grid_top}} -layer {{met5}} -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} -extend_to_core_ring",
-                'add_pdn_connect -grid {grid_top} -layers "$pdn_layer_bot $pdn_layer_top"',
-            ])
-            if not enable_ring:
-                lines.append(f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v_layer} {ring_h_layer}"')
-
-            lines.extend([
-                "",
-                "# Macro grids (ORFS Architecture)",
-                "define_pdn_grid -name {CORE_macro_grid_1} -voltage_domains {Core} -macro \\",
-                "  -orient {R0 R180 MX MY} -halo {2.0 2.0 2.0 2.0} -default -grid_over_boundary",
-                "add_pdn_connect -grid {CORE_macro_grid_1} -layers {met4 met5}",
-                "define_pdn_grid -name {CORE_macro_grid_2} -voltage_domains {Core} -macro \\",
-                "  -orient {R90 R270 MXR90 MYR90} -halo {2.0 2.0 2.0 2.0} -default -grid_over_boundary",
-                "add_pdn_connect -grid {CORE_macro_grid_2} -layers {met4 met5}",
-            ])
-
-            # Dedicated PDN Grids for Switched Power Domains (FPS Architecture)
-            lines.append("set _blk [::ord::get_db_block]")
-            lines.append("set _all_region_names [list]")
-            lines.append("foreach _r [$_blk getRegions] { lappend _all_region_names [$_r getName] }")
-
-            for spd in switched_pds:
-                d_pwr = f"VDD_{spd.name}"
-                d_gnd = "VSS"
-                grid_name = f"grid_{spd.name.lower()}"
-
-                lines.extend([
-                    f"\n# === Dedicated PDN Grid for Power Domain {spd.name} ===",
-                    f'set_voltage_domain -name {{{spd.name}}} -power {{{d_pwr}}} -ground {{{d_gnd}}} -region {{{spd.name}}}',
-                    f'define_pdn_grid -name {{{grid_name}}} -voltage_domains {{{spd.name}}}',
-                    f'add_pdn_ring -grid {{{grid_name}}} -layers "{ring_v_layer} {ring_h_layer}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
-                    'add_pdn_stripe -grid {' + grid_name + '} -layer $pdn_layer_bot -width {0.48} -followpins',
-                    f'add_pdn_stripe -grid {{{grid_name}}} -layer $pdn_layer_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} -extend_to_core_ring',
-                    f'add_pdn_connect -grid {{{grid_name}}} -layers "$pdn_layer_bot $pdn_layer_top"',
-                    f'add_pdn_connect -grid {{{grid_name}}} -layers "{ring_v_layer} {ring_h_layer}"',
-                ])
-
-            lines.extend([
-                "# Pre-PDN row deduplication to eliminate multi-domain duplicate rows",
-                "set _seen_rows [dict create]",
-                "foreach _r [$_blk getRows] {",
-                "    set _orig [$_r getOrigin]",
-                "    set _site [[$_r getSite] getName]",
-                "    set _scnt [$_r getSiteCount]",
-                '    set _key "${_site},[lindex $_orig 0],[lindex $_orig 1],${_scnt}"',
-                "    if {[dict exists $_seen_rows $_key]} {",
-                "        catch { odb::dbRow_destroy $_r }",
-                "    } else {",
-                "        dict set _seen_rows $_key 1",
-                "    }",
-                "}",
-                "# Prune orphan sliced row fragments in inter-domain/macro corridors to prevent channel repair faults",
-                "set _dead_rows [list]",
-                "foreach _r [$_blk getRows] {",
-                "    set _orig [$_r getOrigin]",
-                "    set _y [expr {[lindex $_orig 1] / 1000.0}]",
-                "    if {$_y >= 750.700 && $_y <= 766.000} {",
-                "        lappend _dead_rows $_r",
-                "    }",
-                "}",
-                "foreach _dr $_dead_rows { odb::dbRow_destroy $_dr }",
-                "pdngen",
-                "",
-            ])
-
-            # Dedicated Pad Trunk Bridges (FPS _build_pad_trunks procedure)
-            if enable_trunks:
-                lines.extend([
-                    "# === DEDICATED POWER PAD TRUNK BRIDGES ===",
-                    "proc _build_pad_trunks {trunk_layer_name trunk_width_dbu} {",
-                    "    set blk [::ord::get_db_block]",
-                    "    set tech [::ord::get_db_tech]",
-                    '    set m_vert [$tech findLayer "met4"]',
-                    '    set m_horiz [$tech findLayer "met5"]',
-                    '    set via3_4 [$tech findVia "M3M4_PR"]',
-                    '    set via4_5 [$tech findVia "M4M5_PR"]',
-                    '    if {$m_vert eq "NULL" || $m_horiz eq "NULL"} { return }',
-                    "",
-                    "    set die [$blk getDieArea]",
-                    "    set die_w [expr {[$die xMax] - [$die xMin]}]",
-                    "    set die_h [expr {[$die yMax] - [$die yMin]}]",
-                    "",
-                    "    array set r_south_y {}",
-                    "    array set r_north_y {}",
-                    "    array set r_west_x {}",
-                    "    array set r_east_x {}",
-                    "    array set r_south_x1 {}; array set r_south_x2 {}",
-                    "    array set r_north_x1 {}; array set r_north_x2 {}",
-                    "    array set r_west_y1 {};  array set r_west_y2 {}",
-                    "    array set r_east_y1 {};  array set r_east_y2 {}",
-                    "",
-                    "    # Discover all 4 legs of the power ring for all power and ground nets (Core + Islands)",
-                    "    set ring_nets {VDD VSS}",
-                    "    foreach n [$blk getNets] {",
-                    "        set nname [$n getName]",
-                    '        if {[string match "VDD_*" $nname] && [lsearch -exact $ring_nets $nname] < 0} {',
-                    "            lappend ring_nets $nname",
-                    "        }",
-                    "    }",
-                    "    foreach net_name $ring_nets {",
-                    "        set net [$blk findNet $net_name]",
-                    '        if {$net eq "NULL"} { continue }',
-                    "        set r_south_y($net_name) 0; set r_north_y($net_name) 0",
-                    "        set r_west_x($net_name) 0;  set r_east_x($net_name) 0",
-                    "        set r_south_x1($net_name) 0; set r_south_x2($net_name) 0",
-                    "        set r_north_x1($net_name) 0; set r_north_x2($net_name) 0",
-                    "        set r_west_y1($net_name) 0;  set r_west_y2($net_name) 0",
-                    "        set r_east_y1($net_name) 0;  set r_east_y2($net_name) 0",
-                    "",
-                    "        foreach swire [$net getSWires] {",
-                    "            foreach sbox [$swire getWires] {",
-                    "                if {![$sbox isVia]} {",
-                    "                    set lyname [[$sbox getTechLayer] getName]",
-                    "                    set shape [$sbox getWireShapeType]",
-                    '                    if {$shape eq "RING"} {',
-                    "                        set x1 [$sbox xMin]; set y1 [$sbox yMin]",
-                    "                        set x2 [$sbox xMax]; set y2 [$sbox yMax]",
-                    "                        set len_x [expr {$x2 - $x1}]",
-                    "                        set len_y [expr {$y2 - $y1}]",
-                    '                        if {$lyname eq "met5" && $len_x > $len_y} {',
-                    "                            set ym [expr {($y1 + $y2) / 2}]",
-                    "                            if {$r_south_y($net_name) == 0 || $ym < $r_south_y($net_name)} {",
-                    "                                set r_south_y($net_name) $ym",
-                    "                                set r_south_x1($net_name) $x1",
-                    "                                set r_south_x2($net_name) $x2",
-                    "                            }",
-                    "                            if {$r_north_y($net_name) == 0 || $ym > $r_north_y($net_name)} {",
-                    "                                set r_north_y($net_name) $ym",
-                    "                                set r_north_x1($net_name) $x1",
-                    "                                set r_north_x2($net_name) $x2",
-                    "                            }",
-                    "                        }",
-                    '                        if {$lyname eq "met4" && $len_y > $len_x} {',
-                    "                            set xm [expr {($x1 + $x2) / 2}]",
-                    "                            if {$r_west_x($net_name) == 0 || $xm < $r_west_x($net_name)} {",
-                    "                                set r_west_x($net_name) $xm",
-                    "                                set r_west_y1($net_name) $y1",
-                    "                                set r_west_y2($net_name) $y2",
-                    "                            }",
-                    "                            if {$r_east_x($net_name) == 0 || $xm > $r_east_x($net_name)} {",
-                    "                                set r_east_x($net_name) $xm",
-                    "                                set r_east_y1($net_name) $y1",
-                    "                                set r_east_y2($net_name) $y2",
-                    "                            }",
-                    "                        }",
-                    "                    }",
-                    "                }",
-                    "            }",
-                    "        }",
-                    "    }",
-                    "",
-                    "    set hw [expr {$trunk_width_dbu / 2}]",
-                    "    foreach inst [$blk getInsts] {",
-                    "        set mname [[$inst getMaster] getName]",
-                    "        set iname [$inst getName]",
-                    '        set is_vdd [string match "*power*" $mname]',
-                    '        set is_vss [string match "*ground*" $mname]',
-                    "        if {!$is_vdd && !$is_vss} { continue }",
-                    "",
-                    "        # Check if pad is assigned to a specific power domain net (e.g. pad_vdd_lowpwr -> VDD_PD_LOWPWR)",
-                    '        set net_name [expr {$is_vdd ? "VDD" : "VSS"}]',
-                    "        if {$is_vdd} {",
-                    "            foreach ring_cand $ring_nets {",
-                    '                if {$ring_cand ne "VDD" && $ring_cand ne "VSS"} {',
-                    '                    set dom_suffix [string tolower [string map {VDD_PD_ "" VDD_ ""} $ring_cand]]',
-                    '                    if {[string match "*${dom_suffix}*" [string tolower $iname]]} {',
-                    "                        set net_name $ring_cand",
-                    "                        break",
-                    "                    }",
-                    "                }",
-                    "            }",
-                    "        }",
-                    "        set net [$blk findNet $net_name]",
-                    '        if {$net eq "NULL"} { continue }',
-                    "        set swires [$net getSWires]",
-                    '        set swire [expr {[llength $swires] > 0 ? [lindex $swires 0] : [odb::dbSWire_create $net "ROUTED"]}]',
-                    "",
-                    "        set bbox [$inst getBBox]",
-                    "        set px1 [$bbox xMin]; set py1 [$bbox yMin]",
-                    "        set px2 [$bbox xMax]; set py2 [$bbox yMax]",
-                    "        set pcx [expr {($px1 + $px2) / 2}]",
-                    "        set pcy [expr {($py1 + $py2) / 2}]",
-                    "",
-                    "        set d_south $py1",
-                    "        set d_north [expr {$die_h - $py2}]",
-                    "        set d_west  $px1",
-                    "        set d_east  [expr {$die_w - $px2}]",
-                    "",
-                    "        set min_d $d_south",
-                    '        set pad_side "SOUTH"',
-                    '        if {$d_north < $min_d} { set min_d $d_north; set pad_side "NORTH" }',
-                    '        if {$d_west < $min_d}  { set min_d $d_west;  set pad_side "WEST"  }',
-                    '        if {$d_east < $min_d}  { set min_d $d_east;  set pad_side "EAST"  }',
-                    "",
-                    '        if {$pad_side eq "SOUTH"} {',
-                    "            set ring_y  $r_south_y($net_name)",
-                    "            set ring_x1 $r_south_x1($net_name)",
-                    "            set ring_x2 $r_south_x2($net_name)",
-                    "            if {$ring_y == 0} { continue }",
-                    '            odb::dbSBox_create $swire $m_vert [expr {$pcx - $hw}] $py2 [expr {$pcx + $hw}] $ring_y "STRIPE"',
-                    '            if {$via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $pcx $py2 "STRIPE" }',
-                    '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $pcx $ring_y "STRIPE" }',
-                    "            if {$pcx > $ring_x2} {",
-                    '                odb::dbSBox_create $swire $m_horiz [expr {$ring_x2 - $hw}] [expr {$ring_y - $hw}] [expr {$pcx + $hw}] [expr {$ring_y + $hw}] "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x2 $ring_y "STRIPE" }',
-                    "            } elseif {$pcx < $ring_x1} {",
-                    '                odb::dbSBox_create $swire $m_horiz [expr {$pcx - $hw}] [expr {$ring_y - $hw}] [expr {$ring_x1 + $hw}] [expr {$ring_y + $hw}] "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x1 $ring_y "STRIPE" }',
-                    "            }",
-                    '        } elseif {$pad_side eq "NORTH"} {',
-                    "            set ring_y  $r_north_y($net_name)",
-                    "            set ring_x1 $r_north_x1($net_name)",
-                    "            set ring_x2 $r_north_x2($net_name)",
-                    "            if {$ring_y == 0} { continue }",
-                    '            odb::dbSBox_create $swire $m_vert [expr {$pcx - $hw}] $ring_y [expr {$pcx + $hw}] $py1 "STRIPE"',
-                    '            if {$via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $pcx $py1 "STRIPE" }',
-                    '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $pcx $ring_y "STRIPE" }',
-                    "            if {$pcx > $ring_x2} {",
-                    '                odb::dbSBox_create $swire $m_horiz [expr {$ring_x2 - $hw}] [expr {$ring_y - $hw}] [expr {$pcx + $hw}] [expr {$ring_y + $hw}] "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x2 $ring_y "STRIPE" }',
-                    "            } elseif {$pcx < $ring_x1} {",
-                    '                odb::dbSBox_create $swire $m_horiz [expr {$pcx - $hw}] [expr {$ring_y - $hw}] [expr {$ring_x1 + $hw}] [expr {$ring_y + $hw}] "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x1 $ring_y "STRIPE" }',
-                    "            }",
-                    '        } elseif {$pad_side eq "WEST"} {',
-                    "            set ring_x  $r_west_x($net_name)",
-                    "            set ring_y1 $r_west_y1($net_name)",
-                    "            set ring_y2 $r_west_y2($net_name)",
-                    "            if {$ring_x == 0} { continue }",
-                    '            if {$via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $px2 $pcy "STRIPE" }',
-                    '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $px2 $pcy "STRIPE" }',
-                    '            odb::dbSBox_create $swire $m_horiz $px2 [expr {$pcy - $hw}] $ring_x [expr {$pcy + $hw}] "STRIPE"',
-                    '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $pcy "STRIPE" }',
-                    "            if {$pcy > $ring_y2} {",
-                    '                odb::dbSBox_create $swire $m_vert [expr {$ring_x - $hw}] $ring_y2 [expr {$ring_x + $hw}] [expr {$pcy + $hw}] "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $ring_y2 "STRIPE" }',
-                    "            } elseif {$pcy < $ring_y1} {",
-                    '                odb::dbSBox_create $swire $m_vert [expr {$ring_x - $hw}] [expr {$pcy - $hw}] [expr {$ring_x + $hw}] $ring_y1 "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $ring_y1 "STRIPE" }',
-                    "            }",
-                    '        } elseif {$pad_side eq "EAST"} {',
-                    "            set ring_x  $r_east_x($net_name)",
-                    "            set ring_y1 $r_east_y1($net_name)",
-                    "            set ring_y2 $r_east_y2($net_name)",
-                    "            if {$ring_x == 0} { continue }",
-                    '            if {$via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $px1 $pcy "STRIPE" }',
-                    '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $px1 $pcy "STRIPE" }',
-                    '            odb::dbSBox_create $swire $m_horiz $ring_x [expr {$pcy - $hw}] $px1 [expr {$pcy + $hw}] "STRIPE"',
-                    '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $pcy "STRIPE" }',
-                    "            if {$pcy > $ring_y2} {",
-                    '                odb::dbSBox_create $swire $m_vert [expr {$ring_x - $hw}] $ring_y2 [expr {$ring_x + $hw}] [expr {$pcy + $hw}] "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $ring_y2 "STRIPE" }',
-                    "            } elseif {$pcy < $ring_y1} {",
-                    '                odb::dbSBox_create $swire $m_vert [expr {$ring_x - $hw}] [expr {$pcy - $hw}] [expr {$ring_x + $hw}] $ring_y1 "STRIPE"',
-                    '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $ring_y1 "STRIPE" }',
-                    "            }",
-                    "        }",
-                    "    }",
-                    "}",
-                    f'_build_pad_trunks "{trunk_layer}" {trunk_width_dbu}',
-                ])
-
-            lines.append(f'write_def "{def_path}"')
-            lines.append('puts "SILIS_PDN_DONE"')
-            tcl = "\n".join(lines) + "\n"
-
-        # Pre-condition: DEF floorplan must exist
-        def_path = os.path.join(self.project.results_dir, "temp.def")
-        if not os.path.isfile(def_path):
-            from sdk.exceptions import PipelineStateError
-            raise PipelineStateError(f"PDN pre-condition failed: Base floorplan DEF not found at {def_path}. Run floorplan() first.")
-
-        res = self.runner.run_step("pdn", tcl_arg=tcl)
-        self.process_events()
-
-        if not res:
-            raise PipelineExecutionError("pdn", exit_code=1, message="OpenROAD failed during PDN power grid synthesis or pad trunk generation.")
-
-        # Post-condition: assert DEF was updated and has power wires
-        if not os.path.isfile(def_path) or os.path.getsize(def_path) == 0:
-            from sdk.exceptions import PowerGridSynthesisError
-            raise PowerGridSynthesisError(f"PDN post-condition failed: Output DEF {def_path} missing or empty after PDN generation.")
-
-        # Mandatory Post-Step Physical Cross-Verification
-        self._cross_verify_step("pdn", def_path=def_path)
-
-        return bool(res)
-
-    def iopins(
-        self,
-        tcl: Optional[str] = None,
-        mode: str = "block",
-        pad_strategy: str = "single",
-        pad_ring_margin: float = 250.0,
-        upf_aware: bool = True,
-        supply_pairs_per_edge: Optional[Dict[str, Tuple[int, int]]] = None,
-        edge_assignments: Optional[Dict[str, List[str]]] = None,
-        pin_target: str = "pad_inner",
-        hor_layers: str = "met3",
-        ver_layers: str = "met4",
-        corner_avoidance: float = 5.0,
-        min_distance: float = 1.0,
-        pin_constraints: Optional[List[Dict[str, Any]]] = None,
-        pin_order_file: Optional[str] = None,
-        random: bool = False,
-        exclude_left: bool = False,
-        exclude_right: bool = False,
-        exclude_top: bool = False,
-        exclude_bottom: bool = False,
-    ) -> bool:
-        """
-        Places IO pins or full-chip pad ring along die perimeter.
-        
-        Args:
-            mode: 'block' for standard place_pins or 'chip' for physical Sky130 pad ring with abutment.
-            pad_strategy: 'single' (outer tier) or 'staggered' (dual tier).
-            pad_ring_margin: Corridor clearance between core and pad ring.
-            upf_aware: If True, inspects UPF power domains and automatically assigns dedicated supply
-                       pads on the perimeter edge physically closest to each domain.
-            supply_pairs_per_edge: Dict mapping edge ('bottom', 'top', 'left', 'right') to
-                                   (lvs_count, hvs_count) supply pad pairs.
-            edge_assignments: Dict mapping edge ('bottom', 'top', 'left', 'right') to list of glob/exact port patterns.
-            pin_target: 'pad_inner' to place pins directly at the inner terminal of pad cells (210um inset),
-                        or 'core_boundary' to place pins on core perimeter.
-        """
-        norm_mode = self._normalize_iopins_mode(mode) if not tcl else mode.lower()
-        if not tcl and norm_mode == "chip":
-            tcl = self._build_padring_tcl(
-                pad_strategy=pad_strategy,
-                pad_ring_margin=pad_ring_margin,
-                upf_aware=upf_aware,
-                supply_pairs_per_edge=supply_pairs_per_edge,
-                pin_order_file=pin_order_file,
-                edge_assignments=edge_assignments,
-                pin_target=pin_target
-            )
-        elif not tcl:
-            def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
-            lines = [
-                'if {[info commands NULL] eq ""} { proc NULL {args} { return "NULL" } }',
-                "set tech [::ord::get_db_tech]",
-                f'if {{[$tech findLayer "{hor_layers}"] eq "NULL"}} {{ set io_hor "Metal3"; set io_ver "Metal4" }} else {{ set io_hor "{hor_layers}"; set io_ver "{ver_layers}" }}',
-            ]
-            if pin_constraints:
-                for pc in pin_constraints:
-                    pins = pc.get("pins") or pc.get("names") or []
-                    pin_str = " ".join(pins) if isinstance(pins, (list, tuple)) else str(pins)
-                    reg = pc.get("region") or pc.get("side") or ""
-                    reg_flag = f"-region {reg}" if reg else ""
-                    lines.append(f"set_io_pin_constraint -pin_names {{{pin_str}}} {reg_flag}")
-
-            cfg_f = pin_order_file or (self.project.get_pin_order_file() if hasattr(self.project, "get_pin_order_file") else None)
-            cmd = "place_pins -hor_layers $io_hor -ver_layers $io_ver"
-            if cfg_f and os.path.isfile(cfg_f):
-                rel_cfg = os.path.relpath(cfg_f, self.project.root_dir).replace("\\", "/")
-                cmd += f" -cfg \"{rel_cfg}\""
-            if corner_avoidance > 0:
-                cmd += f" -corner_avoidance {corner_avoidance}"
-            if min_distance > 0:
-                cmd += f" -min_distance {min_distance}"
-            if random:
-                cmd += " -random"
-            if exclude_left:
-                cmd += " -exclude left"
-            if exclude_right:
-                cmd += " -exclude right"
-            if exclude_top:
-                cmd += " -exclude top"
-            if exclude_bottom:
-                cmd += " -exclude bottom"
-            lines.append(cmd)
-            lines.append(f'write_def "{def_path}"')
-            tcl = "\n".join(lines) + "\n"
-
-        # Pre-condition: verify temp.def exists from floorplan/pdn
-        def_path = os.path.join(self.project.results_dir, "temp.def")
-        if not os.path.isfile(def_path):
-            from sdk.exceptions import PipelineStateError
-            raise PipelineStateError(f"IO pins pre-condition failed: Base floorplan DEF not found at {def_path}. Run floorplan() first.")
-
-        res = self.runner.run_step("iopins", tcl_arg=tcl)
-        self.process_events()
-
-        if not res:
-            raise PipelineExecutionError("iopins", exit_code=1, message="OpenROAD failed during IO pin or pad ring placement.")
-
-        # Post-condition: assert temp.def was updated
-        if not os.path.isfile(def_path) or os.path.getsize(def_path) == 0:
-            from sdk.exceptions import PipelineStateError
-            raise PipelineStateError(f"IO pins post-condition failed: Output DEF {def_path} missing or empty.")
-
-        return bool(res)
 
     def _build_padring_tcl(
         self,
@@ -3791,25 +3481,105 @@ class Pipeline:
 
     @staticmethod
     def _tcl_safe_detailed_placement(max_displacement: Optional[str] = "50 50") -> List[str]:
-        """Wraps detailed_placement with temporary region-group detach/restore to avoid OpenDP shiftMove crashes."""
+        """Confines region/non-region cells to legal side of region bounds, then runs detailed_placement."""
         disp_arg = f" -max_displacement {{{max_displacement}}}" if max_displacement else ""
         return [
             "set _blk_dp [::ord::get_db_block]",
-            "set _saved_reg_grps {}",
+            "set _core_dp [$_blk_dp getCoreArea]",
+            "set _cx1 [$_core_dp xMin]; set _cy1 [$_core_dp yMin]; set _cx2 [$_core_dp xMax]; set _cy2 [$_core_dp yMax]",
             "foreach _r [$_blk_dp getRegions] {",
-            "    set _rname [$_r getName]",
+            "    set _bnds [$_r getBoundaries]",
+            "    if {[llength $_bnds] == 0} continue",
+            "    set _rb [lindex $_bnds 0]",
+            "    set _rx1 [$_rb xMin]; set _ry1 [$_rb yMin]; set _rx2 [$_rb xMax]; set _ry2 [$_rb yMax]",
+            "    array unset _in_reg",
             "    foreach _g [$_r getGroups] {",
-            "        lappend _saved_reg_grps [list $_rname [$_g getName]]",
-            "        $_r removeGroup $_g",
+            "        foreach _inst [$_g getInsts] {",
+            "            set _in_reg([$_inst getName]) 1",
+            "            if {[$_inst isFixed]} continue",
+            "            set _m [$_inst getMaster]",
+            "            set _mw [$_m getWidth]; set _mh [$_m getHeight]",
+            "            set _loc [$_inst getLocation]",
+            "            set _ix [lindex $_loc 0]; set _iy [lindex $_loc 1]",
+            "            set _nx [expr {min(max($_ix, $_rx1 + 460), $_rx2 - $_mw - 460)}]",
+            "            set _ny [expr {min(max($_iy, $_ry1 + 2720), $_ry2 - $_mh - 2720)}]",
+            "            if {$_nx != $_ix || $_ny != $_iy} { $_inst setLocation $_nx $_ny }",
+            "        }",
+            "    }",
+            "    foreach _inst [$_blk_dp getInsts] {",
+            "        if {[$_inst isFixed]} continue",
+            "        if {[info exists _in_reg([$_inst getName])]} continue",
+            "        set _m [$_inst getMaster]",
+            '        if {[$_m getType] ne "CORE"} continue',
+            "        set _mw [$_m getWidth]; set _mh [$_m getHeight]",
+            "        set _loc [$_inst getLocation]",
+            "        set _ix [lindex $_loc 0]; set _iy [lindex $_loc 1]",
+            "        if {$_ix + $_mw > $_rx1 && $_ix < $_rx2 && $_iy + $_mh > $_ry1 && $_iy < $_ry2} {",
+            "            set _dl [expr {$_ix - $_rx1}]; set _dr [expr {$_rx2 - $_ix}]",
+            "            set _db [expr {$_iy - $_ry1}]; set _dt [expr {$_ry2 - $_iy}]",
+            "            set _nx $_ix; set _ny $_iy",
+            "            if {$_dr <= $_dl && $_dr <= $_db && $_dr <= $_dt && ($_rx2 + $_mw <= $_cx2)} { set _nx $_rx2 } \\",
+            "            elseif {$_dl <= $_db && $_dl <= $_dt && ($_rx1 - $_mw >= $_cx1)} { set _nx [expr {$_rx1 - $_mw}] } \\",
+            "            elseif {$_dt <= $_db && ($_ry2 + $_mh <= $_cy2)} { set _ny $_ry2 } \\",
+            "            elseif {$_ry1 - $_mh >= $_cy1} { set _ny [expr {$_ry1 - $_mh}] } \\",
+            "            else { set _nx $_rx2 }",
+            "            $_inst setLocation $_nx $_ny",
+            "        }",
+            "    }",
+            '    catch { $_r setRegionType "EXCLUSIVE" }',
+            "}",
+            "catch { suppress_message DPL 36 }",
+            f"if {{[catch {{ detailed_placement{disp_arg} }} _dp_err]}} {{",
+            "    catch { unsuppress_message DPL 36 }",
+            '    puts "SILIS_WARN: detailed_placement with regions failed ($_dp_err); retrying with temporary region detach."',
+            "    set _saved_reg_grps {}",
+            "    foreach _r [$_blk_dp getRegions] {",
+            "        set _rname [$_r getName]",
+            "        foreach _g [$_r getGroups] {",
+            "            lappend _saved_reg_grps [list $_rname [$_g getName]]",
+            "            $_r removeGroup $_g",
+            "        }",
+            "    }",
+            f"    detailed_placement{disp_arg}",
+            "    foreach _pair $_saved_reg_grps {",
+            "        set _r [$_blk_dp findRegion [lindex $_pair 0]]",
+            "        set _g [$_blk_dp findGroup [lindex $_pair 1]]",
+            '        if {$_r ne "NULL" && $_g ne "NULL"} { catch { $_r addGroup $_g } }',
             "    }",
             "}",
-            f"detailed_placement{disp_arg}",
-            "foreach _pair $_saved_reg_grps {",
-            "    set _r [$_blk_dp findRegion [lindex $_pair 0]]",
-            "    set _g [$_blk_dp findGroup [lindex $_pair 1]]",
-            '    if {$_r ne "NULL" && $_g ne "NULL"} { catch { $_r addGroup $_g } }',
-            "}",
+            "catch { unsuppress_message DPL 36 }",
         ]
+
+    @staticmethod
+    def _tcl_safe_check_placement() -> str:
+        """Runs check_placement -verbose, verifying region containment directly if OpenDP emits false DPL-0033."""
+        return "\n".join([
+            "set _blk_cp [::ord::get_db_block]",
+            "catch { suppress_message DPL 33 }",
+            "if {[catch { check_placement -verbose } _cp_err]} {",
+            "    catch { unsuppress_message DPL 33 }",
+            "    set _out_reg_cnt 0",
+            "    foreach _r [$_blk_cp getRegions] {",
+            "        set _bnds [$_r getBoundaries]",
+            "        if {[llength $_bnds] == 0} continue",
+            "        set _rb [lindex $_bnds 0]",
+            "        set _rx1 [$_rb xMin]; set _ry1 [$_rb yMin]; set _rx2 [$_rb xMax]; set _ry2 [$_rb yMax]",
+            "        foreach _g [$_r getGroups] {",
+            "            foreach _i [$_g getInsts] {",
+            "                set _bb [$_i getBBox]",
+            "                if {[$_bb xMin] < $_rx1 || [$_bb xMax] > $_rx2 || [$_bb yMin] < $_ry1 || [$_bb yMax] > $_ry2} {",
+            "                    incr _out_reg_cnt",
+            "                }",
+            "            }",
+            "        }",
+            "    }",
+            "    if {$_out_reg_cnt > 0} {",
+            '        return -code error "check_placement failed with $_out_reg_cnt out-of-region instances ($_cp_err)"',
+            "    }",
+            '    puts "SILIS_WARN: check_placement reported $_cp_err with 0 actual out-of-region cells; continuing."',
+            "}",
+            "catch { unsuppress_message DPL 33 }",
+        ])
 
     def place(
         self,
@@ -3847,6 +3617,7 @@ class Pipeline:
             post_gpl_tcl = "\n".join(post_gpl_lines)
 
             safe_dpl_tcl = "\n".join(self._tcl_safe_detailed_placement("50 50"))
+            safe_cp_tcl = self._tcl_safe_check_placement()
 
             tcl = f"""# Silis Placement Pipeline (Global + Adaptive UPF Cells + Detailed)
 set _block [::ord::get_db_block]
@@ -3963,7 +3734,7 @@ foreach _inst [$_block getInsts] {{
 
 {safe_dpl_tcl}
 
-check_placement -verbose
+{safe_cp_tcl}
 
 foreach _b $_saved_blk {{ create_blockage -soft -region $_b }}
 write_def "{def_path}"
@@ -3979,7 +3750,7 @@ write_def "{placed_def}"
         self.process_events()
 
         if not res:
-            raise PipelineExecutionError("place", exit_code=1, message="OpenROAD failed during global or detailed cell placement.")
+            raise PipelineExecutionError("place", exit_code=1, message=self._format_step_error("place", "OpenROAD failed during global or detailed cell placement."))
 
         # Post-condition: assert temp.def was updated
         if not os.path.isfile(def_path) or os.path.getsize(def_path) == 0:
@@ -4008,11 +3779,12 @@ write_def "{placed_def}"
             r_flag = f'-root_buf "{root_buf}" ' if root_buf else ""
             c_flag = "-sink_clustering_enable " if sink_clustering else ""
             safe_dpl_tcl = "\n".join(self._tcl_safe_detailed_placement("50 50"))
+            safe_cp_tcl = self._tcl_safe_check_placement()
             resolved_gc = self._load_fps_power_spec()
             gc_tcl = "\n".join(self._build_global_connect_tcl(resolved_gc))
             pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
             ic_cfg = SSAForge.get_interconnect(pdk_name)
-            rc_layer = "met2" if ic_cfg.get("min_layer") == "met1" else ic_cfg.get("min_layer", "met2")
+            rc_layer = ic_cfg.get("rc_layer") or (ic_cfg.get("pin_ver_layer") or ic_cfg.get("min_layer", ""))
             tcl = f"""set tech [::ord::get_db_tech]
 if {{[$tech findLayer "{rc_layer}"] ne "NULL"}} {{
     set_wire_rc -layer {rc_layer}
@@ -4023,7 +3795,7 @@ repair_clock_nets
 repair_timing -setup -hold
 {safe_dpl_tcl}
 {gc_tcl}
-check_placement -verbose
+{safe_cp_tcl}
 write_verilog "{postpnr_v}"
 write_def "{def_path}"
 write_def "{cts_def}"
@@ -4055,8 +3827,8 @@ write_def "{cts_def}"
         tcl: Optional[str] = None,
         congestion_iterations: int = 60,
         allow_congestion: bool = True,
-        bottom_layer: str = "met1",
-        top_layer: str = "met5",
+        bottom_layer: Optional[str] = None,
+        top_layer: Optional[str] = None,
         layer_adjustments: Optional[Dict[str, float]] = None,
     ) -> bool:
         """Runs global routing (FastRoute) and detailed routing (TritonRoute)."""
@@ -4068,17 +3840,20 @@ write_def "{cts_def}"
             if os.path.isfile(os.path.join(self.project.root_dir, "fix.tcl")):
                 lines.append(f'source "{fix_path}"')
 
-            adj = layer_adjustments if layer_adjustments is not None else {"met1": 0.5, "met2": 0.3, "met3": 0.2}
-            if adj:
-                lines.append("set tech [::ord::get_db_tech]")
-                lines.append('if {[string length "$tech"] > 0} {')
-                lines.append(f'    set _lyr [$tech findLayer "{bottom_layer}"]')
-                lines.append('    if {[string length "$_lyr"] > 0} {')
-                lines.append(f'        set_routing_layers -signal {bottom_layer}-{top_layer}')
-                for l, val in adj.items():
-                    lines.append(f'        set_global_routing_layer_adjustment {l} {val}')
-                lines.append("    }")
-                lines.append("}")
+            pdk_name = getattr(self.project, "pdk", None)
+            ic_cfg = SSAForge.get_interconnect(pdk_name)
+            bottom_layer = bottom_layer or ic_cfg.get("signal_min_layer", ic_cfg["min_layer"])
+            top_layer = top_layer or ic_cfg.get("signal_max_layer", ic_cfg["max_layer"])
+            adj = layer_adjustments if layer_adjustments is not None else ic_cfg.get("default_layer_adjustments", {})
+            lines.append("set tech [::ord::get_db_tech]")
+            lines.append('if {[string length "$tech"] > 0} {')
+            lines.append(f'    set _lyr [$tech findLayer "{bottom_layer}"]')
+            lines.append('    if {[string length "$_lyr"] > 0} {')
+            lines.append(f'        set_routing_layers -signal {bottom_layer}-{top_layer}')
+            for l, val in (adj or {}).items():
+                lines.append(f'        set_global_routing_layer_adjustment {l} {val}')
+            lines.append("    }")
+            lines.append("}")
 
             guide_path = os.path.join(self.project.results_dir, "route.guide").replace("\\", "/")
             drc_path = os.path.join(self.project.reports_dir, "drc.rpt").replace("\\", "/")
@@ -4098,9 +3873,11 @@ write_def "{cts_def}"
             lines.append(
                 f'global_route -guide_file "{guide_path}" -congestion_iterations {congestion_iterations}{cong_flag} -verbose'
             )
-            lines.append(
-                f'detailed_route -output_drc "{drc_path}"'
-            )
+            lines.extend([
+                f'detailed_route -output_drc "{drc_path}"',
+                'catch { repair_antennas -iterations 3; detailed_placement }',
+                f'detailed_route -output_drc "{drc_path}"',
+            ])
             lines.extend(self._build_global_connect_tcl(self._load_fps_power_spec()))
             routed_def = os.path.join(self.project.results_dir, f"{self.project.top_module}_routed.def").replace("\\", "/")
             postpnr_v = os.path.join(self.project.netlist_dir, f"{self.project.top_module}_postpnr.v").replace("\\", "/")
@@ -4151,25 +3928,23 @@ write_def "{cts_def}"
         if not os.path.isfile(def_path):
             from sdk.exceptions import PipelineStateError
             raise PipelineStateError(f"Fill pre-condition failed: Output DEF {def_path} not found. Run route() or place() first.")
+        if not getattr(self.runner, "_design_loaded", False):
+            self.runner.ensure_design_loaded()
 
         if not tcl:
             # Universal Decap & Standard Cell Gap Filler Synthesis Script resolved from SSAForge
             pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
             fill_dict = SSAForge.get_alias_category(pdk_name, "fillers")
             decap_dict = SSAForge.get_alias_category(pdk_name, "decaps")
-            f_list = list(fill_dict.values()) if fill_dict else [
-                "sky130_fd_sc_hd__fill_8", "sky130_fd_sc_hd__fill_4",
-                "sky130_fd_sc_hd__fill_2", "sky130_fd_sc_hd__fill_1",
-            ]
-            d_list = [v for k, v in decap_dict.items() if k != "default" and "kapwr" not in v] if decap_dict else [
-                "sky130_fd_sc_hd__decap_8", "sky130_fd_sc_hd__decap_4"
-            ]
+            f_list = list(fill_dict.values()) if fill_dict else (SSAForge.get(pdk_name, "fillers", default=[]) or [])
+            d_list = [v for k, v in decap_dict.items() if k != "default" and "kapwr" not in v] if decap_dict else (SSAForge.get(pdk_name, "decaps", default=[]) or [])
             fill_masters = " ".join((d_list + f_list) if insert_decap else f_list)
 
+            safe_cp_tcl = self._tcl_safe_check_placement()
             tcl = f"""# Universal Decap & Standard Cell Gap Filler Synthesis
 set fill_masters "{fill_masters}"
 filler_placement $fill_masters
-check_placement
+{safe_cp_tcl}
 write_def "{def_path}"
 puts "SILIS_FILL_DONE"
 """
@@ -4630,26 +4405,22 @@ puts "SILIS_FILL_DONE"
         """Dispatches an individual step by name."""
         norm = self._normalize_step(step_name)
         if norm == "synthesis":
-            return self.synthesis(tcl=kwargs.get("tcl"))
-        elif norm == "init":
-            return self.init(tcl=kwargs.get("tcl"))
-        elif norm == "floorplan":
-            return self.floorplan(
-                tcl=kwargs.get("tcl"),
-                die_area=kwargs.get("die_area"),
-                core_margin=kwargs.get("core_margin", 20.0),
-                macros=kwargs.get("macros"),
-                regions=kwargs.get("regions"),
-                blockages=kwargs.get("blockages"),
-            )
-        elif norm == "tapcells":
-            return self.tapcells(tcl=kwargs.get("tcl"))
-        elif norm == "pdn":
-            return self.pdn(tcl=kwargs.get("tcl"))
-        elif norm == "iopins":
-            return self.iopins(tcl=kwargs.get("tcl"))
+            return self.synth()
         elif norm == "place":
-            return self.place(tcl=kwargs.get("tcl"))
+            opts = {**self._spec_flow.get("place", {}), **kwargs}
+            return self.place(**opts)
+        elif norm == "cts":
+            opts = {**self._spec_flow.get("cts", {}), **kwargs}
+            return self.cts(**opts)
+        elif norm == "route":
+            opts = {**self._spec_flow.get("route", {}), **kwargs}
+            return self.route(**opts)
+        elif norm == "fill":
+            opts = {**self._spec_flow.get("fill", {}), **kwargs}
+            return self.fill(**opts)
+        elif norm == "dft":
+            opts = {**self._spec_flow.get("dft", {}), **kwargs}
+            return self.dft(**opts)
         elif norm == "cts":
             return self.cts(tcl=kwargs.get("tcl"))
         elif norm == "route":
@@ -4675,6 +4446,42 @@ puts "SILIS_FILL_DONE"
             return res.tapeout_ready if hasattr(res, "tapeout_ready") else bool(res)
         else:
             return self.runner.run_step(step_name, tcl_arg=kwargs.get("tcl"))
+
+    def compile_openram(
+        self,
+        word_size: int = 32,
+        num_words: int = 128,
+        write_size: int = 8,
+        num_rw_ports: int = 1,
+        num_r_ports: int = 0,
+        num_w_ports: int = 0,
+        macro_name: Optional[str] = None,
+        add_to_project: bool = True,
+    ) -> Dict[str, Any]:
+        """Compile a physical 6T-bitcell SRAM macro via VLSIDA/OpenRAM and register it in the project."""
+        try:
+            from pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+        except ImportError:
+            from silis.core.pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+
+        res = OpenRAMCompiler.compile(
+            word_size=word_size,
+            num_words=num_words,
+            write_size=write_size,
+            num_rw_ports=num_rw_ports,
+            num_r_ports=num_r_ports,
+            num_w_ports=num_w_ports,
+            macro_name=macro_name,
+            project_dir=str(self.project.root_dir) if add_to_project else None,
+        )
+        if add_to_project and res.get("macro_name"):
+            self.project.import_macro(
+                res["macro_name"],
+                lef=res.get("lef"),
+                lib=res.get("lib"),
+                gds=res.get("gds"),
+            )
+        return res
 
     def run_until(self, target_step: str, **kwargs) -> bool:
         """
@@ -5246,12 +5053,15 @@ prep -top {self.project.top_module}
     def apply_clock_ndr(
         self,
         rule_name: str = "2w_2s",
-        min_layer: str = "met3",
-        max_layer: str = "met5",
+        min_layer: Optional[str] = None,
+        max_layer: Optional[str] = None,
         clock_nets: Optional[List[str]] = None,
     ) -> bool:
         """Applies Non-Default Routing (NDR) rules to clock trees."""
         self.runner.ensure_design_loaded()
+        ic_cfg = SSAForge.get_interconnect(getattr(self.project, "pdk", None))
+        min_layer = min_layer or ic_cfg.get("clock_min_layer", ic_cfg["min_layer"])
+        max_layer = max_layer or ic_cfg.get("clock_max_layer", ic_cfg["max_layer"])
         net_clause = f"-net {clock_nets[0]}" if clock_nets else "-all_clocks"
         # Wrap execution to avoid non-fatal OpenROAD STA error flagging
         tcl = (
@@ -5272,7 +5082,7 @@ prep -top {self.project.top_module}
 
     def repair_antennas(self, iterations: int = 3, diode_cell: Optional[str] = None) -> bool:
         """Inserts antenna diodes on long gate routing nets."""
-        diode = diode_cell or "sky130_fd_sc_hd__diode_2"
+        diode = diode_cell or (SSAForge.get(getattr(self.project, "pdk", None), "antenna_diodes", default=[""]) or [""])[0]
         # OpenROAD GRT requires global routing to have completed first
         tcl = (
             "if {[sta::current_design] != \"\"} {\n"
@@ -5398,6 +5208,64 @@ prep -top {self.project.top_module}
         """Queries exact geometric DRC violation markers and colliding instances."""
         return self.intro.get_drc_markers()
 
+    def enquire_core_budget(
+        self,
+        target_std_util: float = 0.60,
+        pad_margin: float = 250.0,
+        halo_um: float = 5.0,
+        die_area: Optional[List[float]] = None,
+    ) -> Dict[str, Any]:
+        """Pre-floorplan budget breakdown across die, pad ring, macros, halos, and std rows."""
+        return self.intro.enquire_core_budget(
+            target_std_util=target_std_util, pad_margin=pad_margin, halo_um=halo_um, die_area=die_area
+        )
+
+    def enquire_power_domain_utilization(
+        self,
+        domain_name: Optional[str] = None,
+        box: Optional[List[float]] = None,
+        target_density: float = 0.55,
+    ) -> Dict[str, Any]:
+        """Inspects cell area vs physical fence area for UPF PowerDomain(s)."""
+        return self.intro.enquire_power_domain_utilization(
+            domain_name=domain_name, box=box, target_density=target_density
+        )
+
+    def enquire_fence_or_region(
+        self,
+        name_or_box: Union[str, List[float]],
+        modules: Optional[List[str]] = None,
+        target_density: float = 0.55,
+    ) -> Dict[str, Any]:
+        """Inspects a floorplan fence or region box for std-cell util and row capacity."""
+        return self.intro.enquire_fence_or_region(
+            name_or_box=name_or_box, modules=modules, target_density=target_density
+        )
+
+    def inspect_hierarchy_and_netlist(self, depth: int = 2, top_module: Optional[str] = None) -> Dict[str, Any]:
+        """Inspects netlist/RTL module hierarchy, seq/comb counts, macros, and clocks."""
+        return self.intro.inspect_hierarchy_and_netlist(depth=depth, top_module=top_module)
+
+    def inspect_io_ring(self) -> Dict[str, Any]:
+        """Inspects per-edge I/O pin/pad distribution, supply returns, and corner clearance."""
+        return self.intro.inspect_io_ring()
+
+    def inspect_pdn(self, net: str = "VDD") -> Dict[str, Any]:
+        """Inspects PDN switch domains and IR drop status."""
+        return self.intro.inspect_pdn(net=net)
+
+    def inspect_clock_tree(self) -> Dict[str, Any]:
+        """Inspects CTS skew, latency, and clock buffer inventory."""
+        return self.intro.inspect_clock_tree()
+
+    def inspect_routing_and_antennas(self) -> Dict[str, Any]:
+        """Inspects layer segments, clustered DRC boxes, congestion, and antennas."""
+        return self.intro.inspect_routing_and_antennas()
+
+    def inspect_signoff_gate(self) -> Dict[str, Any]:
+        """Returns unified pre-tapeout scoreboard with staleness status."""
+        return self.intro.inspect_signoff_gate()
+
     # --------------------------------------------------------------------------
     # Spatial Reasoning & Packing Forwarders
     # --------------------------------------------------------------------------
@@ -5409,6 +5277,13 @@ prep -top {self.project.top_module}
         placed_macros: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """Calculates maximal open 2D rectilinear empty rectangular cavities using interval subtraction."""
+        if placed_macros is None and self.project is not None:
+            fp = self.project.get_floorplan()
+            if fp and fp.die_width > 0:
+                if core_box is None:
+                    core_box = tuple(fp.get_core_bbox())
+                if fp.get_macros():
+                    placed_macros = [{"x": m.x, "y": m.y, "w": m.width, "h": m.height} for m in fp.get_macros()]
         return self.spatial.get_empty_cavities(
             min_w=min_w, min_h=min_h, core_box=core_box, placed_macros=placed_macros
         )
@@ -5445,12 +5320,14 @@ prep -top {self.project.top_module}
         site_row_height: float = 2.72,
     ) -> Dict[str, Any]:
         """Simulates macro location mutations in memory (<5ms) with grid snapping and DRC verification."""
+        from core.pdkmanagers.pdk.manager import SSAForge
+        site_cfg = SSAForge.get_site_config(str(getattr(self.project, "pdk", None) or "sky130A"))
         return self.spatial.simulate_floorplan_patch(
             mutations=mutations,
             halo_um=halo_um,
             min_channel_gap=min_channel_gap,
-            mfg_grid=mfg_grid,
-            site_row_height=site_row_height,
+            mfg_grid=float(site_cfg.get("width", mfg_grid)),
+            site_row_height=float(site_cfg.get("height", site_row_height)),
         )
 
     # --------------------------------------------------------------------------

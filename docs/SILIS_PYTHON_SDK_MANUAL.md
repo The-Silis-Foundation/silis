@@ -32,11 +32,11 @@
    - 5.2 Lifecycle Sequencing & Qt Event Pumping
    - 5.3 Native Step Execution Methods:
      - `pipe.synthesis()`
-     - `pipe.init()`
-     - `pipe.floorplan()`
-     - `pipe.tapcells()`
-     - `pipe.pdn()`
-     - `pipe.iopins()`
+     - `pipe._init_db()`
+     - `pipe.spec_floorplan()`
+     - `pipe.spec_tapcells()`
+     - `pipe.spec_pdn()`
+     - `pipe.spec_iopins()`
      - `pipe.place()`
      - `pipe.cts()`
      - `pipe.route()`
@@ -204,7 +204,7 @@ The **Enquiry Engine** is an integrated geometry calculator that bridges logical
 
 ```mermaid
 flowchart TD
-    A["Synthesized Netlist"] --> B["pipe.init()"]
+    A["Synthesized Netlist"] --> B["pipe._init_db()"]
     B --> C["reports/{top}_sizes.json"]
     C --> D["Enquiry Engine"]
     D --> E["get_module_area(mod)"]
@@ -212,7 +212,7 @@ flowchart TD
     D --> G["suggest_box(mod, origin, density)"]
     D --> H["get_utilization(mod, box)"]
     H --> I{"0.60 <= util <= 0.70?"}
-    I -- Yes --> J["pipe.floorplan(regions=...)"]
+    I -- Yes --> J["pipe.spec_floorplan(regions=...)"]
     I -- No --> K["Adjust Bounding Box Programmatically"]
 ```
 
@@ -396,7 +396,7 @@ Using the `with` statement ensures all database checkpoints, worker processes, a
 proj = silis.Project("silis/projects/gemm_rv32_pentium_soc")
 
 with silis.Pipeline(proj) as pipe:
-    pipe.init()
+    pipe._init_db()
     # Execute flow steps...
 ```
 
@@ -432,7 +432,7 @@ report = pipe.synth(
 
 > [!IMPORTANT]
 > **Authoritative API Standard**:
-> Silis has retired legacy piecemeal floorplan calls (`pipe.floorplan()`, `pipe.init()`, `pipe.iopins()`, `pipe.pdn()`, `pipe.tapcells()`).
+> Silis has retired legacy piecemeal floorplan calls (`pipe.spec_floorplan()`, `pipe._init_db()`, `pipe.spec_iopins()`, `pipe.spec_pdn()`, `pipe.spec_tapcells()`).
 > All floorplanning, I/O pad rings, power switches, well-taps, voltage fences, and PDN grids must be declared using the **Unified Declarative FPS API (`pipe.spec_*().run_fps()`)**.
 > This prevents state desynchronization, enforces single-pass non-caught downstream execution, and maintains 100% GUI-SDK architectural parity.
 
@@ -457,7 +457,7 @@ pipe.spec_iopins(
     hor_layers="met3",
     ver_layers="met2",
     corner_avoidance=120.0,
-    pad_ring=True,
+    mode="chip",
     stagger=True
 )
 
@@ -501,7 +501,7 @@ assert pipe.run_fps()
 )
 
 # Standard Block-Level Boundary Pin Placement:
-pipe.iopins(
+pipe.spec_iopins(
     hor_layers="met3",
     ver_layers="met4",
     corner_avoidance=40.0,
@@ -751,11 +751,11 @@ import silis
 
 proj = silis.Project("projects/tiny_soc")
 with silis.Pipeline(proj) as pipe:
-    assert pipe.init()
-    assert pipe.floorplan(die_area=(0, 0, 1000, 1000))
-    assert pipe.tapcells()
-    assert pipe.pdn()
-    assert pipe.iopins()
+    assert pipe._init_db()
+    assert pipe.spec_floorplan(die_area=(0, 0, 1000, 1000))
+    assert pipe.spec_tapcells()
+    assert pipe.spec_pdn()
+    assert pipe.spec_iopins()
     assert pipe.place()
     assert pipe.cts()
     assert pipe.route()
@@ -770,7 +770,7 @@ import silis
 
 proj = silis.Project("silis/projects/gemm_rv32_pentium_soc")
 with silis.Pipeline(proj) as pipe:
-    assert pipe.init()
+    assert pipe._init_db()
 
     # 1. Define 12 Functional Subsystems with Target Densities
     regions_plan = [
@@ -872,7 +872,7 @@ pipe.spec_iopins(
     hor_layers="met3",
     ver_layers="met2",
     corner_avoidance=120.0,
-    pad_ring=True,
+    mode="chip",
     stagger=True
 )
 
@@ -1029,9 +1029,9 @@ When positioning macros via `Floorplan.add_macro()` or `Pipeline.spec_floorplan(
    $$W_{\text{channel}} \ge 2 \times \text{Halo} + W_{\text{routing\_tracks}} \ge 35.0\,\mu\text{m}$$
    Pairwise collisions or corridor deficits trigger typed domain errors (`OverlappingHaloError`).
 
-### 10.5 Peripheral I/O Pad Ring Synthesis (`mode="padring"`)
+### 10.5 Peripheral I/O Pad Ring Synthesis (`mode="chip"`)
 
-For full-chip implementations, `pipe.spec_iopins(mode="padring")` provisions a complete, gapless peripheral pad ring around the die:
+For full-chip implementations, `pipe.spec_iopins(mode="chip")` provisions a complete, gapless peripheral pad ring around the die:
 - **Corner Pads**: 4 physical corner macro instances (`sky130_ef_io__corner_pad`) placed at die vertices with exact $90^\circ$ mirror orientations.
 - **Power & Ground Clamp Pads**: Balanced pairs of core (`sky130_ef_io__vccd_lvc_clamped_pad`, `vssd_lvc_clamped_pad`) and I/O (`sky130_ef_io__vddio_hvc_clamped_pad`, `vssio_hvc_clamped_pad`) clamp cells along all four die edges.
 - **Signal Pads**: `sky130_ef_io__gpiov2_pad_wrapped` cells with physical bond pad openings (`PIN PAD` on `met5`).

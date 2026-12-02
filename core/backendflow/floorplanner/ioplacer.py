@@ -102,9 +102,3 @@ class IOPlacerDialog(InteractiveFloorplannerWidget):
             return
 
         return self.auto_distribute_pads(reset_edges=reset_edges)
-
-    @staticmethod
-    def _parse_verilog_netlist_pins(widget_or_self: Any, proj_root: str) -> Dict[str, Dict[str, Any]]:
-        """Extracts pin names and directions from synthesized Verilog netlist."""
-        cfg = getattr(widget_or_self, "project_config", {}) if widget_or_self else {}
-        return parse_verilog_netlist_pins(cfg, proj_root)

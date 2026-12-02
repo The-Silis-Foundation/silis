@@ -60,6 +60,7 @@ from .exceptions import (
     PipelineExecutionError,
     OverlappingHaloError,
     MacroCollisionError,
+    FloorplanCollisionError,
     IllegalVoltageError,
     GridLegalizationError,
     PlacementContainmentError,
@@ -136,6 +137,22 @@ def suggest_box(module, origin=(0.0, 0.0), target_density=0.40, aspect_ratio=1.0
         raise ValueError("A Project or Pipeline must be provided: suggest_box(..., project=proj)")
     return project.suggest_box(module=module, origin=origin, target_density=target_density, aspect_ratio=aspect_ratio, refresh=refresh)
 
+def enquire_core_budget(project, target_std_util=0.60, pad_margin=250.0, halo_um=5.0, die_area=None):
+    """Computes full core/die/pad-ring/macro-halo budget breakdown for a Project or Pipeline."""
+    return project.enquire_core_budget(target_std_util=target_std_util, pad_margin=pad_margin, halo_um=halo_um, die_area=die_area)
+
+def enquire_power_domain_utilization(project, domain_name=None, box=None, target_density=0.55):
+    """Inspects element cell area vs fence utilization across UPF power domain(s)."""
+    return project.enquire_power_domain_utilization(domain_name=domain_name, box=box, target_density=target_density)
+
+def enquire_fence_or_region(project, name_or_box, modules=None, target_density=0.55):
+    """Inspects std-cell utilization, row capacity, and suggested box for a fence or region."""
+    return project.enquire_fence_or_region(name_or_box=name_or_box, modules=modules, target_density=target_density)
+
+def inspect_hierarchy_and_netlist(project, depth=2, top_module=None):
+    """Inspects netlist/RTL module hierarchy, seq/comb mix, hard macros, and clock ports."""
+    return project.inspect_hierarchy_and_netlist(depth=depth, top_module=top_module)
+
 def auto_place_regions(pipeline_or_project, **kwargs):
     """Headless auto region placer for SDK."""
     if hasattr(pipeline_or_project, "auto_place_regions"):
@@ -143,12 +160,12 @@ def auto_place_regions(pipeline_or_project, **kwargs):
     raise AttributeError("Object does not support auto_place_regions")
 
 def place_io(pipeline_or_project, **kwargs):
-    """Places pins or full-chip pad ring with UPF multi-voltage domain awareness."""
-    if hasattr(pipeline_or_project, "iopins"):
-        return pipeline_or_project.iopins(**kwargs)
-    elif hasattr(pipeline_or_project, "pipeline") and hasattr(pipeline_or_project.pipeline, "iopins"):
-        return pipeline_or_project.pipeline.iopins(**kwargs)
-    raise AttributeError("Object does not support place_io / iopins")
+    """Stages pins or full-chip pad ring into declarative FPS spec."""
+    if hasattr(pipeline_or_project, "spec_iopins"):
+        return pipeline_or_project.spec_iopins(**kwargs)
+    elif hasattr(pipeline_or_project, "pipeline") and hasattr(pipeline_or_project.pipeline, "spec_iopins"):
+        return pipeline_or_project.pipeline.spec_iopins(**kwargs)
+    raise AttributeError("Object does not support place_io / spec_iopins")
 
 __all__ = [
     "SilisEDAError",
@@ -205,6 +222,10 @@ __all__ = [
     "create_project",
     "get_utilization",
     "enquire_utilization",
+    "enquire_core_budget",
+    "enquire_power_domain_utilization",
+    "enquire_fence_or_region",
+    "inspect_hierarchy_and_netlist",
     "get_required_area",
     "suggest_box",
     "auto_place_regions",

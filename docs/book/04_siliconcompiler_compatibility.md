@@ -47,7 +47,7 @@ chip.set("asic", "pdk", "sky130")
 pipe = silis.from_sc(chip)
 
 # 3. Continue in Silis
-pipe.floorplan(die_area=[0, 0, 1400, 1400], auto_macro_placer="peripheral")
+pipe.spec_floorplan(die_area=[0, 0, 1400, 1400], auto_macro_placer="peripheral")
 pipe.place()
 pipe.route()
 ```
@@ -59,7 +59,7 @@ Execute custom physical floorplanning and macro legalization in Silis, then expo
 import silis
 
 pipe = silis.Pipeline("sram_soc_system", pdk="sky130")
-pipe.floorplan(die_area=[0, 0, 1400, 1400], auto_macro_placer="peripheral")
+pipe.spec_floorplan(die_area=[0, 0, 1400, 1400], auto_macro_placer="peripheral")
 
 # Convert pipeline to SiliconCompiler ASIC object
 sc_asic = silis.to_sc(pipe)

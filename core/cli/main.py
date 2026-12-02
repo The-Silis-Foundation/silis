@@ -186,6 +186,16 @@ def handle_cli(args_list):
     parser.add_argument("--bend", "--backend", dest="backend_gui", action="store_true",
                         help="Launch standalone backend physical design GUI decoupled from frontend RTL/synthesis tabs")
 
+    # Local MCP server & bridge
+    parser.add_argument("-mcp", "--mcp", dest="mcp_server", action="store_true",
+                        help="Start local Streamable HTTP MCP server alongside live Silis GUI")
+    parser.add_argument("-p", "--port", dest="mcp_port", type=int, default=8765,
+                        help="Port for local Silis MCP server (default: 8765)")
+    parser.add_argument("--mcp-token", dest="mcp_token", default=None,
+                        help="Optional bearer token required by local MCP HTTP server")
+    parser.add_argument("--mcp-bridge", dest="mcp_bridge", metavar="URL",
+                        help="Run stdio-to-HTTP MCP bridge forwarding to a live `silis -mcp -p <port>` endpoint")
+
     # Interactive Shell mode
     parser.add_argument("-i", "--shell", "--interactive", dest="interactive_shell", nargs="?", const="__DEFAULT__",
                         help="Launch interactive Silis TUI shell with tab autocomplete for all Silis & TCL commands")
@@ -199,13 +209,18 @@ def handle_cli(args_list):
         "--run-antenna", "--run-sta", "--run-pat", "--run-drc", "--run-dft", "--dft",
         "--export-stil", "--export-tb", "--run-fill", "--run-gds", "--run-lvs", "--run-gls",
         "--export-sdf", "--tapeout", "--run-tapeout", "--run-all", "--step",
-        "--projects", "--list", "--register", "--unregister", "-i", "--shell", "--interactive", "-h", "--help"
+        "--projects", "--list", "--register", "--unregister", "--mcp-bridge",
+        "-i", "--shell", "--interactive", "-h", "--help"
     ]
     if not any(arg in known_flags for arg in args_list):
         return False
 
 
     args, unknown = parser.parse_known_args(args_list)
+
+    if args.mcp_bridge:
+        from core.mcp.protocol import run_stdio_bridge
+        sys.exit(run_stdio_bridge(args.mcp_bridge, token=args.mcp_token))
 
     if args.help:
         parser.print_help()
