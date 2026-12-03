@@ -121,6 +121,63 @@ def handle_cli(args_list):
     if not args_list:
         return False
 
+    if args_list[0] in ("pdk", "-pdk"):
+        import json
+        from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        ap_pdk = argparse.ArgumentParser(prog="silis pdk")
+        sub = ap_pdk.add_subparsers(dest="pdk_cmd", required=True)
+        p_list = sub.add_parser("list")
+        p_list.add_argument("--remote", action="store_true")
+        p_info = sub.add_parser("info")
+        p_info.add_argument("pdk_id")
+        sub.add_parser("sync")
+        p_ver = sub.add_parser("verify")
+        p_ver.add_argument("pdk_id")
+        p_ver.add_argument("--shallow", action="store_true")
+        p_mac = sub.add_parser("macros")
+        p_mac.add_argument("pdk_id")
+        p_mig = sub.add_parser("migrate")
+        p_mig.add_argument("--dry-run", action="store_true")
+        p_mig.add_argument("--apply", action="store_true")
+        p_inst = sub.add_parser("install")
+        p_inst.add_argument("pdk_id")
+        p_inst.add_argument("--from-path", required=True)
+        p_inst.add_argument("--set-default", action="store_true")
+        p_use = sub.add_parser("use")
+        p_use.add_argument("pdk_id")
+        ns = ap_pdk.parse_args(args_list[1:])
+        ag = PDKSetupAgent()
+        if ns.pdk_cmd == "list":
+            if ns.remote:
+                idx = ag.list_remote()
+                for pid, meta in idx.get("pdks", {}).items():
+                    print(f"{pid:12s} | {meta.get('display_name', '')}")
+            else:
+                inst = ag.list_installed()
+                for pid, meta in inst.items():
+                    print(f"{pid:12s} | active={meta.get('active_version')} | root={meta.get('versions', {}).get(meta.get('active_version'), {}).get('root', '')}")
+        elif ns.pdk_cmd == "info":
+            cfg = ag._load_pdk_config(ns.pdk_id)
+            print(json.dumps({"id": cfg["id"], "display_name": cfg.get("display_name"), "node_nm": cfg.get("node_nm"), "nominal_voltage": cfg.get("nominal_voltage")}, indent=2))
+        elif ns.pdk_cmd == "sync":
+            print("Synced:", ag.sync())
+        elif ns.pdk_cmd == "verify":
+            res = ag.verify(ns.pdk_id, deep=not ns.shallow)
+            print(json.dumps(res, indent=2))
+        elif ns.pdk_cmd == "macros":
+            ip_d = ag.ip_dir / ns.pdk_id
+            or_d = ag.macrocache_dir / ns.pdk_id / "openram"
+            ips = sorted([d.name for d in ip_d.iterdir() if d.is_dir()]) if ip_d.is_dir() else []
+            srams = sorted([d.name for d in or_d.iterdir() if d.is_dir()]) if or_d.is_dir() else []
+            print(json.dumps({"pdk": ns.pdk_id, "ip": ips, "openram": srams}, indent=2))
+        elif ns.pdk_cmd == "migrate":
+            print(json.dumps(ag.migrate(apply=bool(ns.apply)), indent=2))
+        elif ns.pdk_cmd == "install":
+            print(json.dumps(ag.install_from_path(ns.pdk_id, ns.from_path, set_default=ns.set_default), indent=2))
+        elif ns.pdk_cmd == "use":
+            print("Active:", ag.use(ns.pdk_id))
+        return True
+
     parser = argparse.ArgumentParser(
         prog="silis",
         description="Silis - ASIC Silicon Scaffold CLI & GUI Flow Runner",

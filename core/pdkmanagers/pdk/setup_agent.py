@@ -172,7 +172,7 @@ class PDKSetupAgent:
         self._write_state(state)
         return str(active_link)
 
-    def verify(self, pdk_id: str) -> Dict[str, Any]:
+    def verify(self, pdk_id: str, deep: bool = True) -> Dict[str, Any]:
         cfg = self._load_pdk_config(pdk_id)
         active_root = self.pdks_dir / pdk_id
         if not active_root.exists():
@@ -184,7 +184,37 @@ class PDKSetupAgent:
                 missing.append(resolved)
         if missing:
             raise FileNotFoundError(f"Missing required files for {pdk_id}: {missing}")
-        return {"pdk": pdk_id, "status": "VERIFIED", "root": str(active_root)}
+        res: Dict[str, Any] = {"pdk": pdk_id, "status": "VERIFIED", "root": str(active_root), "openroad_ok": False, "yosys_ok": False}
+        if not deep:
+            return res
+        repo_root = Path(__file__).resolve().parents[4]
+        or_bin = repo_root / "silis" / "third-party" / "bin" / "openroad"
+        if not or_bin.is_file():
+            or_bin = Path(shutil.which("openroad") or "openroad")
+        yosys_bin = repo_root / "silis" / "third-party" / "bin" / "yosys"
+        if not yosys_bin.is_file():
+            yosys_bin = Path(shutil.which("yosys") or "yosys")
+        tlef = cfg["paths"]["tech_lef"].replace("${PDK_ROOT}", str(active_root))
+        sclef = cfg["paths"]["std_cell_lef"].replace("${PDK_ROOT}", str(active_root))
+        def_corner = cfg.get("default_corner", "")
+        lib_p = cfg.get("corners", {}).get(def_corner, {}).get("lib", "").replace("${PDK_ROOT}", str(active_root))
+        with tempfile.TemporaryDirectory() as tmp:
+            tcl_p = Path(tmp) / "verify.tcl"
+            tcl_p.write_text(
+                f'read_lef "{tlef}"\nread_lef "{sclef}"\n'
+                'set tech [::ord::get_db_tech]\n'
+                'puts "SILIS_DBU=[$tech getDbUnitsPerMicron]"\nexit 0\n'
+            )
+            p_or = subprocess.run([str(or_bin), "-exit", str(tcl_p)], capture_output=True, text=True, timeout=60)
+            if p_or.returncode != 0:
+                raise RuntimeError(f"OpenROAD verify failed for {pdk_id}:\n{p_or.stdout}\n{p_or.stderr}")
+            res["openroad_ok"] = True
+            if lib_p and Path(lib_p).is_file():
+                p_yo = subprocess.run([str(yosys_bin), "-q", "-p", f'read_liberty -lib "{lib_p}"'], capture_output=True, text=True, timeout=60)
+                if p_yo.returncode != 0:
+                    raise RuntimeError(f"Yosys verify failed for {pdk_id}:\n{p_yo.stdout}\n{p_yo.stderr}")
+                res["yosys_ok"] = True
+        return res
 
     def migrate(self, apply: bool = False) -> Dict[str, Any]:
         self.ensure_layout()
