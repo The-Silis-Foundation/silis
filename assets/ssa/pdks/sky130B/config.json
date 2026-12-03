@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "id": "sky130B",
+  "family": "sky130",
+  "aliases": [],
+  "display_name": "SkyWater SKY130B (130nm)",
+  "node_nm": 130,
+  "license": "Apache-2.0",
+  "nominal_voltage": 1.8,
+  "default_clock_period_ns": 10.0,
+  "default_version": "0fe599b2afb6708d281543108caf8310912f54af",
+  "versions": {
+    "0fe599b2afb6708d281543108caf8310912f54af": {
+      "date": "2026-12-03",
+      "method": "volare",
+      "family": "sky130",
+      "variant": "sky130B",
+      "commit": "0fe599b2afb6708d281543108caf8310912f54af",
+      "notes": "Pinned sky130B release"
+    }
+  },
+  "tool_support": {
+    "yosys": true,
+    "openroad": true,
+    "magic": true,
+    "klayout": true,
+    "netgen": true
+  },
+  "paths": {
+    "tech_lef": "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef",
+    "std_cell_lef": "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef",
+    "extra_lefs": [
+      "${SILIS_ASSETS}/power_switch/sky130/power_switch.lef"
+    ]
+  },
+  "corners": {
+    "tt_025C_1v80": {
+      "lib": "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib",
+      "role": "tt",
+      "temp_c": 25,
+      "volt_v": 1.8
+    }
+  },
+  "default_corner": "tt_025C_1v80",
+  "macrocache": {
+    "namespace": "sky130B",
+    "legacy_namespaces": [],
+    "openram_subdir": "openram"
+  },
+  "ssa": {
+    "site_config": {},
+    "metal_stack": [],
+    "interconnect": {},
+    "pdn_defaults": {},
+    "cells": {
+      "tapcells": {},
+      "endcaps": {},
+      "fillers": [],
+      "decaps": [],
+      "clock_tree": {},
+      "ties": {}
+    },
+    "io_pads": {},
+    "power_cells": {}
+  },
+  "verify": {
+    "required_files": [
+      "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef",
+      "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef"
+    ],
+    "expected_dbu": 1000,
+    "expected_site": "",
+    "expected_layers": [
+      "met1",
+      "met2",
+      "met3",
+      "met4",
+      "met5"
+    ]
+  }
+}

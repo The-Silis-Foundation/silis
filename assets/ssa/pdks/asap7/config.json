@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "id": "asap7",
+  "family": "asap7",
+  "aliases": [
+    "asap7sc7p5t"
+  ],
+  "display_name": "ASAP7 Predictive FinFET (7nm)",
+  "node_nm": 7,
+  "license": "BSD-3-Clause",
+  "nominal_voltage": 1.8,
+  "default_clock_period_ns": 10.0,
+  "default_version": "asap7_local",
+  "versions": {
+    "asap7_local": {
+      "date": "2026-12-03",
+      "method": "git_sparse",
+      "family": "asap7",
+      "variant": "asap7",
+      "commit": "asap7_local",
+      "notes": "Pinned asap7 release"
+    }
+  },
+  "tool_support": {
+    "yosys": true,
+    "openroad": true,
+    "magic": false,
+    "klayout": false,
+    "netgen": false
+  },
+  "paths": {
+    "tech_lef": "${PDK_ROOT}/lef/asap7_tech.tlef",
+    "std_cell_lef": "${PDK_ROOT}/lef/asap7_cells.lef",
+    "extra_lefs": []
+  },
+  "corners": {
+    "tt_025C_0v70": {
+      "lib": "${PDK_ROOT}/lib/asap7_tt.lib",
+      "role": "tt",
+      "temp_c": 25,
+      "volt_v": 0.7
+    }
+  },
+  "default_corner": "tt_025C_0v70",
+  "macrocache": {
+    "namespace": "asap7",
+    "legacy_namespaces": [
+      "asap7sc7p5t"
+    ],
+    "openram_subdir": "openram"
+  },
+  "ssa": {
+    "site_config": {},
+    "metal_stack": [],
+    "interconnect": {},
+    "pdn_defaults": {},
+    "cells": {
+      "tapcells": {},
+      "endcaps": {},
+      "fillers": [],
+      "decaps": [],
+      "clock_tree": {},
+      "ties": {}
+    },
+    "io_pads": {},
+    "power_cells": {}
+  },
+  "verify": {
+    "required_files": [
+      "${PDK_ROOT}/lef/asap7_tech.tlef",
+      "${PDK_ROOT}/lef/asap7_cells.lef"
+    ],
+    "expected_dbu": 1000,
+    "expected_site": "",
+    "expected_layers": [
+      "M1",
+      "M2",
+      "M3",
+      "M4",
+      "M5",
+      "M6",
+      "M7",
+      "M8",
+      "M9"
+    ]
+  }
+}

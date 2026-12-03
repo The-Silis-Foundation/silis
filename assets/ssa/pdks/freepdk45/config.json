@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "id": "freepdk45",
+  "family": "freepdk45",
+  "aliases": [
+    "nangate45"
+  ],
+  "display_name": "FreePDK45 / NanGate45 (45nm)",
+  "node_nm": 45,
+  "license": "Custom-Academic",
+  "nominal_voltage": 1.8,
+  "default_clock_period_ns": 10.0,
+  "default_version": "manual_local",
+  "versions": {
+    "manual_local": {
+      "date": "2026-12-03",
+      "method": "manual_local",
+      "family": "freepdk45",
+      "variant": "freepdk45",
+      "commit": "manual_local",
+      "notes": "Pinned freepdk45 release"
+    }
+  },
+  "tool_support": {
+    "yosys": true,
+    "openroad": true,
+    "magic": false,
+    "klayout": false,
+    "netgen": false
+  },
+  "paths": {
+    "tech_lef": "${PDK_ROOT}/lef/NangateOpenCellLibrary.tech.lef",
+    "std_cell_lef": "${PDK_ROOT}/lef/NangateOpenCellLibrary.macro.lef",
+    "extra_lefs": []
+  },
+  "corners": {
+    "typical": {
+      "lib": "${PDK_ROOT}/lib/NangateOpenCellLibrary_typical.lib",
+      "role": "tt",
+      "temp_c": 25,
+      "volt_v": 1.1
+    }
+  },
+  "default_corner": "typical",
+  "macrocache": {
+    "namespace": "freepdk45",
+    "legacy_namespaces": [
+      "nangate45"
+    ],
+    "openram_subdir": "openram"
+  },
+  "ssa": {
+    "site_config": {},
+    "metal_stack": [],
+    "interconnect": {},
+    "pdn_defaults": {},
+    "cells": {
+      "tapcells": {},
+      "endcaps": {},
+      "fillers": [],
+      "decaps": [],
+      "clock_tree": {},
+      "ties": {}
+    },
+    "io_pads": {},
+    "power_cells": {}
+  },
+  "verify": {
+    "required_files": [
+      "${PDK_ROOT}/lef/NangateOpenCellLibrary.tech.lef",
+      "${PDK_ROOT}/lef/NangateOpenCellLibrary.macro.lef"
+    ],
+    "expected_dbu": 1000,
+    "expected_site": "",
+    "expected_layers": [
+      "metal1",
+      "metal2",
+      "metal3",
+      "metal4"
+    ]
+  }
+}

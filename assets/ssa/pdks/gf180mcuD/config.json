@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "id": "gf180mcuD",
+  "family": "gf180mcu",
+  "aliases": [
+    "gf180mcu",
+    "gf180"
+  ],
+  "display_name": "GlobalFoundries GF180MCU-D (180nm)",
+  "node_nm": 180,
+  "license": "Apache-2.0",
+  "nominal_voltage": 1.8,
+  "default_clock_period_ns": 10.0,
+  "default_version": "gf180mcuD_local",
+  "versions": {
+    "gf180mcuD_local": {
+      "date": "2026-12-03",
+      "method": "volare",
+      "family": "gf180mcu",
+      "variant": "gf180mcuD",
+      "commit": "gf180mcuD_local",
+      "notes": "Pinned gf180mcuD release"
+    }
+  },
+  "tool_support": {
+    "yosys": true,
+    "openroad": true,
+    "magic": false,
+    "klayout": false,
+    "netgen": false
+  },
+  "paths": {
+    "tech_lef": "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_tech.lef",
+    "std_cell_lef": "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_sc.lef",
+    "extra_lefs": []
+  },
+  "corners": {
+    "tt_025C_5v00": {
+      "lib": "${PDK_ROOT}/gf180mcu_fd_sc_mcu9t5v0__tt_025C_5v00.lib",
+      "role": "tt",
+      "temp_c": 25,
+      "volt_v": 5.0
+    }
+  },
+  "default_corner": "tt_025C_5v00",
+  "macrocache": {
+    "namespace": "gf180mcuD",
+    "legacy_namespaces": [
+      "gf180mcu",
+      "gf180"
+    ],
+    "openram_subdir": "openram"
+  },
+  "ssa": {
+    "site_config": {},
+    "metal_stack": [],
+    "interconnect": {},
+    "pdn_defaults": {},
+    "cells": {
+      "tapcells": {},
+      "endcaps": {},
+      "fillers": [],
+      "decaps": [],
+      "clock_tree": {},
+      "ties": {}
+    },
+    "io_pads": {},
+    "power_cells": {}
+  },
+  "verify": {
+    "required_files": [
+      "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_tech.lef",
+      "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_sc.lef"
+    ],
+    "expected_dbu": 1000,
+    "expected_site": "",
+    "expected_layers": [
+      "Metal1",
+      "Metal2",
+      "Metal3",
+      "Metal4",
+      "Metal5"
+    ]
+  }
+}
