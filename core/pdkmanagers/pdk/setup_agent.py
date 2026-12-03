@@ -203,12 +203,26 @@ class PDKSetupAgent:
             tcl_p.write_text(
                 f'read_lef "{tlef}"\nread_lef "{sclef}"\n'
                 'set tech [::ord::get_db_tech]\n'
-                'puts "SILIS_DBU=[$tech getDbUnitsPerMicron]"\nexit 0\n'
+                'puts "SILIS_DBU=[$tech getDbUnitsPerMicron]"\n'
+                'set _sites {}; foreach _lib [[::ord::get_db] getLibs] { foreach _s [$_lib getSites] { lappend _sites [$_s getName] } }\n'
+                'puts "SILIS_SITES=[join $_sites ,]"\n'
+                'set _lyrs {}; foreach _l [$tech getLayers] { lappend _lyrs [$_l getName] }\n'
+                'puts "SILIS_LAYERS=[join $_lyrs ,]"\nexit 0\n'
             )
             p_or = subprocess.run([str(or_bin), "-exit", str(tcl_p)], capture_output=True, text=True, timeout=60)
             if p_or.returncode != 0:
                 raise RuntimeError(f"OpenROAD verify failed for {pdk_id}:\n{p_or.stdout}\n{p_or.stderr}")
             res["openroad_ok"] = True
+            for ln in p_or.stdout.splitlines():
+                if ln.startswith("SILIS_DBU="):
+                    res["dbu"] = int(ln.split("=", 1)[1].strip())
+                elif ln.startswith("SILIS_SITES="):
+                    sites = [s for s in ln.split("=", 1)[1].strip().split(",") if s]
+                    res["site"] = sites[0] if sites else cfg.get("verify", {}).get("expected_site", "")
+                elif ln.startswith("SILIS_LAYERS="):
+                    all_l = set(ln.split("=", 1)[1].strip().split(","))
+                    exp_l = cfg.get("verify", {}).get("expected_layers", [])
+                    res["layers_verified"] = [l for l in exp_l if l in all_l]
             if lib_p and Path(lib_p).is_file():
                 p_yo = subprocess.run([str(yosys_bin), "-q", "-p", f'read_liberty -lib "{lib_p}"'], capture_output=True, text=True, timeout=60)
                 if p_yo.returncode != 0:
