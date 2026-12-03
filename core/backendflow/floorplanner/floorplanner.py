@@ -2075,6 +2075,38 @@ class InteractiveFloorplannerWidget(QDialog):
                     "x": it.rect().x() + it.pos().x(), "y": it.rect().y() + it.pos().y(),
                     "w": it.rect().width(), "h": it.rect().height(),
                 })
+        if hasattr(self, "cmb_core_site"):
+            state["site"] = self.cmb_core_site.currentText()
+        if hasattr(self, "cmb_macro_pdn_mode"):
+            state.setdefault("pdn_config", {})
+            state["pdn_config"].update({
+                "enable_h_stripes": self.chk_enable_h_stripes.isChecked() if hasattr(self, "chk_enable_h_stripes") else True,
+                "h_stripe_layer": self.cmb_h_stripe_layer.currentText() if hasattr(self, "cmb_h_stripe_layer") else None,
+                "v_stripe_layer": self.cmb_v_stripe_layer.currentText() if hasattr(self, "cmb_v_stripe_layer") else None,
+                "trunk_mode": self.cmb_trunk_mode.currentText() if hasattr(self, "cmb_trunk_mode") else "targeted_odb",
+                "trunk_layer": self.cmb_trunk_layer.currentText() if hasattr(self, "cmb_trunk_layer") else None,
+                "macro_pdn": {
+                    "mode": self.cmb_macro_pdn_mode.currentText(),
+                    "obstruct_layers": [l for l, c in getattr(self, "_macro_obstruct_checks", {}).items() if c.isChecked()],
+                    "ring_enable": self.chk_macro_ring_enable.isChecked() if hasattr(self, "chk_macro_ring_enable") else False,
+                },
+            })
+        if hasattr(self, "cmb_sw_topology"):
+            state["power_switches"] = {
+                "topology": self.cmb_sw_topology.currentText(),
+                "control_network": self.cmb_sw_ctrl.currentText(),
+                "feeder_mode": self.cmb_sw_feeder.currentText(),
+            }
+        if hasattr(self, "sp_endcap_cpp"):
+            state.setdefault("tapcells", {})
+            state["tapcells"]["endcap_cpp"] = self.sp_endcap_cpp.value()
+        if hasattr(self, "cmb_io_hor_layer"):
+            state.setdefault("io_config", {})
+            state["io_config"].update({
+                "hor_layer": self.cmb_io_hor_layer.currentText(),
+                "ver_layer": self.cmb_io_ver_layer.currentText(),
+                "pin_target": self.cmb_pin_target.currentText() if hasattr(self, "cmb_pin_target") else "pad_inner",
+            })
         return state
 
     def save_session(self) -> bool:
@@ -2880,7 +2912,86 @@ class InteractiveFloorplannerWidget(QDialog):
         fl_ring.addRow("Trunk Width (µm):", self.sp_trunk_width)
         fl_ring.addRow(self.chk_targeted_bridges)
         fl_ring.addRow(self.chk_dual_followpins)
+        _pdk_pdn = getattr(self, "pdk_name", "sky130") or "sky130"
+        _m_names = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in SSAForge.get_metal_stack(_pdk_pdn)]
+        self.cmb_ring_starts_with = QComboBox()
+        self.cmb_ring_starts_with.addItems(["POWER", "GROUND"])
+        self.cmb_rail_layer = QComboBox()
+        self.cmb_rail_layer.addItems(_m_names)
+        if _ic_cfg.get("rail_layer") in _m_names:
+            self.cmb_rail_layer.setCurrentText(_ic_cfg["rail_layer"])
+        self.sp_rail_width = QDoubleSpinBox()
+        self.sp_rail_width.setRange(0.1, 10.0)
+        self.sp_rail_width.setValue(float(_ic_cfg.get("rail_width", 0.48) or 0.48))
+        self.sp_rail_width.setSuffix(" µm")
+        _rail_row = QHBoxLayout()
+        _rail_row.addWidget(self.cmb_rail_layer)
+        _rail_row.addWidget(self.sp_rail_width)
+        fl_ring.addRow("Ring Starts With:", self.cmb_ring_starts_with)
+        fl_ring.addRow("Followpin Rail (L/W):", _rail_row)
+
+        self.cmb_v_stripe_layer = QComboBox(); self.cmb_v_stripe_layer.addItems(_v_layers)
+        if _ic_cfg.get("v_stripe_layer") in _v_layers:
+            self.cmb_v_stripe_layer.setCurrentText(_ic_cfg["v_stripe_layer"])
+        self.sp_v_stripe_width = QDoubleSpinBox(); self.sp_v_stripe_width.setRange(0.2, 20.0); self.sp_v_stripe_width.setValue(1.6)
+        self.sp_v_stripe_pitch = QDoubleSpinBox(); self.sp_v_stripe_pitch.setRange(5.0, 500.0); self.sp_v_stripe_pitch.setValue(27.2)
+        self.sp_h_stripe_offset = QDoubleSpinBox(); self.sp_h_stripe_offset.setRange(0.0, 500.0); self.sp_h_stripe_offset.setValue(13.6)
+        _v_row = QHBoxLayout()
+        _v_row.addWidget(self.cmb_v_stripe_layer); _v_row.addWidget(self.sp_v_stripe_width); _v_row.addWidget(self.sp_v_stripe_pitch)
+        fl_ring.addRow("V-Stripes (L/W/P):", _v_row)
+        fl_ring.addRow("H-Stripe Offset (µm):", self.sp_h_stripe_offset)
+
+        self.cmb_trunk_mode = QComboBox(); self.cmb_trunk_mode.addItems(["targeted_odb", "openroad_native", "off"])
+        self.chk_dogleg_domain_ring = QCheckBox("Dogleg Domain Ring"); self.chk_dogleg_domain_ring.setChecked(True)
+        fl_ring.addRow("Trunk Mode:", self.cmb_trunk_mode)
+        fl_ring.addRow(self.chk_dogleg_domain_ring)
         lay.addWidget(gb_ring)
+
+        # Macro PDN Policy Group
+        gb_macro_pdn = QGroupBox("Macro PDN Policy")
+        fl_mpdn = QFormLayout(gb_macro_pdn)
+        self.cmb_macro_pdn_mode = QComboBox()
+        self.cmb_macro_pdn_mode.addItems(["auto", "block_over_macros", "strap_over_macros", "macro_ring_only"])
+        self.chk_macro_ring_enable = QCheckBox("Enable Macro Ring"); self.chk_macro_ring_enable.setChecked(False)
+        self._macro_obstruct_checks = {}
+        _w_mobs = QWidget(); _lay_mobs = QHBoxLayout(_w_mobs); _lay_mobs.setContentsMargins(0, 0, 0, 0)
+        for _ml_n in _m_names:
+            _chk_m = QCheckBox(_ml_n)
+            self._macro_obstruct_checks[_ml_n] = _chk_m
+            _lay_mobs.addWidget(_chk_m)
+        fl_mpdn.addRow("Mode:", self.cmb_macro_pdn_mode)
+        fl_mpdn.addRow("Obstruct Layers:", _w_mobs)
+        fl_mpdn.addRow(self.chk_macro_ring_enable)
+        lay.addWidget(gb_macro_pdn)
+
+        # Endcap Controls
+        gb_endcap = QGroupBox("Endcaps")
+        fl_ec = QFormLayout(gb_endcap)
+        self.cmb_endcap_master = QComboBox(); self.cmb_endcap_master.addItem("(None)")
+        _ec_cell = SSAForge.get(_pdk_pdn, "endcap_cell", default="")
+        if _ec_cell:
+            self.cmb_endcap_master.addItem(_ec_cell)
+        self.sp_endcap_cpp = QSpinBox(); self.sp_endcap_cpp.setRange(0, 100); self.sp_endcap_cpp.setValue(0)
+        _ec_row = QHBoxLayout(); _ec_row.addWidget(self.cmb_endcap_master); _ec_row.addWidget(QLabel("CPP:")); _ec_row.addWidget(self.sp_endcap_cpp)
+        fl_ec.addRow("Endcap Master:", _ec_row)
+        lay.addWidget(gb_endcap)
+
+        for _w_sig in (
+            self.cmb_core_site.currentTextChanged,
+            self.cmb_sw_topology.currentTextChanged, self.cmb_sw_ctrl.currentTextChanged,
+            self.cmb_sw_ring_edges.currentTextChanged, self.cmb_sw_feeder.currentTextChanged,
+            self.sp_sw_cols.valueChanged, self.sp_sw_pitch.valueChanged, self.cmb_sw_stride.currentTextChanged,
+            self.cmb_ring_starts_with.currentTextChanged, self.cmb_rail_layer.currentTextChanged, self.sp_rail_width.valueChanged,
+            self.chk_enable_h_stripes.toggled, self.cmb_h_stripe_layer.currentTextChanged,
+            self.cmb_v_stripe_layer.currentTextChanged, self.sp_v_stripe_width.valueChanged, self.sp_v_stripe_pitch.valueChanged,
+            self.sp_h_stripe_offset.valueChanged,
+            self.cmb_macro_pdn_mode.currentTextChanged, self.chk_macro_ring_enable.toggled,
+            self.cmb_trunk_mode.currentTextChanged, self.cmb_trunk_layer.currentTextChanged, self.chk_dogleg_domain_ring.toggled,
+            self.cmb_endcap_master.currentTextChanged, self.sp_endcap_cpp.valueChanged,
+        ):
+            _w_sig.connect(self._on_spec_widget_changed)
+        for _chk_m in self._macro_obstruct_checks.values():
+            _chk_m.toggled.connect(self._on_spec_widget_changed)
 
         # 5. PDN & Mesh Layout
         lay.addStretch()
@@ -5765,6 +5876,38 @@ class InteractiveFloorplannerWidget(QDialog):
             self.undo_stack = self.undo_stack[:self.undo_index + 1]
             self.undo_stack.append(state)
             self.undo_index = len(self.undo_stack) - 1
+        if hasattr(self, "cmb_core_site"):
+            state["site"] = self.cmb_core_site.currentText()
+        if hasattr(self, "cmb_macro_pdn_mode"):
+            state.setdefault("pdn_config", {})
+            state["pdn_config"].update({
+                "enable_h_stripes": self.chk_enable_h_stripes.isChecked() if hasattr(self, "chk_enable_h_stripes") else True,
+                "h_stripe_layer": self.cmb_h_stripe_layer.currentText() if hasattr(self, "cmb_h_stripe_layer") else None,
+                "v_stripe_layer": self.cmb_v_stripe_layer.currentText() if hasattr(self, "cmb_v_stripe_layer") else None,
+                "trunk_mode": self.cmb_trunk_mode.currentText() if hasattr(self, "cmb_trunk_mode") else "targeted_odb",
+                "trunk_layer": self.cmb_trunk_layer.currentText() if hasattr(self, "cmb_trunk_layer") else None,
+                "macro_pdn": {
+                    "mode": self.cmb_macro_pdn_mode.currentText(),
+                    "obstruct_layers": [l for l, c in getattr(self, "_macro_obstruct_checks", {}).items() if c.isChecked()],
+                    "ring_enable": self.chk_macro_ring_enable.isChecked() if hasattr(self, "chk_macro_ring_enable") else False,
+                },
+            })
+        if hasattr(self, "cmb_sw_topology"):
+            state["power_switches"] = {
+                "topology": self.cmb_sw_topology.currentText(),
+                "control_network": self.cmb_sw_ctrl.currentText(),
+                "feeder_mode": self.cmb_sw_feeder.currentText(),
+            }
+        if hasattr(self, "sp_endcap_cpp"):
+            state.setdefault("tapcells", {})
+            state["tapcells"]["endcap_cpp"] = self.sp_endcap_cpp.value()
+        if hasattr(self, "cmb_io_hor_layer"):
+            state.setdefault("io_config", {})
+            state["io_config"].update({
+                "hor_layer": self.cmb_io_hor_layer.currentText(),
+                "ver_layer": self.cmb_io_ver_layer.currentText(),
+                "pin_target": self.cmb_pin_target.currentText() if hasattr(self, "cmb_pin_target") else "pad_inner",
+            })
         return state
         
         try:

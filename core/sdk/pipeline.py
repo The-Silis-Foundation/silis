@@ -3250,12 +3250,16 @@ class Pipeline:
         site_cfg = SSAForge.get_site_config(pdk_name)
         def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
         stage_def = os.path.join(self.project.results_dir, f"{self.project.top_module}_floorplan.def").replace("\\", "/")
-        die_w = float(fp_spec.get("die_w", 1000.0))
-        die_h = float(fp_spec.get("die_h", 1000.0))
-        core_x1 = float(fp_spec.get("core_x1", fp_spec.get("core_margin", 20.0)))
-        core_y1 = float(fp_spec.get("core_y1", fp_spec.get("core_margin", 20.0)))
-        core_x2 = float(fp_spec.get("core_x2", die_w - fp_spec.get("core_margin", 20.0)))
-        core_y2 = float(fp_spec.get("core_y2", die_h - fp_spec.get("core_margin", 20.0)))
+        _da = fp_spec.get("die_area")
+        _ca = fp_spec.get("core_area")
+        die_w = float(_da[2] - _da[0]) if isinstance(_da, (list, tuple)) and len(_da) == 4 else float(fp_spec.get("die_w", 1000.0))
+        die_h = float(_da[3] - _da[1]) if isinstance(_da, (list, tuple)) and len(_da) == 4 else float(fp_spec.get("die_h", 1000.0))
+        if isinstance(_ca, (list, tuple)) and len(_ca) == 4:
+            core_x1, core_y1, core_x2, core_y2 = float(_ca[0]), float(_ca[1]), float(_ca[2]), float(_ca[3])
+        else:
+            _cm = fp_spec.get("core_margin", 20.0)
+            _cm_val = float(_cm[0]) if isinstance(_cm, (list, tuple)) else float(_cm)
+            core_x1, core_y1, core_x2, core_y2 = _cm_val, _cm_val, die_w - _cm_val, die_h - _cm_val
 
         # Pre-FPS integer-DBU geometric validator (pad-ring capacity, grid alignment, halo+channel, rectilinear domains)
         self._validate_fps_geometry(macros, regions, fp_blockages, [core_x1, core_y1, core_x2, core_y2], [0.0, 0.0, die_w, die_h], self._spec_fps.get("iopins", {}).get("mode", "macro"), self._spec_fps.get("floorplan", {}))

@@ -1152,3 +1152,98 @@ close $fp
         return self.run_step("tapeout")
 
 
+def register_flow_parity_args(parser):
+    """Register flow_schema parity flags on the Silis CLI parser."""
+    g = parser.add_argument_group("Flow Schema & PDN Parity Options")
+    g.add_argument("--flow-config", default=None, help="Path to flow_schema JSON config")
+    g.add_argument("--pdn-macro-mode", choices=["auto", "block_over_macros", "strap_over_macros", "macro_ring_only"], default=None)
+    g.add_argument("--pdn-obstruct-layers", default=None, help="Comma-separated macro obstruct layers")
+    g.add_argument("--pdn-ring-layers", default=None, help="Comma-separated V,H ring layers")
+    g.add_argument("--pdn-v-stripe", default=None, help="Vertical stripe layer")
+    g.add_argument("--pdn-h-stripe", default=None, help="Horizontal stripe layer")
+    g.add_argument("--pdn-no-h-stripes", action="store_true", default=False)
+    g.add_argument("--pdn-trunk-mode", choices=["targeted_odb", "openroad_native", "off"], default=None)
+    g.add_argument("--pdn-trunk-layer", default=None)
+    g.add_argument("--switch-topology", choices=["internal_columns", "perimeter_ring", "adaptive_cog"], default=None)
+    g.add_argument("--switch-control", choices=["DAISY", "STAR"], default=None)
+    g.add_argument("--switch-feeder-mode", choices=["nearest_top_mesh", "shortest_ring_only", "full_span"], default=None)
+    g.add_argument("--io-layers", default=None, help="Comma-separated H,V I/O layers")
+    g.add_argument("--route-layers", default=None, help="Comma-separated bottom,top routing layers")
+    g.add_argument("--route-adj", default=None, help="Comma-separated layer=adj pairs")
+    g.add_argument("--clock-ndr", default=None)
+    g.add_argument("--clock-layers", default=None, help="Comma-separated min,max clock layers")
+    g.add_argument("--place-density", type=float, default=None)
+    g.add_argument("--no-decap", action="store_true", default=False)
+    return parser
+
+
+def build_flow_config_from_args(args, pdk_name: str = "sky130") -> dict:
+    """Validate CLI flow flags via SSAForge and build a canonical flow_schema dict."""
+    import json
+    from pdkmanagers.pdk.manager import SSAForge
+    cfg = {}
+    if getattr(args, "flow_config", None):
+        with open(args.flow_config, "r") as f:
+            cfg = json.load(f)
+
+    def _val_lyr(lyr: str):
+        if lyr and not SSAForge.validate_layer(pdk_name, lyr):
+            raise ValueError(f"Invalid layer '{lyr}' for PDK '{pdk_name}'")
+        return lyr
+
+    pdn = cfg.setdefault("pdn", {})
+    mpdn = pdn.setdefault("macro_pdn", {})
+    if getattr(args, "pdn_macro_mode", None):
+        mpdn["mode"] = args.pdn_macro_mode
+    if getattr(args, "pdn_obstruct_layers", None):
+        mpdn["obstruct_layers"] = [_val_lyr(x.strip()) for x in args.pdn_obstruct_layers.split(",") if x.strip()]
+    if getattr(args, "pdn_ring_layers", None):
+        parts = [_val_lyr(x.strip()) for x in args.pdn_ring_layers.split(",") if x.strip()]
+        if len(parts) >= 2:
+            pdn["ring_v_layer"], pdn["ring_h_layer"] = parts[0], parts[1]
+    if getattr(args, "pdn_v_stripe", None):
+        pdn["stripe_layer"] = _val_lyr(args.pdn_v_stripe)
+    if getattr(args, "pdn_h_stripe", None):
+        pdn["h_stripe_layer"] = _val_lyr(args.pdn_h_stripe)
+    if getattr(args, "pdn_no_h_stripes", False):
+        pdn["enable_h_stripes"] = False
+    if getattr(args, "pdn_trunk_mode", None):
+        pdn["trunk_mode"] = args.pdn_trunk_mode
+    if getattr(args, "pdn_trunk_layer", None):
+        pdn["trunk_layer"] = _val_lyr(args.pdn_trunk_layer)
+
+    sw = cfg.setdefault("power_switches", {})
+    if getattr(args, "switch_topology", None):
+        sw["topology"] = args.switch_topology
+    if getattr(args, "switch_control", None):
+        sw["control_network"] = args.switch_control
+    if getattr(args, "switch_feeder_mode", None):
+        sw["feeder_mode"] = args.switch_feeder_mode
+
+    io = cfg.setdefault("iopins", {})
+    if getattr(args, "io_layers", None):
+        parts = [_val_lyr(x.strip()) for x in args.io_layers.split(",") if x.strip()]
+        if len(parts) >= 2:
+            io["hor_layer"], io["ver_layer"] = parts[0], parts[1]
+
+    stages = cfg.setdefault("stages", {})
+    if getattr(args, "route_layers", None):
+        parts = [_val_lyr(x.strip()) for x in args.route_layers.split(",") if x.strip()]
+        if len(parts) >= 2:
+            stages["bottom_layer"], stages["top_layer"] = parts[0], parts[1]
+    if getattr(args, "route_adj", None):
+        stages["layer_adjustments"] = args.route_adj
+    if getattr(args, "clock_ndr", None):
+        stages["ndr_rule"] = args.clock_ndr
+    if getattr(args, "clock_layers", None):
+        parts = [_val_lyr(x.strip()) for x in args.clock_layers.split(",") if x.strip()]
+        if len(parts) >= 2:
+            stages["clock_min_layer"], stages["clock_max_layer"] = parts[0], parts[1]
+    if getattr(args, "place_density", None) is not None:
+        stages["place_density"] = float(args.place_density)
+    if getattr(args, "no_decap", False):
+        stages["enable_fill"] = False
+
+    return cfg
+
+
