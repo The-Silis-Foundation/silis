@@ -24,53 +24,53 @@ class SSAForge:
     Decouples the IDE from specific PDK naming conventions.
     Supports drop-in configurations from ~/.silis/ssa/<family>/config.json and ./.silis_ssa.json.
     """
-    DEFAULT_PDK = "sky130_fd_sc_hd"
+    DEFAULT_PDK = "stdcell_lib"
     _CONFIGS = {}
     _INITIALIZED = False
 
     ALIASES = {
-        "sky130_fd_sc_hd": {
+        "stdcell_lib": {
             "desc": "SkyWater 130nm High Density",
             "site": "unithd",
             "site_double": "unithddbl",
-            "tap_cell": "sky130_fd_sc_hd__tapvpwrvgnd_1",
+            "tap_cell": "stdcell_tapvpwrvgnd_1",
             "tap_dist": 14,
-            "cts_root": "sky130_fd_sc_hd__clkbuf_16",
-            "cts_leaf": "sky130_fd_sc_hd__clkbuf_4",
-            "fill": "sky130_fd_sc_hd__fill_*",
-            "tie_hi": "sky130_fd_sc_hd__conb_1",
-            "tie_lo": "sky130_fd_sc_hd__conb_1",
-            "min_layer": "met1",
-            "max_layer": "met5",
-            "driver": "sky130_fd_sc_hd__buf_1"
+            "cts_root": "stdcell_clkbuf_16",
+            "cts_leaf": "stdcell_clkbuf_4",
+            "fill": "stdcell_fill_*",
+            "tie_hi": "stdcell_conb_1",
+            "tie_lo": "stdcell_conb_1",
+            "min_layer": "M1",
+            "max_layer": "M5",
+            "driver": "stdcell_buf_1"
         },
-        "gf180mcu_fd_sc_mcu9t5v0": {
+        "pdk_fd_sc_mcu9t5v0": {
             "desc": "GlobalFoundries 180nm MCU 9-Track 5V",
             "site": "GF018hv5v_green_sc9",
-            "tap_cell": "gf180mcu_fd_sc_mcu9t5v0__filltie",
+            "tap_cell": "pdk_fd_sc_mcu9t5v0__filltie",
             "tap_dist": 20,
-            "cts_root": "gf180mcu_fd_sc_mcu9t5v0__clkbuf_16",
-            "cts_leaf": "gf180mcu_fd_sc_mcu9t5v0__clkbuf_4",
-            "fill": "gf180mcu_fd_sc_mcu9t5v0__fill_*",
-            "tie_hi": "gf180mcu_fd_sc_mcu9t5v0__tieh",
-            "tie_lo": "gf180mcu_fd_sc_mcu9t5v0__tiel",
-            "min_layer": "Metal1",
-            "max_layer": "Metal5",
-            "driver": "gf180mcu_fd_sc_mcu9t5v0__buf_4"
+            "cts_root": "pdk_fd_sc_mcu9t5v0__clkbuf_16",
+            "cts_leaf": "pdk_fd_sc_mcu9t5v0__clkbuf_4",
+            "fill": "pdk_fd_sc_mcu9t5v0__fill_*",
+            "tie_hi": "pdk_fd_sc_mcu9t5v0__tieh",
+            "tie_lo": "pdk_fd_sc_mcu9t5v0__tiel",
+            "min_layer": "M1",
+            "max_layer": "M5",
+            "driver": "pdk_fd_sc_mcu9t5v0__buf_4"
         },
-        "gf180mcu_fd_sc_mcu7t5v0": {
+        "pdk_fd_sc_mcu7t5v0": {
             "desc": "GlobalFoundries 180nm MCU 7-Track 5V",
             "site": "GF018hv5v_green_sc7",
-            "tap_cell": "gf180mcu_fd_sc_mcu7t5v0__filltie",
+            "tap_cell": "pdk_fd_sc_mcu7t5v0__filltie",
             "tap_dist": 20,
-            "cts_root": "gf180mcu_fd_sc_mcu7t5v0__clkbuf_16",
-            "cts_leaf": "gf180mcu_fd_sc_mcu7t5v0__clkbuf_4",
-            "fill": "gf180mcu_fd_sc_mcu7t5v0__fill_*",
-            "tie_hi": "gf180mcu_fd_sc_mcu7t5v0__tieh",
-            "tie_lo": "gf180mcu_fd_sc_mcu7t5v0__tiel",
-            "min_layer": "Metal1",
-            "max_layer": "Metal5",
-            "driver": "gf180mcu_fd_sc_mcu7t5v0__buf_4"
+            "cts_root": "pdk_fd_sc_mcu7t5v0__clkbuf_16",
+            "cts_leaf": "pdk_fd_sc_mcu7t5v0__clkbuf_4",
+            "fill": "pdk_fd_sc_mcu7t5v0__fill_*",
+            "tie_hi": "pdk_fd_sc_mcu7t5v0__tieh",
+            "tie_lo": "pdk_fd_sc_mcu7t5v0__tiel",
+            "min_layer": "M1",
+            "max_layer": "M5",
+            "driver": "pdk_fd_sc_mcu7t5v0__buf_4"
         }
     }
 
@@ -130,15 +130,15 @@ class SSAForge:
                 "desc": data.get("display_name", pdk_name),
                 "site": site_info.get("name", "unithd"),
                 "site_double": site_info.get("double_height_site", "unithddbl"),
-                "tap_cell": cells.get("tapcells", {}).get("default", "sky130_fd_sc_hd__tapvpwrvgnd_1"),
+                "tap_cell": cells.get("tapcells", {}).get("default", "stdcell_tapvpwrvgnd_1"),
                 "tap_dist": site_info.get("tap_dist", 14),
-                "cts_root": cells.get("clock_tree", {}).get("root", "sky130_fd_sc_hd__clkbuf_16"),
-                "cts_leaf": cells.get("clock_tree", {}).get("leaf", "sky130_fd_sc_hd__clkbuf_4"),
-                "tie_hi": cells.get("ties", {}).get("tie_hi", "sky130_fd_sc_hd__conb_1"),
-                "tie_lo": cells.get("ties", {}).get("tie_lo", "sky130_fd_sc_hd__conb_1"),
-                "min_layer": interconnect.get("min_layer", "met1"),
-                "max_layer": interconnect.get("max_layer", "met5"),
-                "driver": cells.get("clock_tree", {}).get("leaf", "sky130_fd_sc_hd__buf_1"),
+                "cts_root": cells.get("clock_tree", {}).get("root", "stdcell_clkbuf_16"),
+                "cts_leaf": cells.get("clock_tree", {}).get("leaf", "stdcell_clkbuf_4"),
+                "tie_hi": cells.get("ties", {}).get("tie_hi", "stdcell_conb_1"),
+                "tie_lo": cells.get("ties", {}).get("tie_lo", "stdcell_conb_1"),
+                "min_layer": interconnect.get("min_layer", "M1"),
+                "max_layer": interconnect.get("max_layer", "M5"),
+                "driver": cells.get("clock_tree", {}).get("leaf", "stdcell_buf_1"),
             }
             cls.ALIASES[pdk_name] = legacy_entry
             for alias in data.get("aliases_pdk", []):
@@ -224,10 +224,10 @@ class SSAForge:
 
         if "gf180" in pdk_name or "gf180" in lib_path:
             if "7t" in pdk_name or "7t" in lib_path:
-                return "gf180mcu_fd_sc_mcu7t5v0"
-            return "gf180mcu_fd_sc_mcu9t5v0"
+                return "pdk_fd_sc_mcu7t5v0"
+            return "pdk_fd_sc_mcu9t5v0"
         if "sky130" in pdk_name or "sky130" in lib_path:
-            return "sky130_fd_sc_hd"
+            return "stdcell_lib"
         return cls.DEFAULT_PDK
 
     @classmethod
@@ -349,28 +349,28 @@ class SSAForge:
         if isinstance(alias_ic, dict):
             for k, v in alias_ic.items():
                 ic.setdefault(k, v)
-        min_l = ic.get("min_layer") or ic.get("signal_min_layer") or cls.get(pdk_name, "min_layer", default="met1")
-        max_l = ic.get("max_layer") or ic.get("signal_max_layer") or cls.get(pdk_name, "max_layer", default="met5")
+        min_l = ic.get("min_layer") or ic.get("signal_min_layer") or cls.get(pdk_name, "min_layer", default="M1")
+        max_l = ic.get("max_layer") or ic.get("signal_max_layer") or cls.get(pdk_name, "max_layer", default="M5")
         return {
             "min_layer": min_l,
             "max_layer": max_l,
             "rail_layer": ic.get("rail_layer", min_l),
             "rail_width": ic.get("rail_width", 0.48),
-            "v_stripe_layer": ic.get("v_stripe_layer", ic.get("trunk_layer", "met4" if min_l == "met1" else min_l)),
+            "v_stripe_layer": ic.get("v_stripe_layer", ic.get("trunk_layer", "M4" if min_l == "M1" else min_l)),
             "h_stripe_layer": ic.get("h_stripe_layer", max_l),
-            "ring_v_layer": ic.get("ring_v_layer", ic.get("trunk_layer", "met4" if min_l == "met1" else min_l)),
+            "ring_v_layer": ic.get("ring_v_layer", ic.get("trunk_layer", "M4" if min_l == "M1" else min_l)),
             "ring_h_layer": ic.get("ring_h_layer", max_l),
-            "trunk_layer": ic.get("trunk_layer", "met4" if min_l == "met1" else min_l),
+            "trunk_layer": ic.get("trunk_layer", "M4" if min_l == "M1" else min_l),
             "top_mesh_layer": ic.get("top_mesh_layer", max_l),
-            "pin_hor_layer": ic.get("pin_hor_layer", "met3" if min_l == "met1" else min_l),
-            "pin_ver_layer": ic.get("pin_ver_layer", "met2" if min_l == "met1" else min_l),
-            "pad_pin_hor_layer": ic.get("pad_pin_hor_layer", "met2" if min_l == "met1" else min_l),
-            "pad_pin_ver_layer": ic.get("pad_pin_ver_layer", "met3" if min_l == "met1" else min_l),
+            "pin_hor_layer": ic.get("pin_hor_layer", "M3" if min_l == "M1" else min_l),
+            "pin_ver_layer": ic.get("pin_ver_layer", "M2" if min_l == "M1" else min_l),
+            "pad_pin_hor_layer": ic.get("pad_pin_hor_layer", "M2" if min_l == "M1" else min_l),
+            "pad_pin_ver_layer": ic.get("pad_pin_ver_layer", "M3" if min_l == "M1" else min_l),
             "signal_min_layer": ic.get("signal_min_layer", min_l),
             "signal_max_layer": ic.get("signal_max_layer", max_l),
-            "clock_min_layer": ic.get("clock_min_layer", "met3" if min_l == "met1" else min_l),
+            "clock_min_layer": ic.get("clock_min_layer", "M3" if min_l == "M1" else min_l),
             "clock_max_layer": ic.get("clock_max_layer", max_l),
-            "rc_layer": ic.get("rc_layer", "met3" if min_l == "met1" else min_l),
+            "rc_layer": ic.get("rc_layer", "M3" if min_l == "M1" else min_l),
             "default_layer_adjustments": ic.get("default_layer_adjustments", {}),
         }
 
@@ -911,7 +911,7 @@ class PDKManager:
         ))
         tlef = [tlef_candidates[0]] if tlef_candidates else []
 
-        lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "sky130_fd_sc_hd", "lef", "*.lef"))
+        lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "stdcell_lib", "lef", "*.lef"))
         if not lef_candidates:
             lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*sc*", "lef", "*.lef"))
         if not lef_candidates:
@@ -921,7 +921,7 @@ class PDKManager:
 
         lef_candidates = [l for l in lef_candidates if not l.endswith(".tlef") and "tech" not in os.path.basename(l).lower()]
         lef_candidates.sort(key=lambda x: (
-            0 if ("sky130_fd_sc_hd.lef" in x or "sc_mcu" in x) and "ef_" not in x and "pr" not in x else
+            0 if ("stdcell_lib.lef" in x or "sc_mcu" in x) and "ef_" not in x and "pr" not in x else
             1 if "fd_sc" in x and "ef_" not in x and "pr" not in x else
             2 if "sc" in x and "pr" not in x else 3
         ))

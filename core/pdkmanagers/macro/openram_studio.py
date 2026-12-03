@@ -53,7 +53,7 @@ class OpenRAMStudioDialog(QDialog):
 
     PRESET_CONFIGS = [
         {
-            "name": "sky130_sram_512byte_1rw_32x128_8",
+            "name": "sram_512byte_1rw_32x128_8",
             "capacity_kb": 0.5,
             "words": 128,
             "width": 32,
@@ -64,7 +64,7 @@ class OpenRAMStudioDialog(QDialog):
             "description": "512 Byte (128 x 32) Single-Port 6T OpenRAM with Byte-Level Write Mask"
         },
         {
-            "name": "sky130_sram_1kbyte_1rw1r_32x256_8",
+            "name": "sram_1kbyte_1rw1r_32x256_8",
             "capacity_kb": 1,
             "words": 256,
             "width": 32,
@@ -75,7 +75,7 @@ class OpenRAMStudioDialog(QDialog):
             "description": "1 KByte (256 x 32) Dual-Port SRAM with Byte-Level Write Mask"
         },
         {
-            "name": "sky130_sram_1kbyte_1rw1r_8x1024_8",
+            "name": "sram_1kbyte_1rw1r_8x1024_8",
             "capacity_kb": 1,
             "words": 1024,
             "width": 8,
@@ -86,7 +86,7 @@ class OpenRAMStudioDialog(QDialog):
             "description": "1 KByte (1024 x 8) Dual-Port SRAM"
         },
         {
-            "name": "sky130_sram_2kbyte_1rw1r_32x512_8",
+            "name": "sram_2kbyte_1rw1r_32x512_8",
             "capacity_kb": 2,
             "words": 512,
             "width": 32,
@@ -97,7 +97,7 @@ class OpenRAMStudioDialog(QDialog):
             "description": "2 KByte (512 x 32) Dual-Port SRAM with Byte-Level Write Mask"
         },
         {
-            "name": "sky130_sram_4kbyte_1rw1r_32x1024_8",
+            "name": "sram_4kbyte_1rw1r_32x1024_8",
             "capacity_kb": 4,
             "words": 1024,
             "width": 32,
@@ -108,7 +108,7 @@ class OpenRAMStudioDialog(QDialog):
             "description": "4 KByte (1024 x 32) Dual-Port SRAM (Banked Array)"
         },
         {
-            "name": "sky130_sram_8kbyte_1rw1r_32x2048_8",
+            "name": "sram_8kbyte_1rw1r_32x2048_8",
             "capacity_kb": 8,
             "words": 2048,
             "width": 32,
@@ -119,7 +119,7 @@ class OpenRAMStudioDialog(QDialog):
             "description": "8 KByte (2048 x 32) Dual-Port SRAM Array"
         },
         {
-            "name": "sky130_sram_16kbyte_1rw1r_32x4096_8",
+            "name": "sram_16kbyte_1rw1r_32x4096_8",
             "capacity_kb": 16,
             "words": 4096,
             "width": 32,
@@ -186,7 +186,7 @@ class OpenRAMStudioDialog(QDialog):
         self.lbl_footprint = QLabel("683.1 µm x 416.5 µm (0.28 mm²)")
         f_lay.addRow("Silicon Footprint:", self.lbl_footprint)
 
-        self.lbl_timing = QLabel("Tcyc = 3.5 ns | Taccess = 2.1 ns (sky130_fd_bd_sram)")
+        self.lbl_timing = QLabel("Tcyc = 3.5 ns | Taccess = 2.1 ns (PDK SRAM)")
         f_lay.addRow("Timing Metrics:", self.lbl_timing)
 
         left_layout.addWidget(grp_params)
@@ -285,7 +285,7 @@ class OpenRAMStudioDialog(QDialog):
 
         # Generate live previews
         cap_label = f"{int(cap_kb)}kbyte" if cap_kb >= 1 else f"{cap_bytes}byte"
-        macro_name = f"sky130_sram_{cap_label}_1rw1r_{width}x{words}_8"
+        macro_name = f"sram_{cap_label}_1rw1r_{width}x{words}_8"
         self._update_previews(macro_name, words, width)
 
     def _update_previews(self, macro_name, words, width):
@@ -361,7 +361,7 @@ MACRO {macro_name}
   PIN clk0
     DIRECTION INPUT ;
     PORT
-      LAYER met4 ;
+      LAYER M4 ;
       RECT 10.00 0.00 10.80 2.00 ;
     END
   END clk0
@@ -369,7 +369,7 @@ MACRO {macro_name}
   PIN csb0
     DIRECTION INPUT ;
     PORT
-      LAYER met4 ;
+      LAYER M4 ;
       RECT 14.00 0.00 14.80 2.00 ;
     END
   END csb0
@@ -377,17 +377,17 @@ MACRO {macro_name}
   PIN dout0[0]
     DIRECTION OUTPUT ;
     PORT
-      LAYER met4 ;
+      LAYER M4 ;
       RECT 30.00 414.54 30.80 416.54 ;
     END
   END dout0[0]
 
   OBS
-    LAYER met1 ;
+    LAYER M1 ;
     RECT 0.00 0.00 683.10 416.54 ;
-    LAYER met2 ;
+    LAYER M2 ;
     RECT 0.00 0.00 683.10 416.54 ;
-    LAYER met3 ;
+    LAYER M3 ;
     RECT 0.00 0.00 683.10 416.54 ;
   END
 END {macro_name}
@@ -481,7 +481,7 @@ END LIBRARY
     def _on_compile_finished(self, res: Dict[str, Any]):
         self.btn_compile.setEnabled(True)
         self.btn_compile.setText("Compile & Add to Project")
-        macro_name = res.get("macro_name", "sky130_sram")
+        macro_name = res.get("macro_name", "sram_macro")
         v_path = res.get("v") or ""
         gds_path = res.get("gds") or ""
         lef_path = res.get("lef") or ""

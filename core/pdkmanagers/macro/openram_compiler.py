@@ -26,7 +26,7 @@ def canonical_sram_name(
     num_w_ports: int = 0,
     tech_name: str = "sky130",
 ) -> str:
-    """Returns canonical OpenRAM macro identifier (e.g., sky130_sram_512byte_1rw_32x128_8)."""
+    """Returns canonical OpenRAM macro identifier (e.g., sram_512byte_1rw_32x128_8)."""
     cap_bytes = (int(word_size) * int(num_words)) // 8
     if cap_bytes >= 1024 and cap_bytes % 1024 == 0:
         cap_label = f"{cap_bytes // 1024}kbyte"
