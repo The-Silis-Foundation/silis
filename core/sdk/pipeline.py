@@ -2664,8 +2664,8 @@ class Pipeline:
             else:
                 lines.extend(self._build_sky130_padring_lines(io_spec, die_w, die_h, include_io_lefs=False))
         else:
-            hor_lyr = io_spec.get("hor_layers") or "M3"
-            ver_lyr = io_spec.get("ver_layers") or "M4"
+            hor_lyr = io_spec.get("hor_layers") or ic_cfg.get("pin_hor_layer")
+            ver_lyr = io_spec.get("ver_layers") or ic_cfg.get("pin_ver_layer")
             corn_avoid = io_spec.get("corner_avoidance", 0.5)
             min_dist = io_spec.get("min_distance", 0.5)
             lines.extend([
@@ -2757,28 +2757,12 @@ class Pipeline:
         if rail_layer_cfg:
             lines.append(f'set _pdn_bot "{rail_layer_cfg}"')
         else:
-            lines.extend([
-                'if {[$_tech findLayer "M1"] ne "NULL"} {',
-                '    set _pdn_bot "M1"',
-                '} elseif {[$_tech findLayer "M1"] ne "NULL"} {',
-                '    set _pdn_bot "M1"',
-                '} else {',
-                '    set _pdn_bot "M1"',
-                '}',
-            ])
+            lines.append(f'set _pdn_bot "{ic_cfg.get("rail_layer")}"')
 
         if stripe_layer_cfg:
             lines.append(f'set _pdn_top "{stripe_layer_cfg}"')
         else:
-            lines.extend([
-                'if {[$_tech findLayer "M4"] ne "NULL"} {',
-                '    set _pdn_top "M4"',
-                '} elseif {[$_tech findLayer "M2"] ne "NULL"} {',
-                '    set _pdn_top "M2"',
-                '} else {',
-                '    set _pdn_top "M2"',
-                '}',
-            ])
+            lines.append(f'set _pdn_top "{ic_cfg.get("v_stripe_layer")}"')
 
         for spd in active_pds_for_sw:
             spd_name = spd["name"]
