@@ -295,12 +295,12 @@ class SpatialReasoningEngine:
         inst_a: Union[str, Dict[str, Any]],
         inst_b: Union[str, Dict[str, Any]],
         min_channel_gap: float = 35.0,
-        met2_pitch: float = 0.68,
-        met3_pitch: float = 0.68,
+        m2_pitch: float = 0.68,
+        m3_pitch: float = 0.68,
         site_row_height: float = 2.72,
     ) -> Dict[str, Any]:
         """
-        Calculates distance, routing tracks (met2/met3 pitch = 0.68/0.68 um in Sky130),
+        Calculates distance, routing tracks (M2/M3 pitch = 0.68/0.68 um in Sky130),
         row alignment (y % site_row_height == 0), and legality (gap >= min_channel_gap um).
         Returns:
         {
@@ -330,10 +330,10 @@ class SpatialReasoningEngine:
         gap = round(max(dist_x, dist_y), 3)
 
         # Compute available routing tracks in the gap corridor
-        # Horizontal tracks (typically met3 or met5, using met3_pitch)
-        # Vertical tracks (typically met2 or met4, using met2_pitch)
-        tracks_h = int(gap // met3_pitch) if met3_pitch > 0 else 0
-        tracks_v = int(gap // met2_pitch) if met2_pitch > 0 else 0
+        # Horizontal tracks (typically met3 or met5, using m3_pitch)
+        # Vertical tracks (typically met2 or met4, using m2_pitch)
+        tracks_h = int(gap // m3_pitch) if m3_pitch > 0 else 0
+        tracks_v = int(gap // m2_pitch) if m2_pitch > 0 else 0
 
         # Row alignment check
         rem_a = round(y_a % site_row_height, 3)

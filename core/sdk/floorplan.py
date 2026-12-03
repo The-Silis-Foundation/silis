@@ -607,7 +607,7 @@ class Floorplan:
     ) -> Dict[str, Any]:
         """Adds an explicitly placed cell (pad, power switch, tapcell, MBIST collar) to the floorplan."""
         row_origin_x, row_origin_y, site_w, rh = self._get_site_grid_origin()
-        is_pad_or_filler = "pad" in name or "fill" in name or "sky130_ef_io" in master or "corner" in name
+        is_pad_or_filler = "pad" in name or "fill" in name or "pdk_io" in master or "corner" in name
         if not is_pad_or_filler and rh > 0.0:
             sy = snap_to_site_row(y, rh, origin_y=row_origin_y)
             rel_x = max(0.0, x - row_origin_x)
@@ -941,10 +941,10 @@ class Floorplan:
             return 0
 
         fill_defs = [
-            ("sky130_ef_io__com_bus_slice_20um", 20.0),
-            ("sky130_ef_io__com_bus_slice_10um", 10.0),
-            ("sky130_ef_io__com_bus_slice_5um", 5.0),
-            ("sky130_ef_io__com_bus_slice_1um", 1.0),
+            ("io_pad_com_bus_slice_20um", 20.0),
+            ("io_pad_com_bus_slice_10um", 10.0),
+            ("io_pad_com_bus_slice_5um", 5.0),
+            ("io_pad_com_bus_slice_1um", 1.0),
         ]
         mfg = self.manufacturing_grid
         die_w = self.die_width
@@ -1273,7 +1273,7 @@ class Floorplan:
                     for mf in sorted(glob.glob(os.path.join(proj_root, "macros", "*.lef"))):
                         tcl_cmds.append(f'read_lef "{mf}"')
                 for m in getattr(self.project, "macros", []):
-                    mf = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_sram_macros", "lef", f"{m}.lef")
+                    mf = os.path.join(pdk_base, "sky130A", "libs.ref", "sram_macro_macros", "lef", f"{m}.lef")
                     if os.path.isfile(mf):
                         tcl_cmds.append(f'read_lef "{mf}"')
             if os.path.isfile(fd_io_lef) or os.path.isfile(ef_io_lef):
@@ -1530,7 +1530,7 @@ class Floorplan:
         Emits:
         - DIEAREA
         - Standard cell site ROWS across the core area
-        - Routing TRACKS for metal layers (li1, met1, met2, met3, met4, met5)
+        - Routing TRACKS for metal layers (li1, M1, M2, M3, M4, M5)
         - REGIONS & GROUPS for voltage fences & power domains
         - COMPONENTS for placed macros and unplaced/placed netlist instances
         - PINS for top-level I/O ports along core perimeter
@@ -1748,7 +1748,7 @@ class Floorplan:
                 continue
 
             # Macro instances that are not explicitly placed on canvas must remain UNPLACED
-            if cmaster in getattr(self.project, "macros", []) or cmaster.startswith("sky130_sram"):
+            if cmaster in getattr(self.project, "macros", []) or cmaster.startswith("sram_macro"):
                 comp_lines.append(f"    - {iname} {cmaster} + UNPLACED ;")
                 placed_names.add(iname)
                 continue
@@ -1815,8 +1815,8 @@ class Floorplan:
         ports = self._discover_toplevel_ports()
         if ports:
             _ic_fp = SSAForge.get_interconnect(getattr(self.project, "pdk", None))
-            _pin_v = _ic_fp.get("pad_pin_hor_layer", "met2")
-            _pin_h = _ic_fp.get("pad_pin_ver_layer", "met3")
+            _pin_v = _ic_fp.get("pad_pin_hor_layer", "M2")
+            _pin_h = _ic_fp.get("pad_pin_ver_layer", "M3")
             lines.append(f"PINS {len(ports)} ;")
             q = max(1, len(ports) // 4)
             for idx, (pname, pdir) in enumerate(ports):
@@ -1868,9 +1868,9 @@ class Floorplan:
 
         # 7. Power Distribution Network (SPECIALNETS)
         _ic_pdn = SSAForge.get_interconnect(getattr(self.project, "pdk", None))
-        _rail_l = _ic_pdn.get("rail_layer", "met1")
-        _v_l = _ic_pdn.get("v_stripe_layer", "met4")
-        _h_l = _ic_pdn.get("h_stripe_layer", "met5")
+        _rail_l = _ic_pdn.get("rail_layer", "M1")
+        _v_l = _ic_pdn.get("v_stripe_layer", "M4")
+        _h_l = _ic_pdn.get("h_stripe_layer", "M5")
         sp_lines = ["SPECIALNETS 2 ;"]
         # VDD
         sp_lines.append("    - VDD ( * VPWR ) ( * vccd1 ) + USE POWER")

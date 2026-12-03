@@ -203,11 +203,11 @@ class BackendWidget(QWidget):
 
         layer_defs = [
             ("chk_layer_li1", "li1", QColor(126, 126, 255)),
-            ("chk_layer_met1", "met1", QColor(0, 0, 254)),
-            ("chk_layer_met2", "met2", QColor(254, 0, 0)),
-            ("chk_layer_met3", "met3", QColor(9, 221, 0)),
-            ("chk_layer_met4", "met4", QColor(190, 244, 81)),
-            ("chk_layer_met5", "met5", QColor(222, 33, 96)),
+            ("chk_layer_m1", "M1", QColor(0, 0, 254)),
+            ("chk_layer_m2", "M2", QColor(254, 0, 0)),
+            ("chk_layer_m3", "M3", QColor(9, 221, 0)),
+            ("chk_layer_m4", "M4", QColor(190, 244, 81)),
+            ("chk_layer_m5", "M5", QColor(222, 33, 96)),
             ("chk_layer_vias", "vias", QColor(255, 126, 126)),
         ]
 
@@ -435,8 +435,8 @@ class BackendWidget(QWidget):
         
         # Connect OpenROAD layer checkboxes
         for chk in [
-            self.chk_layer_li1, self.chk_layer_met1, self.chk_layer_met2,
-            self.chk_layer_met3, self.chk_layer_met4, self.chk_layer_met5,
+            self.chk_layer_li1, self.chk_layer_m1, self.chk_layer_m2,
+            self.chk_layer_m3, self.chk_layer_m4, self.chk_layer_m5,
             self.chk_layer_vias
         ]:
             chk.toggled.connect(self.update_layer_view)
@@ -563,7 +563,7 @@ class BackendWidget(QWidget):
         # Check if place_bondpad command is available in OpenROAD
         cmd = (
             f'puts "\\[BONDPAD\\] Generating packaging perimeter bondpads for {base}..."; '
-            'catch { place_bondpad -bond sky130_fd_io__top_ground_pad -offset {15.0 15.0} [get_cells -hierarchical] }; '
+            'catch { place_bondpad -bond io_pad_top_ground_pad -offset {15.0 15.0} [get_cells -hierarchical] }; '
             'puts "SILIS_BONDPAD_DONE"'
         )
         self.send_command_internal(cmd)
@@ -681,7 +681,7 @@ class BackendWidget(QWidget):
         cmd = (
             'puts "\\[ANTENNA\\] Running check_antennas and repair_antennas..."; '
             'catch { check_antennas }; '
-            'catch { repair_antennas sky130_fd_sc_hd__diode_2 }; '
+            'catch { repair_antennas stdcell_diode_2 }; '
             'puts "SILIS_ANTENNA_REPAIR_DONE"'
         )
         self.send_command_internal(cmd)
@@ -813,8 +813,8 @@ class BackendWidget(QWidget):
             os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130B'),
         ])
         for root in priority_roots:
-            ef_lef = os.path.join(root, 'libs.ref', 'sky130_fd_io', 'lef', 'sky130_ef_io.lef')
-            fd_lef = os.path.join(root, 'libs.ref', 'sky130_fd_io', 'lef', 'sky130_fd_io.lef')
+            ef_lef = os.path.join(root, 'libs.ref', 'pdk_io', 'lef', 'pdk_io.lef')
+            fd_lef = os.path.join(root, 'libs.ref', 'pdk_io', 'lef', 'pdk_io.lef')
             found = [p for p in (ef_lef, fd_lef) if os.path.isfile(p)]
             if found:
                 return found
@@ -853,8 +853,8 @@ class BackendWidget(QWidget):
             os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130B'),
         ])
         for root in priority_roots:
-            ef_gds = os.path.join(root, 'libs.ref', 'sky130_fd_io', 'gds', 'sky130_ef_io.gds')
-            fd_gds = os.path.join(root, 'libs.ref', 'sky130_fd_io', 'gds', 'sky130_fd_io.gds')
+            ef_gds = os.path.join(root, 'libs.ref', 'pdk_io', 'gds', 'pdk_io.gds')
+            fd_gds = os.path.join(root, 'libs.ref', 'pdk_io', 'gds', 'pdk_io.gds')
             found = [p for p in (ef_gds, fd_gds) if os.path.isfile(p)]
             if found:
                 return found
@@ -2226,8 +2226,8 @@ foreach net [$blk getNets] {
 
     def set_all_layers(self, visible: bool):
         for chk in [
-            self.chk_layer_li1, self.chk_layer_met1, self.chk_layer_met2,
-            self.chk_layer_met3, self.chk_layer_met4, self.chk_layer_met5,
+            self.chk_layer_li1, self.chk_layer_m1, self.chk_layer_m2,
+            self.chk_layer_m3, self.chk_layer_m4, self.chk_layer_m5,
             self.chk_layer_vias
         ]:
             chk.blockSignals(True)
@@ -2239,11 +2239,11 @@ foreach net [$blk getNets] {
         try:
             layer_map = {
                 "li1": self.chk_layer_li1.isChecked(),
-                "met1": self.chk_layer_met1.isChecked(),
-                "met2": self.chk_layer_met2.isChecked(),
-                "met3": self.chk_layer_met3.isChecked(),
-                "met4": self.chk_layer_met4.isChecked(),
-                "met5": self.chk_layer_met5.isChecked(),
+                "M1": self.chk_layer_m1.isChecked(),
+                "M2": self.chk_layer_m2.isChecked(),
+                "M3": self.chk_layer_m3.isChecked(),
+                "M4": self.chk_layer_m4.isChecked(),
+                "M5": self.chk_layer_m5.isChecked(),
                 "vias": self.chk_layer_vias.isChecked(),
             }
             if hasattr(self, 'layer_panel'):
@@ -2279,11 +2279,11 @@ foreach net [$blk getNets] {
         pdk_dir = os.path.dirname(self.active_pdk["lef"])
         # Walk up to libs.ref directory (handles both libs.ref/sky130_fd_sc_hd/lef and direct setups)
         libs_ref = os.path.abspath(os.path.join(pdk_dir, "..", ".."))
-        io_dir = os.path.join(libs_ref, "sky130_fd_io", "lef")
+        io_dir = os.path.join(libs_ref, "pdk_io", "lef")
         if not os.path.isdir(io_dir):
-            io_dir = os.path.abspath(os.path.join(pdk_dir, "..", "sky130_fd_io", "lef"))
+            io_dir = os.path.abspath(os.path.join(pdk_dir, "..", "pdk_io", "lef"))
         if os.path.isdir(io_dir):
-            for ef_io in ["sky130_fd_io.lef", "sky130_ef_io.lef"]:
+            for ef_io in ["pdk_io.lef", "pdk_io.lef"]:
                 io_lef_path = os.path.join(io_dir, ef_io)
                 if os.path.isfile(io_lef_path):
                     tcl_content += f'read_lef "{io_lef_path}"\n'

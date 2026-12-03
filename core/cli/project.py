@@ -17,10 +17,10 @@ import re
 KNOWN_MACROS = {
     "sky130": [
         {
-            "name": "sky130_sram_1kbyte_1rw1r_32x256_8",
+            "name": "sram_1kbyte",
             "desc": "Sky130 1KB SRAM (32-bit x 256 words, 1RW1R)",
             "stub": """// SkyWater 130 1KB SRAM Stub
-module sky130_sram_1kbyte_1rw1r_32x256_8 (
+module sram_1kbyte (
     input clk0, input csb0, input web0, input [3:0] wmask0, input [7:0] addr0, input [31:0] din0, output [31:0] dout0,
     input clk1, input csb1, input [7:0] addr1, output [31:0] dout1
 );
@@ -28,10 +28,10 @@ endmodule
 """
         },
         {
-            "name": "sky130_sram_2kbyte_1rw1r_32x512_8",
+            "name": "sram_2kbyte",
             "desc": "Sky130 2KB SRAM (32-bit x 512 words, 1RW1R)",
             "stub": """// SkyWater 130 2KB SRAM Stub
-module sky130_sram_2kbyte_1rw1r_32x512_8 (
+module sram_2kbyte (
     input clk0, input csb0, input web0, input [3:0] wmask0, input [8:0] addr0, input [31:0] din0, output [31:0] dout0,
     input clk1, input csb1, input [8:0] addr1, output [31:0] dout1
 );
@@ -41,10 +41,10 @@ endmodule
     ],
     "gf180mcu": [
         {
-            "name": "gf180mcu_fd_ip_sram__sram512x8m8wm1",
+            "name": "sram_512x8",
             "desc": "GF180 512B SRAM (8-bit x 512 words)",
             "stub": """// GlobalFoundries 180 512B SRAM Stub
-module gf180mcu_fd_ip_sram__sram512x8m8wm1 (
+module sram_512x8 (
     input CLK, input CEN, input WEN, input [8:0] A, input [7:0] D, output [7:0] Q
 );
 endmodule

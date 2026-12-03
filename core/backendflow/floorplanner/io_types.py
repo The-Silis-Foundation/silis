@@ -25,12 +25,12 @@ def snap_to_grid(val: float, grid: float = 0.005) -> float:
 
 
 PAD_CELL_MAP: Dict[str, str] = {
-    "GPIO (top_gpiov2)": "sky130_fd_io__top_gpiov2",
-    "Core VDD 1.8V (top_power_lvc)": "sky130_fd_io__top_power_lvc_wpad",
-    "Core VSS Ground (top_ground_lvc)": "sky130_fd_io__top_ground_lvc_wpad",
-    "I/O VDDIO 3.3V (top_power_hvc)": "sky130_fd_io__top_power_hvc_wpad",
-    "I/O VSSIO Ground (top_ground_hvc)": "sky130_fd_io__top_ground_hvc_wpad",
-    "Analog / ESD Pad (analog_pad)": "sky130_ef_io__analog_pad",
+    "GPIO (top_gpiov2)": "io_pad_top_gpiov2",
+    "Core VDD 1.8V (top_power_lvc)": "io_pad_top_power_lvc_wpad",
+    "Core VSS Ground (top_ground_lvc)": "io_pad_top_ground_lvc_wpad",
+    "I/O VDDIO 3.3V (top_power_hvc)": "io_pad_top_power_hvc_wpad",
+    "I/O VSSIO Ground (top_ground_hvc)": "io_pad_top_ground_hvc_wpad",
+    "Analog / ESD Pad (analog_pad)": "io_pad_analog_pad",
 }
 
 PAD_CELL_DISPLAY_LIST: List[str] = list(PAD_CELL_MAP.keys())
@@ -49,7 +49,7 @@ class PinItem(QGraphicsRectItem):
         self.h = height
         self.dialog = placer_dialog
         self.edge = "bottom"  # bottom, top, left, right
-        self.layer = "met3"
+        self.layer = "M3"
         self.assigned_box = "All Edges"
 
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)

@@ -443,7 +443,7 @@ class Project:
                             parts = line_s.split()
                             if len(parts) >= 3:
                                 inst_name, master_name = parts[1], parts[2]
-                                if master_name in macro_masters or master_name.startswith("sky130_sram"):
+                                if master_name in macro_masters or master_name.startswith("sram_macro"):
                                     if inst_name not in valid_macros:
                                         return False
             except Exception:

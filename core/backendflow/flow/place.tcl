@@ -144,7 +144,7 @@ foreach g [$block getGroups] {
 puts "\[SILIS\] Destroyed $destroyed_count empty group(s)."
 
 # --- Step 6: Set wire RC for timing-driven placement ---
-catch { set_wire_rc -layer met2 }
+catch { set_wire_rc -layer M2 }
 
 # --- Step 7: Global placement ---
 # -density 0.50              : Conservative target density for macro-dense regions.

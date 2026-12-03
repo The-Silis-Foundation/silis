@@ -16,7 +16,7 @@ from . import flow as cli_flow
 def parse_macro_flag(macro_strings):
     """
     Parses macro CLI strings formatted like:
-    'u_sram_0 100 100 -cell sky130_sram_1kbyte -orient R90 --halo 10 10 10 10'
+    'u_sram_0 100 100 -cell sram_1kbyte -orient R90 --halo 10 10 10 10'
     """
     parsed = []
     if not macro_strings:

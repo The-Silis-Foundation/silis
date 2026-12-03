@@ -41,7 +41,7 @@ class PowerDomain:
         iso_en: Optional[str] = None,
         sleep_en: Optional[str] = None,
         sleep_ack: Optional[str] = None,
-        tapcell_type: str = "sky130_fd_sc_hd__tapvpwrvgnd_1",
+        tapcell_type: str = "tap_cell_default",
         site_type: str = "unithd",
         row_height: float = 2.72,
         enable_physical_switch: bool = False
@@ -101,7 +101,7 @@ class PowerDomain:
             iso_en=data.get("iso_en"),
             sleep_en=data.get("sleep_en"),
             sleep_ack=data.get("sleep_ack"),
-            tapcell_type=data.get("tapcell_type", "sky130_fd_sc_hd__tapvpwrvgnd_1"),
+            tapcell_type=data.get("tapcell_type", "tap_cell_default"),
             site_type=data.get("site_type", "unithd"),
             row_height=data.get("row_height", 2.72),
             enable_physical_switch=data.get("enable_physical_switch", False)
@@ -221,21 +221,21 @@ class BoundaryClampTableDialog(QDialog):
         for item in single_nets:
             name = item.get("name", "")
             clamp_val = self.domain.clamps.get(name, self._auto_infer_value(name))
-            cell_name = "sky130_fd_sc_hd__lpflow_inputiso1p" if clamp_val == 1 else "sky130_fd_sc_hd__lpflow_inputiso0p"
+            cell_name = "stdcell_lpflow_inputiso1p" if clamp_val == 1 else "stdcell_lpflow_inputiso0p"
             node = QTreeWidgetItem(self.tree, [name, item.get("dest", "PD_TOP"), "1", str(clamp_val), cell_name])
             node.setData(0, Qt.ItemDataRole.UserRole, {"is_bus": False, "net_name": name})
 
         # Insert buses
         for prefix, bits in bus_groups.items():
             first_val = self.domain.clamps.get(bits[0]["name"], self._auto_infer_value(prefix))
-            cell_name = "sky130_fd_sc_hd__lpflow_inputiso1p" if first_val == 1 else "sky130_fd_sc_hd__lpflow_inputiso0p"
+            cell_name = "stdcell_lpflow_inputiso1p" if first_val == 1 else "stdcell_lpflow_inputiso0p"
             bus_node = QTreeWidgetItem(self.tree, [f"{prefix}[{len(bits)-1}:0]", bits[0].get("dest", "PD_TOP"), str(len(bits)), str(first_val), cell_name])
             bus_node.setData(0, Qt.ItemDataRole.UserRole, {"is_bus": True, "prefix": prefix, "bits": bits})
 
             for b in bits:
                 bname = b["name"]
                 bval = self.domain.clamps.get(bname, first_val)
-                bcell = "sky130_fd_sc_hd__lpflow_inputiso1p" if bval == 1 else "sky130_fd_sc_hd__lpflow_inputiso0p"
+                bcell = "stdcell_lpflow_inputiso1p" if bval == 1 else "stdcell_lpflow_inputiso0p"
                 child = QTreeWidgetItem(bus_node, [bname, b.get("dest", "PD_TOP"), "1", str(bval), bcell])
                 child.setData(0, Qt.ItemDataRole.UserRole, {"is_bus": False, "net_name": bname})
 
@@ -262,7 +262,7 @@ class BoundaryClampTableDialog(QDialog):
 
     def _set_item_clamp(self, item: QTreeWidgetItem, val: int):
         item.setText(3, str(val))
-        cell_name = "sky130_fd_sc_hd__lpflow_inputiso1p" if val == 1 else "sky130_fd_sc_hd__lpflow_inputiso0p"
+        cell_name = "stdcell_lpflow_inputiso1p" if val == 1 else "stdcell_lpflow_inputiso0p"
         item.setText(4, cell_name)
 
         data = item.data(0, Qt.ItemDataRole.UserRole) or {}
@@ -458,9 +458,9 @@ class PowerDomainManager(QObject):
             return None  # Same domain voltage, no shifter needed
         drive = "_1" if load_cap_pf < 0.08 else ("_2" if load_cap_pf < 0.15 else "_4")
         if v_driver < v_receiver:
-            return f"sky130_fd_sc_hd__lpflow_lsbuf_lh{drive}"
+            return f"stdcell_lpflow_lsbuf_lh{drive}"
         else:
-            return f"sky130_fd_sc_hd__lpflow_lsbuf_hl{drive}"
+            return f"stdcell_lpflow_lsbuf_hl{drive}"
 
     def discover_hierarchical_instances(self) -> Dict[str, str]:
         """

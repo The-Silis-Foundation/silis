@@ -881,12 +881,12 @@ def view_openroad_gui(def_or_odb_path: str, launch: bool = True) -> Optional[sub
         cands_sc = []
         for base in [silis_root, parent_root]:
             cands_tlef.extend([
-                os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef"),
-                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef"),
+                os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "stdcell_lib", "techlef", "stdcell_nom.tlef"),
+                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "stdcell_lib", "techlef", "stdcell_nom.tlef"),
             ])
             cands_sc.extend([
-                os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef"),
-                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef"),
+                os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "stdcell_lib", "lef", "stdcell_lib.lef"),
+                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "stdcell_lib", "lef", "stdcell_lib.lef"),
             ])
         tlef = next((c for c in cands_tlef if os.path.isfile(c)), "")
         sc_lef = next((c for c in cands_sc if os.path.isfile(c)), "")
@@ -895,20 +895,20 @@ def view_openroad_gui(def_or_odb_path: str, launch: bool = True) -> Optional[sub
         io_lefs = []
         if sc_lef:
             libs_ref = os.path.abspath(os.path.join(os.path.dirname(sc_lef), "..", ".."))
-            io_dir = os.path.join(libs_ref, "sky130_fd_io", "lef")
+            io_dir = os.path.join(libs_ref, "pdk_io", "lef")
             if os.path.isdir(io_dir):
-                for ef in ["sky130_fd_io.lef", "sky130_ef_io.lef"]:
+                for ef in ["pdk_io.lef", "pdk_io.lef"]:
                     fp = os.path.join(io_dir, ef)
                     if os.path.isfile(fp):
                         io_lefs.append(fp)
-            sram_dir = os.path.join(libs_ref, "sky130_sram_macros", "lef")
+            sram_dir = os.path.join(libs_ref, "sram_macro_macros", "lef")
             if os.path.isdir(sram_dir):
                 for sf in os.listdir(sram_dir):
                     if sf.endswith(".lef"):
                         io_lefs.append(os.path.join(sram_dir, sf))
             for pf in [
                 os.path.join(libs_ref, "sky130_power_switch", "lef", "power_switch.lef"),
-                os.path.join(libs_ref, "sky130_fd_sc_hd", "lef", "sky130_power_switch.lef")
+                os.path.join(libs_ref, "stdcell_lib", "lef", "sky130_power_switch.lef")
             ]:
                 if os.path.isfile(pf):
                     io_lefs.append(pf)

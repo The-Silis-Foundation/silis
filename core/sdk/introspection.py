@@ -327,7 +327,7 @@ except Exception:
                     for vm in v_pattern.finditer(text):
                         markers.append({
                             "type": vm.group(1).strip(),
-                            "layer": "met1",
+                            "layer": "M1",
                             "box": [float(vm.group(2)), float(vm.group(3)), float(vm.group(4)), float(vm.group(5))],
                             "instances": []
                         })
@@ -692,7 +692,7 @@ except Exception:
 
         if fp and getattr(fp, "extra_components", None):
             for cname, comp in fp.extra_components.items():
-                if "pad" in cname or "sky130_ef_io" in comp.get("master", ""):
+                if "pad" in cname or "pdk_io" in comp.get("master", ""):
                     pads.append({"name": cname, "master": comp["master"], "x": comp["x"], "y": comp["y"]})
                     if any(k in cname.lower() or k in comp["master"].lower() for k in ("vccd", "vssd", "vddio", "vssio", "vdd", "vss")):
                         pg_pads.append(cname)
@@ -803,7 +803,7 @@ except Exception:
         if def_path and os.path.isfile(def_path):
             with open(def_path, "r", errors="ignore") as f:
                 for line in f:
-                    for lay in ("li1", "met1", "met2", "met3", "met4", "met5"):
+                    for lay in ("li1", "M1", "M2", "M3", "M4", "M5"):
                         if f" {lay} " in line:
                             layer_segments[lay] = layer_segments.get(lay, 0) + 1
 

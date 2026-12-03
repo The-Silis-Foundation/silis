@@ -132,8 +132,8 @@ for mf in sorted(glob.glob(os.path.join("{getattr(proj, 'root_dir', '')}", "macr
     except Exception: pass
 proj_macros = {repr(getattr(proj, "macros", []))}
 for m in proj_macros:
-    m_lef1 = os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_sram_macros", "lef", f"{{m}}.lef")
-    m_lef2 = os.path.join(pdk_base, "sky130B", "libs.ref", "sky130_sram_macros", "lef", f"{{m}}.lef")
+    m_lef1 = os.path.join(pdk_base, "sky130A", "libs.ref", "sram_macro_macros", "lef", f"{{m}}.lef")
+    m_lef2 = os.path.join(pdk_base, "sky130B", "libs.ref", "sram_macro_macros", "lef", f"{{m}}.lef")
     for mf in [m_lef1, m_lef2]:
         if os.path.isfile(mf):
             try: odb.read_lef(db, mf)
@@ -346,7 +346,7 @@ except Exception:
     pass
 
 io_lefs = {json.dumps(SSAForge.get_pdk_paths("sky130").get("extra_lefs") or [])}
-sram_macro_lefs = sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname("{def_path}")), "macros", "*.lef"))) + glob.glob(os.path.join(pdk_base, "**", "sky130_sram_macros", "lef", "*.lef"), recursive=True)
+sram_macro_lefs = sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname("{def_path}")), "macros", "*.lef"))) + glob.glob(os.path.join(pdk_base, "**", "sram_macro_macros", "lef", "*.lef"), recursive=True)
 for f in io_lefs + sram_macro_lefs:
     if os.path.isfile(f):
         try: odb.read_lef(db, f)

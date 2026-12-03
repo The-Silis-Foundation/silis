@@ -701,8 +701,8 @@ class Pipeline:
         home_dir = os.path.expanduser("~")
         pdk_base = os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
         if os.path.isdir(pdk_base):
-            search_dirs.append(os.path.join(pdk_base, "sky130A", "libs.ref", "sky130_sram_macros", "lef"))
-            search_dirs.append(os.path.join(pdk_base, "sky130B", "libs.ref", "sky130_sram_macros", "lef"))
+            search_dirs.append(os.path.join(pdk_base, "sky130A", "libs.ref", "sram_macro_macros", "lef"))
+            search_dirs.append(os.path.join(pdk_base, "sky130B", "libs.ref", "sram_macro_macros", "lef"))
 
         import glob
         for sdir in search_dirs:
@@ -1249,8 +1249,8 @@ class Pipeline:
         _io_vdd_i = io_cfg.get("vdd_io", "")
         _io_vss_i = io_cfg.get("vss_io", "")
         _io_fills = " ".join(io_cfg.get("fillers", []))
-        _pad_pin_h = ic_cfg.get("pad_pin_hor_layer", "met2")
-        _pad_pin_v = ic_cfg.get("pad_pin_ver_layer", "met3")
+        _pad_pin_h = ic_cfg.get("pad_pin_hor_layer", "M2")
+        _pad_pin_v = ic_cfg.get("pad_pin_ver_layer", "M3")
         lines = [
             "# === FULL-CHIP I/O PAD RING GENERATION ===",
             "make_tracks",
@@ -1726,9 +1726,9 @@ class Pipeline:
             return []
 
         ic = SSAForge.get_interconnect(pdk_name)
-        rail_layer = ic.get("rail_layer", "met1")
-        trunk_layer = ic.get("trunk_layer", "met4")
-        top_layer = ic.get("top_mesh_layer", "met5")
+        rail_layer = ic.get("rail_layer", "M1")
+        trunk_layer = ic.get("trunk_layer", "M4")
+        top_layer = ic.get("top_mesh_layer", "M5")
 
         lines = [
             f"\n# === PHYSICAL VDD -> POWER_SWITCH.VDDG TRUNKS & STACKED VIAS ({trunk_layer} -> {rail_layer}) ===",
@@ -1920,8 +1920,8 @@ class Pipeline:
             "set _db [::ord::get_db]",
             "set _blk [::ord::get_db_block]",
             f'set _ls_master [$_db findMaster "{req_master}"]',
-            'if {$_ls_master eq "NULL"} { set _ls_master [$_db findMaster "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4"] }',
-            'if {$_ls_master eq "NULL"} { set _ls_master [$_db findMaster "sky130_fd_sc_hd__lpflow_lsbuf_lh_isowell_tap_4"] }',
+            'if {$_ls_master eq "NULL"} { set _ls_master [$_db findMaster "stdcell_lpflow_lsbuf_lh_hl_isowell_tap_4"] }',
+            'if {$_ls_master eq "NULL"} { set _ls_master [$_db findMaster "stdcell_lpflow_lsbuf_lh_isowell_tap_4"] }',
             'if {$_ls_master eq "NULL"} {',
             '    return -code error "SILIS_LS_ERR: No valid site-compatible level shifter master found in LEF."',
             "}",
@@ -2454,7 +2454,7 @@ class Pipeline:
         pdn_spec = spec.get("pdn", {"enable_ring": True, "enable_trunks": True, "trunk_width": 3.2})
         tap_spec = spec.get("tapcells", {
             "distance": SSAForge.get(pdk_name, "tap_dist", default=14.0),
-            "tapcell_master": tap_aliases.get("default", SSAForge.get(pdk_name, "tap_cell", default="sky130_fd_sc_hd__tapvpwrvgnd_1")),
+            "tapcell_master": tap_aliases.get("default", SSAForge.get(pdk_name, "tap_cell", default="tap_cell_default")),
         })
         resolved = self._resolve_power_and_shifter_config()
         regions = resolved["regions"]
@@ -2610,12 +2610,12 @@ class Pipeline:
                     'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_CSITE"] != "NULL"} { set _has_csite 1; break } }',
                     'if {!$_has_csite} { make_fake_io_site -name IO_CSITE -width 355 -height 355 }',
                     "make_io_sites -horizontal_site IO_SITE -vertical_site IO_SITE -corner_site IO_CSITE -offset 0 -rotation_horizontal R180 -rotation_vertical R180 -rotation_corner R180",
-                    "place_corners gf180mcu_fd_io__cor",
+                    "place_corners io_pad_cor",
                     "",
-                    "place_pad -master gf180mcu_fd_io__dvdd -row IO_SOUTH -location 380.000 pad_vdd_core_s",
-                    "place_pad -master gf180mcu_fd_io__dvss -row IO_SOUTH -location 465.000 pad_vss_core_s",
-                    "place_pad -master gf180mcu_fd_io__dvdd -row IO_NORTH -location 380.000 pad_vdd_core_n",
-                    "place_pad -master gf180mcu_fd_io__dvss -row IO_NORTH -location 465.000 pad_vss_core_n",
+                    "place_pad -master io_pad_dvdd -row IO_SOUTH -location 380.000 pad_vdd_core_s",
+                    "place_pad -master io_pad_dvss -row IO_SOUTH -location 465.000 pad_vss_core_s",
+                    "place_pad -master io_pad_dvdd -row IO_NORTH -location 380.000 pad_vdd_core_n",
+                    "place_pad -master io_pad_dvss -row IO_NORTH -location 465.000 pad_vss_core_n",
                     "",
                     "set _blk [ord::get_db_block]",
                     "set _all_bterms [$_blk getBTerms]",
@@ -2633,18 +2633,18 @@ class Pipeline:
                     '    if {$_row eq ""} { set _row "IO_WEST" }',
                     "    set _loc [expr {560.0 + $_pos_in_side * 85.0}]",
                     '    set _pad_inst "pad_${_safe_name}"',
-                    "    place_pad -master gf180mcu_fd_io__in_c -row $_row -location $_loc $_pad_inst",
+                    "    place_pad -master io_pad_in_c -row $_row -location $_loc $_pad_inst",
                     "    set _pnet [$_bterm getNet]",
                     '    set _pnet_name [expr {$_pnet ne "NULL" ? [$_pnet getName] : $_bname}]',
                     "    set _dir [$_bterm getIoType]",
                     '    if {$_row eq "IO_SOUTH"} {',
-                    '        place_pin -pin_name "$_bname" -layer Metal3 -location "[expr {$_loc + 37.5}] 350.0"',
+                    '        place_pin -pin_name "$_bname" -layer M3 -location "[expr {$_loc + 37.5}] 350.0"',
                     '    } elseif {$_row eq "IO_NORTH"} {',
-                    '        place_pin -pin_name "$_bname" -layer Metal3 -location "[expr {$_loc + 37.5}] [expr {$_die_w_um - 350.0}]"',
+                    '        place_pin -pin_name "$_bname" -layer M3 -location "[expr {$_loc + 37.5}] [expr {$_die_w_um - 350.0}]"',
                     '    } elseif {$_row eq "IO_WEST"} {',
-                    '        place_pin -pin_name "$_bname" -layer Metal2 -location "350.0 [expr {$_loc + 37.5}]"',
+                    '        place_pin -pin_name "$_bname" -layer M2 -location "350.0 [expr {$_loc + 37.5}]"',
                     "    } else {",
-                    '        place_pin -pin_name "$_bname" -layer Metal2 -location "[expr {$_die_w_um - 350.0}] [expr {$_loc + 37.5}]"',
+                    '        place_pin -pin_name "$_bname" -layer M2 -location "[expr {$_die_w_um - 350.0}] [expr {$_loc + 37.5}]"',
                     "    }",
                     '    if {$_dir eq "OUTPUT"} {',
                     '        connect_pin $_pnet_name "$_pad_inst/PAD"',
@@ -2654,7 +2654,7 @@ class Pipeline:
                     "    incr _idx",
                     "}",
                     "",
-                    "set pad_fill {gf180mcu_fd_io__fill10 gf180mcu_fd_io__fill5 gf180mcu_fd_io__fill1}",
+                    "set pad_fill {io_pad_fill10 io_pad_fill5 io_pad_fill1}",
                     "foreach row {IO_NORTH IO_SOUTH IO_WEST IO_EAST} {",
                     "    place_io_fill -row $row {*}$pad_fill",
                     "}",
@@ -2664,8 +2664,8 @@ class Pipeline:
             else:
                 lines.extend(self._build_sky130_padring_lines(io_spec, die_w, die_h, include_io_lefs=False))
         else:
-            hor_lyr = io_spec.get("hor_layers") or "met3"
-            ver_lyr = io_spec.get("ver_layers") or "met4"
+            hor_lyr = io_spec.get("hor_layers") or "M3"
+            ver_lyr = io_spec.get("ver_layers") or "M4"
             corn_avoid = io_spec.get("corner_avoidance", 0.5)
             min_dist = io_spec.get("min_distance", 0.5)
             lines.extend([
@@ -2677,7 +2677,7 @@ class Pipeline:
 
         # 6. ROW DEDUPLICATION & TAPCELL INSERTION
         tap_dist = tap_spec.get("distance", 14.0)
-        raw_tap = tap_spec.get("tapcell_master", "sky130_fd_sc_hd__tapvpwrvgnd_1")
+        raw_tap = tap_spec.get("tapcell_master", "tap_cell_default")
         tap_master = tap_aliases.get(raw_tap, raw_tap)
         lines.extend([
             "# === 6. TAPCELL INSERTION ===",
@@ -2758,8 +2758,8 @@ class Pipeline:
             lines.append(f'set _pdn_bot "{rail_layer_cfg}"')
         else:
             lines.extend([
-                'if {[$_tech findLayer "met1"] ne "NULL"} {',
-                '    set _pdn_bot "met1"',
+                'if {[$_tech findLayer "M1"] ne "NULL"} {',
+                '    set _pdn_bot "M1"',
                 '} elseif {[$_tech findLayer "M1"] ne "NULL"} {',
                 '    set _pdn_bot "M1"',
                 '} else {',
@@ -2771,8 +2771,8 @@ class Pipeline:
             lines.append(f'set _pdn_top "{stripe_layer_cfg}"')
         else:
             lines.extend([
-                'if {[$_tech findLayer "met4"] ne "NULL"} {',
-                '    set _pdn_top "met4"',
+                'if {[$_tech findLayer "M4"] ne "NULL"} {',
+                '    set _pdn_top "M4"',
                 '} elseif {[$_tech findLayer "M2"] ne "NULL"} {',
                 '    set _pdn_top "M2"',
                 '} else {',
@@ -2942,7 +2942,7 @@ class Pipeline:
                     if _ml not in _obs:
                         _obs.append(_ml)
             _obs_cl = f"-obstructions {{{' '.join(_obs)}}}" if _obs else ""
-            _pg_top = next((l for l in (_h_l_chk, _v_l_chk, ic_cfg.get("pin_hor_layer", "met3"), ic_cfg.get("pin_ver_layer", "met2")) if l in _pg_set), None)
+            _pg_top = next((l for l in (_h_l_chk, _v_l_chk, ic_cfg.get("pin_hor_layer", "M3"), ic_cfg.get("pin_ver_layer", "M2")) if l in _pg_set), None)
             if _mode == "macro_ring_only" or (_mode == "auto" and _h_l_chk in _obs_set):
                 lines.extend([
                     f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
@@ -3008,7 +3008,7 @@ class Pipeline:
         ])
         if active_pds_for_sw:
             lines.extend([
-                "# === TRIM SECONDARY DOMAIN met1 FOLLOWPINS TO DOMAIN X-BOUNDS ===",
+                "# === TRIM SECONDARY DOMAIN M1 FOLLOWPINS TO DOMAIN X-BOUNDS ===",
                 "set _fp_blk [::ord::get_db_block]",
                 "set _fp_dbu [[::ord::get_db_tech] getDbUnitsPerMicron]",
             ])
@@ -3090,7 +3090,7 @@ class Pipeline:
                 "                        set x2 [$sbox xMax]; set y2 [$sbox yMax]",
                 "                        set len_x [expr {$x2 - $x1}]",
                 "                        set len_y [expr {$y2 - $y1}]",
-                '                        if {$lyname eq "met5" && $len_x > $len_y} {',
+                '                        if {$lyname eq "M5" && $len_x > $len_y} {',
                 "                            set ym [expr {($y1 + $y2) / 2}]",
                 "                            if {$r_south_y($net_name) == 0 || $ym < $r_south_y($net_name)} {",
                 "                                set r_south_y($net_name) $ym; set r_south_x1($net_name) $x1; set r_south_x2($net_name) $x2",
@@ -3099,7 +3099,7 @@ class Pipeline:
                 "                                set r_north_y($net_name) $ym; set r_north_x1($net_name) $x1; set r_north_x2($net_name) $x2",
                 "                            }",
                 "                        }",
-                '                        if {$lyname eq "met4" && $len_y > $len_x} {',
+                '                        if {$lyname eq "M4" && $len_y > $len_x} {',
                 "                            set xm [expr {($x1 + $x2) / 2}]",
                 "                            if {$r_west_x($net_name) == 0 || $xm < $r_west_x($net_name)} {",
                 "                                set r_west_x($net_name) $xm; set r_west_y1($net_name) $y1; set r_west_y2($net_name) $y2",
@@ -3147,7 +3147,7 @@ class Pipeline:
                 "",
                 "        # Locate actual core-facing power/ground metal pin geometry inside the IO pad to avoid blind center OBS shorts",
                 "        set xf [$inst getTransform]",
-                "        set tx $pcx; set ty $pcy; set pin_ly \"met3\"",
+                "        set tx $pcx; set ty $pcy; set pin_ly \"M3\"",
                 "        set best_area 0; set best_score -1",
                 "        foreach _pit [$inst getITerms] {",
                 "            set _pn [$_pit getNet]",
@@ -3157,7 +3157,7 @@ class Pipeline:
                 "                    set _gl [$_geo getTechLayer]",
                 "                    if {$_gl eq \"NULL\"} continue",
                 "                    set _gln [$_gl getName]",
-                "                    if {$_gln ne \"met3\" && $_gln ne \"met4\" && $_gln ne \"met5\"} continue",
+                "                    if {$_gln ne \"M3\" && $_gln ne \"M4\" && $_gln ne \"M5\"} continue",
                 "                    set _p1 [odb::new_Point [$_geo xMin] [$_geo yMin]]; set _p2 [odb::new_Point [$_geo xMax] [$_geo yMax]]",
                 "                    $xf apply $_p1; $xf apply $_p2",
                 "                    set _gx1 [expr {min([$_p1 getX], [$_p2 getX])}]; set _gx2 [expr {max([$_p1 getX], [$_p2 getX])}]",
@@ -3184,32 +3184,32 @@ class Pipeline:
                 '        if {$pad_side eq "SOUTH"} {',
                 "            set ring_y $r_south_y($net_name); if {$ring_y == 0} { continue }",
                 '            odb::dbSBox_create $swire $m_vert [expr {$tx - $hw}] [expr {$ty - $_vh}] [expr {$tx + $hw}] [expr {$ring_y + $_vh}] "STRIPE"',
-                '            if {$pin_ly eq "met3" && $via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $tx $ty "STRIPE" }',
-                '            if {$pin_ly eq "met5" && $via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE" }',
+                '            if {$pin_ly eq "M3" && $via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $tx $ty "STRIPE" }',
+                '            if {$pin_ly eq "M5" && $via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE" }',
                 '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ring_y "STRIPE" }',
                 '        } elseif {$pad_side eq "NORTH"} {',
                 "            set ring_y $r_north_y($net_name); if {$ring_y == 0} { continue }",
                 '            odb::dbSBox_create $swire $m_vert [expr {$tx - $hw}] [expr {$ring_y - $_vh}] [expr {$tx + $hw}] [expr {$ty + $_vh}] "STRIPE"',
-                '            if {$pin_ly eq "met3" && $via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $tx $ty "STRIPE" }',
-                '            if {$pin_ly eq "met5" && $via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE" }',
+                '            if {$pin_ly eq "M3" && $via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $tx $ty "STRIPE" }',
+                '            if {$pin_ly eq "M5" && $via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE" }',
                 '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ring_y "STRIPE" }',
                 '        } elseif {$pad_side eq "WEST"} {',
                 "            set ring_x $r_west_x($net_name); if {$ring_x == 0} { continue }",
                 '            odb::dbSBox_create $swire $m_horiz [expr {$tx - $_vh}] [expr {$ty - $hw}] [expr {$ring_x + $_vh}] [expr {$ty + $hw}] "STRIPE"',
-                '            if {$pin_ly eq "met3"} {',
+                '            if {$pin_ly eq "M3"} {',
                 '                if {$via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $tx $ty "STRIPE" }',
                 '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE" }',
-                '            } elseif {$pin_ly eq "met4" && $via4_5 ne "NULL"} {',
+                '            } elseif {$pin_ly eq "M4" && $via4_5 ne "NULL"} {',
                 '                odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE"',
                 '            }',
                 '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $ty "STRIPE" }',
                 '        } elseif {$pad_side eq "EAST"} {',
                 "            set ring_x $r_east_x($net_name); if {$ring_x == 0} { continue }",
                 '            odb::dbSBox_create $swire $m_horiz [expr {$ring_x - $_vh}] [expr {$ty - $hw}] [expr {$tx + $_vh}] [expr {$ty + $hw}] "STRIPE"',
-                '            if {$pin_ly eq "met3"} {',
+                '            if {$pin_ly eq "M3"} {',
                 '                if {$via3_4 ne "NULL"} { odb::dbSBox_create $swire $via3_4 $tx $ty "STRIPE" }',
                 '                if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE" }',
-                '            } elseif {$pin_ly eq "met4" && $via4_5 ne "NULL"} {',
+                '            } elseif {$pin_ly eq "M4" && $via4_5 ne "NULL"} {',
                 '                odb::dbSBox_create $swire $via4_5 $tx $ty "STRIPE"',
                 '            }',
                 '            if {$via4_5 ne "NULL"} { odb::dbSBox_create $swire $via4_5 $ring_x $ty "STRIPE" }',
@@ -5511,8 +5511,8 @@ prep -top {self.project.top_module}
         inst_a: Union[str, Dict[str, Any]],
         inst_b: Union[str, Dict[str, Any]],
         min_channel_gap: float = 35.0,
-        met2_pitch: float = 0.68,
-        met3_pitch: float = 0.68,
+        m2_pitch: float = 0.68,
+        m3_pitch: float = 0.68,
         site_row_height: float = 2.72,
     ) -> Dict[str, Any]:
         """Calculates distance, routing tracks, row alignment, and corridor gap legality."""
@@ -5520,8 +5520,8 @@ prep -top {self.project.top_module}
             inst_a=inst_a,
             inst_b=inst_b,
             min_channel_gap=min_channel_gap,
-            met2_pitch=met2_pitch,
-            met3_pitch=met3_pitch,
+            m2_pitch=m2_pitch,
+            m3_pitch=m3_pitch,
             site_row_height=site_row_height,
         )
 

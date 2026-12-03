@@ -243,7 +243,7 @@ class RegionItem(ResizableRectItem):
         self.multi_boxes = []
         self.halo = (0, 0, 0, 0)
         self.halo_type = "Routing halo"
-        self.tapcell_type = "sky130_fd_sc_hd__tapvpwrvgnd_1"
+        self.tapcell_type = "tap_cell_default"
         self.halo_rect = QGraphicsRectItem(self)
         self.halo_rect.setPen(QPen(QColor("#6c7086"), 1, Qt.PenStyle.DotLine))
         self.halo_rect.setBrush(QBrush(Qt.BrushStyle.NoBrush))
@@ -304,9 +304,9 @@ class RegionItem(ResizableRectItem):
         
         sub_tap = menu.addMenu("Assign Tapcell Type")
         standard_taps = [
-            "sky130_fd_sc_hd__tapvpwrvgnd_1",
-            "sky130_fd_sc_hd__tap_1",
-            "sky130_fd_sc_hd__tap_2"
+            "tap_cell_default",
+            "stdcell_tap_1",
+            "stdcell_tap_2"
         ]
         for tname in standard_taps:
             act_t = sub_tap.addAction(tname)
@@ -516,7 +516,7 @@ class VoltageIslandItem(ResizableRectItem):
         self.elements = elements or []
         self.core_rect = core_rect
         self.locked = False
-        self.tapcell_type = "sky130_fd_sc_hd__tapvpwrvgnd_1"
+        self.tapcell_type = "tap_cell_default"
         self.halo = halo
 
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
@@ -588,9 +588,9 @@ class VoltageIslandItem(ResizableRectItem):
 
         sub_tap = menu.addMenu("Assign Tapcell Type")
         standard_taps = [
-            "sky130_fd_sc_hd__tapvpwrvgnd_1",
-            "sky130_fd_sc_hd__tap_1",
-            "sky130_fd_sc_hd__tap_2"
+            "tap_cell_default",
+            "stdcell_tap_1",
+            "stdcell_tap_2"
         ]
         for tname in standard_taps:
             act_t = sub_tap.addAction(tname)
@@ -1439,7 +1439,7 @@ def is_io_pad_cell(inst_name: str = "", master_name: str = "") -> bool:
     """
     n = (inst_name or "").lower()
     m = (master_name or "").lower()
-    if any(m.startswith(p) for p in ("sky130_fd_io", "sky130_ef_io")):
+    if any(m.startswith(p) for p in ("pdk_io", "pdk_io")):
         return True
     if any(p in m for p in ("_io__", "io_site", "corner_pad", "_pad", "pad_")):
         return True
@@ -1764,7 +1764,7 @@ class InteractiveFloorplannerWidget(QDialog):
 
         # 7. PDN Menu
         self.menu_pdn = self.menu_bar.addMenu("P&DN")
-        self.act_gen_core_ring = self.menu_pdn.addAction("Generate Core Power Ring (met4 / met5)")
+        self.act_gen_core_ring = self.menu_pdn.addAction("Generate Core Power Ring (M4 / M5)")
         self.act_gen_core_ring.triggered.connect(self.generate_core_power_ring)
         
         self.act_add_pad_bridges = self.menu_pdn.addAction("Route Targeted Pad Trunk Bridges")
@@ -2027,10 +2027,10 @@ class InteractiveFloorplannerWidget(QDialog):
                 "ring_width": self.sp_ring_width.value() if hasattr(self, "sp_ring_width") else 5.0,
                 "ring_spacing": self.sp_ring_spacing.value() if hasattr(self, "sp_ring_spacing") else 2.0,
                 "ring_offset": self.sp_ring_offset.value() if hasattr(self, "sp_ring_offset") else 5.0,
-                "ring_h_layer": self.cmb_ring_h_layer.currentText() if hasattr(self, "cmb_ring_h_layer") else "met5",
-                "ring_v_layer": self.cmb_ring_v_layer.currentText() if hasattr(self, "cmb_ring_v_layer") else "met4",
+                "ring_h_layer": self.cmb_ring_h_layer.currentText() if hasattr(self, "cmb_ring_h_layer") else "M5",
+                "ring_v_layer": self.cmb_ring_v_layer.currentText() if hasattr(self, "cmb_ring_v_layer") else "M4",
                 "enable_trunks": self.chk_enable_trunks.isChecked() if hasattr(self, "chk_enable_trunks") else True,
-                "trunk_layer": self.cmb_trunk_layer.currentText() if hasattr(self, "cmb_trunk_layer") else "met4",
+                "trunk_layer": self.cmb_trunk_layer.currentText() if hasattr(self, "cmb_trunk_layer") else "M4",
                 "trunk_width": self.sp_trunk_width.value() if hasattr(self, "sp_trunk_width") else 3.2,
                 "targeted_bridges": self.chk_targeted_bridges.isChecked() if hasattr(self, "chk_targeted_bridges") else True,
             },
@@ -2070,7 +2070,7 @@ class InteractiveFloorplannerWidget(QDialog):
                     "domain_name": it.domain_name, "voltage": it.voltage,
                     "domain_type": d_type,
                     "elements": it.elements,
-                    "tapcell_type": getattr(it, "tapcell_type", "sky130_fd_sc_hd__tapvpwrvgnd_1"),
+                    "tapcell_type": getattr(it, "tapcell_type", "tap_cell_default"),
                     "halo": getattr(it, "halo", (15.0, 15.0, 15.0, 15.0)),
                     "x": it.rect().x() + it.pos().x(), "y": it.rect().y() + it.pos().y(),
                     "w": it.rect().width(), "h": it.rect().height(),
@@ -2804,9 +2804,9 @@ class InteractiveFloorplannerWidget(QDialog):
         
         self.cmb_default_tapcell = QComboBox()
         self.cmb_default_tapcell.addItems([
-            "sky130_fd_sc_hd__tapvpwrvgnd_1",
-            "sky130_fd_sc_hd__tap_1",
-            "sky130_fd_sc_hd__tap_2"
+            "tap_cell_default",
+            "stdcell_tap_1",
+            "stdcell_tap_2"
         ])
         
         fl_tap.addRow("Tapcell Distance (µm):", self.sp_tap_distance)
@@ -4404,7 +4404,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self.pins_data[vdd_name] = {
             "edge": ed,
             "dir": "power",
-            "pad_cell": "sky130_fd_io__top_power_lvc_wpad",
+            "pad_cell": "io_pad_top_power_lvc_wpad",
             "domain": "PD_TOP",
             "_is_supply": True,
             "tier": "Outer (Ring 1)"
@@ -4412,7 +4412,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self.pins_data[vss_name] = {
             "edge": ed,
             "dir": "ground",
-            "pad_cell": "sky130_fd_io__top_ground_lvc_wpad",
+            "pad_cell": "io_pad_top_ground_lvc_wpad",
             "domain": "PD_TOP",
             "_is_supply": True,
             "tier": "Outer (Ring 1)"
@@ -4440,7 +4440,7 @@ class InteractiveFloorplannerWidget(QDialog):
                     self.pins_data[pad_name] = {
                         "edge": "left",
                         "dir": "power",
-                        "pad_cell": "sky130_fd_io__top_power_lvc_wpad",
+                        "pad_cell": "io_pad_top_power_lvc_wpad",
                         "domain": pd.name,
                         "_is_supply": True,
                         "tier": "Outer (Ring 1)"
@@ -4496,7 +4496,7 @@ class InteractiveFloorplannerWidget(QDialog):
                         if pad_net not in self.pins_data:
                             self.pins_data[pad_net] = {
                                 "edge": "left", "dir": "power",
-                                "pad_cell": "sky130_fd_io__top_power_lvc_wpad",
+                                "pad_cell": "io_pad_top_power_lvc_wpad",
                                 "domain": domain_obj.name, "_is_supply": True,
                                 "tier": "Outer (Ring 1)"
                             }
@@ -4554,9 +4554,9 @@ class InteractiveFloorplannerWidget(QDialog):
             return
         self.table_domain_tapcells.setRowCount(0)
         standard_taps = [
-            "sky130_fd_sc_hd__tapvpwrvgnd_1",
-            "sky130_fd_sc_hd__tap_1",
-            "sky130_fd_sc_hd__tap_2"
+            "tap_cell_default",
+            "stdcell_tap_1",
+            "stdcell_tap_2"
         ]
         domains_list = list(self.pdm.domains.values()) if hasattr(self, 'pdm') else []
         for pd in domains_list:
@@ -4615,13 +4615,13 @@ class InteractiveFloorplannerWidget(QDialog):
             self.table_pads.setCellWidget(r, 4, cmb_dom)
 
     def generate_core_power_ring(self):
-        QMessageBox.information(self, "Core Power Ring", "Configured met4 (horizontal) and met5 (vertical) dual core power rings around the core boundary.")
+        QMessageBox.information(self, "Core Power Ring", "Configured M4 (horizontal) and M5 (vertical) dual core power rings around the core boundary.")
 
     def route_pad_trunk_bridges(self):
         QMessageBox.information(self, "Targeted Pad Bridges", "Targeted trunk bridges connected solely from core power rings to P_CORE/G_CORE pad terminals.")
 
     def configure_dual_followpins(self):
-        QMessageBox.information(self, "Dual-Rail Followpins", "Configured met1 followpins: VPWR for always-on standard cells, VPWRG for gated standard cells.")
+        QMessageBox.information(self, "Dual-Rail Followpins", "Configured M1 followpins: VPWR for always-on standard cells, VPWRG for gated standard cells.")
 
     def run_psm_analysis(self):
         if self.parent() and hasattr(self.parent(), "run_psm_integrity_check"):
@@ -5211,7 +5211,7 @@ class InteractiveFloorplannerWidget(QDialog):
                     'domain_name': it.domain_name,
                     'voltage': it.voltage,
                     'elements': it.elements,
-                    'tapcell_type': getattr(it, 'tapcell_type', 'sky130_fd_sc_hd__tapvpwrvgnd_1'),
+                    'tapcell_type': getattr(it, 'tapcell_type', 'tap_cell_default'),
                     'halo': getattr(it, 'halo', (15.0, 15.0, 15.0, 15.0)),
                     'x': it.rect().x() + it.pos().x() + shift_dx,
                     'y': it.rect().y() + it.pos().y() + shift_dy,
@@ -5515,7 +5515,7 @@ class InteractiveFloorplannerWidget(QDialog):
                 vi['domain_name'], vi['voltage'], vi['elements'],
                 core_rect=self.core_rect, halo=vi.get('halo', (15.0, 15.0, 15.0, 15.0)), parent=None
             )
-            v_item.set_tapcell_type(vi.get('tapcell_type', 'sky130_fd_sc_hd__tapvpwrvgnd_1'))
+            v_item.set_tapcell_type(vi.get('tapcell_type', 'tap_cell_default'))
             self.scene.addItem(v_item)
 
             if hasattr(self, "power_domains"):
@@ -7325,18 +7325,18 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "foreach _lib [$_db getLibs] { if {[$_lib findSite \"IO_CSITE\"] != \"NULL\"} { set _has_csite 1; break } }\n"
             tcl += "if {!$_has_csite} { make_fake_io_site -name IO_CSITE -width 200 -height 204 }\n"
             tcl += "catch { make_io_sites -horizontal_site IO_SITE -vertical_site IO_SITE -corner_site IO_CSITE -offset 10 -rotation_horizontal R180 -rotation_vertical R180 -rotation_corner R180 }\n"
-            tcl += "catch { place_corners sky130_ef_io__corner_pad }\n\n"
+            tcl += "catch { place_corners io_pad_corner_pad }\n\n"
 
             def _pad_master(data):
                 if isinstance(data, dict) and data.get("pad_cell"):
                     return data["pad_cell"]
                 direction = data.get("dir", "input") if isinstance(data, dict) else str(data)
                 if direction in ("power",):
-                    return "sky130_fd_io__top_power_lvc_wpad"
+                    return "io_pad_top_power_lvc_wpad"
                 elif direction in ("ground",):
-                    return "sky130_fd_io__top_ground_lvc_wpad"
+                    return "io_pad_top_ground_lvc_wpad"
                 else:
-                    return "sky130_fd_io__top_gpiov2"
+                    return "io_pad_top_gpiov2"
 
             is_staggered = getattr(self, "pad_strategy", "single") == "staggered"
             dw = die_w
@@ -7384,10 +7384,10 @@ class InteractiveFloorplannerWidget(QDialog):
                         inst_name = safe if safe.startswith("pad_") else f"pad_{safe}"
                         tcl += f"catch {{ place_pad -master {master} -row {row_sub} -location {loc:.3f} {inst_name} }}\n"
 
-                        if edge == "bottom": ploc = f"{loc + 40.0:.3f} {inset_dist:.3f}"; player = "met2"
-                        elif edge == "top": ploc = f"{loc + 40.0:.3f} {dh - inset_dist:.3f}"; player = "met2"
-                        elif edge == "left": ploc = f"{inset_dist:.3f} {loc + 40.0:.3f}"; player = "met3"
-                        else: ploc = f"{dw - inset_dist:.3f} {loc + 40.0:.3f}"; player = "met3"
+                        if edge == "bottom": ploc = f"{loc + 40.0:.3f} {inset_dist:.3f}"; player = "M2"
+                        elif edge == "top": ploc = f"{loc + 40.0:.3f} {dh - inset_dist:.3f}"; player = "M2"
+                        elif edge == "left": ploc = f"{inset_dist:.3f} {loc + 40.0:.3f}"; player = "M3"
+                        else: ploc = f"{dw - inset_dist:.3f} {loc + 40.0:.3f}"; player = "M3"
 
                         if not pdata.get("_is_supply", False):
                             tcl += f"catch {{ place_pin -pin_name \"{pname}\" -layer {player} -location {{{ploc}}} }}\n"
@@ -7443,10 +7443,10 @@ class InteractiveFloorplannerWidget(QDialog):
                         inst_name = safe_name if safe_name.startswith("pad_") else f"pad_{safe_name}"
                         tcl += f"catch {{ place_pad -master {master} -row {base_name} -location {loc:.3f} {inst_name} }}\n"
 
-                        if edge == "bottom": pin_x = loc + 40.000; pin_y = 210.000; player = "met2"
-                        elif edge == "top": pin_x = loc + 40.000; pin_y = dh - 210.000; player = "met2"
-                        elif edge == "left": pin_x = 210.000; pin_y = loc + 40.000; player = "met3"
-                        else: pin_x = dw - 210.000; pin_y = loc + 40.000; player = "met3"
+                        if edge == "bottom": pin_x = loc + 40.000; pin_y = 210.000; player = "M2"
+                        elif edge == "top": pin_x = loc + 40.000; pin_y = dh - 210.000; player = "M2"
+                        elif edge == "left": pin_x = 210.000; pin_y = loc + 40.000; player = "M3"
+                        else: pin_x = dw - 210.000; pin_y = loc + 40.000; player = "M3"
                         ploc = f"{pin_x:.3f} {pin_y:.3f}"
                         if not data.get("_is_supply", False):
                             tcl += f"catch {{ place_pin -pin_name \"{name}\" -layer {player} -location {{{ploc}}} }}\n"
@@ -7463,13 +7463,13 @@ class InteractiveFloorplannerWidget(QDialog):
                             tcl += f"catch {{ connect_pin $_pnet \"{inst_name}/PAD\" }}\n"
 
             tcl += "\n# --- Pad Ring Fillers and Abutment ---\n"
-            tcl += "set pad_fill {sky130_ef_io__com_bus_slice_20um sky130_ef_io__com_bus_slice_10um sky130_ef_io__com_bus_slice_5um sky130_ef_io__com_bus_slice_1um}\n"
+            tcl += "set pad_fill {io_pad_com_bus_slice_20um io_pad_com_bus_slice_10um io_pad_com_bus_slice_5um io_pad_com_bus_slice_1um}\n"
             tcl += "foreach row {IO_NORTH IO_SOUTH IO_WEST IO_EAST} {\n"
             tcl += "    catch { place_io_fill -row $row {*}$pad_fill }\n"
             tcl += "}\n"
             tcl += "catch { connect_by_abutment }\n"
             tcl += "\n# Ensure any internal logic ports (e.g. UPF sleep control nets) are placed\n"
-            tcl += "catch { place_pins -random -hor_layers met3 -ver_layers met2 }\n"
+            tcl += "catch { place_pins -random -hor_layers M3 -ver_layers M2 }\n"
         else:
             tcl += "\n# === MACRO PERIPHERAL PORT PLACEMENT (Pure WYSIWYG) ===\n"
             tcl += "make_tracks\n"
@@ -7482,7 +7482,7 @@ class InteractiveFloorplannerWidget(QDialog):
                     continue
                 px = snap_to_grid(data.get("x", 0.0))
                 py = snap_to_grid(data.get("y", 0.0))
-                layer = "met3" if edge in ("bottom", "top") else "met4"
+                layer = "M3" if edge in ("bottom", "top") else "M4"
                 try:
                     if name in self.pin_items and hasattr(self.pin_items[name], "layer"):
                         layer = self.pin_items[name].layer
@@ -7492,7 +7492,7 @@ class InteractiveFloorplannerWidget(QDialog):
 
         # === TAPCELL INSERTION RULES PER POWER DOMAIN ===
         tap_dist = self.sp_tap_distance.value() if hasattr(self, 'sp_tap_distance') else 14.0
-        default_tap = self.cmb_default_tapcell.currentText() if hasattr(self, 'cmb_default_tapcell') else "sky130_fd_sc_hd__tapvpwrvgnd_1"
+        default_tap = self.cmb_default_tapcell.currentText() if hasattr(self, 'cmb_default_tapcell') else "tap_cell_default"
         tcl += f"\n# === TAPCELL INSERTION ===\n"
         tcl += "set _blk [ord::get_db_block]\n"
         tcl += "set _seen_rows [dict create]\n"
@@ -7580,12 +7580,12 @@ class InteractiveFloorplannerWidget(QDialog):
         # === POWER DISTRIBUTION NETWORK (PDN) SYNTHESIS ===
         tcl += "\n# === POWER DISTRIBUTION NETWORK (PDN) ===\n"
         tcl += "set _tech [::ord::get_db_tech]\n"
-        tcl += "if {[$_tech findLayer \"met1\"] ne \"NULL\"} {\n"
-        tcl += "    set _pdn_bot \"met1\"\n"
-        tcl += "    set _pdn_top \"met4\"\n"
+        tcl += "if {[$_tech findLayer \"M1\"] ne \"NULL\"} {\n"
+        tcl += "    set _pdn_bot \"M1\"\n"
+        tcl += "    set _pdn_top \"M4\"\n"
         tcl += "} else {\n"
-        tcl += "    set _pdn_bot \"Metal1\"\n"
-        tcl += "    set _pdn_top \"Metal4\"\n"
+        tcl += "    set _pdn_bot \"M1\"\n"
+        tcl += "    set _pdn_top \"M4\"\n"
         tcl += "}\n\n"
 
         # Dedicated power/ground pad explicit bindings prior to PDN generation
@@ -7664,12 +7664,12 @@ class InteractiveFloorplannerWidget(QDialog):
         ring_w = self.sp_ring_width.value() if hasattr(self, 'sp_ring_width') else 5.0
         ring_s = self.sp_ring_spacing.value() if hasattr(self, 'sp_ring_spacing') else 2.0
         ring_off = self.sp_ring_offset.value() if hasattr(self, 'sp_ring_offset') else 5.0
-        ring_h_layer = self.cmb_ring_h_layer.currentText() if hasattr(self, 'cmb_ring_h_layer') else "met5"
-        ring_v_layer = self.cmb_ring_v_layer.currentText() if hasattr(self, 'cmb_ring_v_layer') else "met4"
+        ring_h_layer = self.cmb_ring_h_layer.currentText() if hasattr(self, 'cmb_ring_h_layer') else "M5"
+        ring_v_layer = self.cmb_ring_v_layer.currentText() if hasattr(self, 'cmb_ring_v_layer') else "M4"
 
         # Pad Trunk Bridge options from GUI
         enable_trunks = self.chk_enable_trunks.isChecked() if hasattr(self, 'chk_enable_trunks') else True
-        trunk_layer = self.cmb_trunk_layer.currentText() if hasattr(self, 'cmb_trunk_layer') else "met4"
+        trunk_layer = self.cmb_trunk_layer.currentText() if hasattr(self, 'cmb_trunk_layer') else "M4"
         trunk_width = self.sp_trunk_width.value() if hasattr(self, 'sp_trunk_width') else 3.2
         trunk_width_dbu = int(round(trunk_width * 1000))
 
@@ -7677,9 +7677,9 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += f"# Core Peripheral Power Ring\n"
             tcl += f"catch {{ add_pdn_ring -grid {{grid_top}} -layers \"{ring_v_layer} {ring_h_layer}\" -widths {{{ring_w} {ring_w}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}} }}\n"
 
-        tcl += "# Standard cell followpin rails on met1\n"
+        tcl += "# Standard cell followpin rails on M1\n"
         tcl += "catch { add_pdn_stripe -grid {grid_top} -layer $_pdn_bot -width {0.48} -followpins }\n"
-        tcl += "# Power distribution grid stripes on met4\n"
+        tcl += "# Power distribution grid stripes on M4\n"
         stripe_ext = "-extend_to_boundary" if (is_pad_mode and not enable_ring) else "-extend_to_core_ring"
         tcl += f"catch {{ add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} {stripe_ext} }}\n"
         tcl += "catch { add_pdn_connect -grid {grid_top} -layers \"$_pdn_bot $_pdn_top\" }\n"
@@ -7712,10 +7712,10 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "proc _build_pad_trunks {trunk_layer_name trunk_width_dbu} {\n"
             tcl += "    set blk [::ord::get_db_block]\n"
             tcl += "    set tech [::ord::get_db_tech]\n"
-            tcl += "    set m_vert [$tech findLayer \"met4\"]\n"
-            tcl += "    set m_horiz [$tech findLayer \"met5\"]\n"
-            tcl += "    set via3_4 [$tech findVia \"M3M4_PR\"]\n"
-            tcl += "    set via4_5 [$tech findVia \"M4M5_PR\"]\n"
+            tcl += "    set m_vert [$tech findLayer \"M4\"]\n"
+            tcl += "    set m_horiz [$tech findLayer \"M5\"]\n"
+            tcl += "    set via3_4 [$tech findVia \"VIA_3_4_PR\"]\n"
+            tcl += "    set via4_5 [$tech findVia \"VIA_4_5_PR\"]\n"
             tcl += "    if {$m_vert eq \"NULL\" || $m_horiz eq \"NULL\"} { return }\n"
             tcl += "\n"
             tcl += "    set die [$blk getDieArea]\n"
@@ -7759,8 +7759,8 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "                        set x2 [$sbox xMax]; set y2 [$sbox yMax]\n"
             tcl += "                        set len_x [expr {$x2 - $x1}]\n"
             tcl += "                        set len_y [expr {$y2 - $y1}]\n"
-            tcl += "                        # Horizontal ring legs on met5\n"
-            tcl += "                        if {$lyname eq \"met5\" && $len_x > $len_y} {\n"
+            tcl += "                        # Horizontal ring legs on M5\n"
+            tcl += "                        if {$lyname eq \"M5\" && $len_x > $len_y} {\n"
             tcl += "                            set ym [expr {($y1 + $y2) / 2}]\n"
             tcl += "                            if {$r_south_y($net_name) == 0 || $ym < $r_south_y($net_name)} {\n"
             tcl += "                                set r_south_y($net_name) $ym\n"
@@ -7773,8 +7773,8 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "                                set r_north_x2($net_name) $x2\n"
             tcl += "                            }\n"
             tcl += "                        }\n"
-            tcl += "                        # Vertical ring legs on met4\n"
-            tcl += "                        if {$lyname eq \"met4\" && $len_y > $len_x} {\n"
+            tcl += "                        # Vertical ring legs on M4\n"
+            tcl += "                        if {$lyname eq \"M4\" && $len_y > $len_x} {\n"
             tcl += "                            set xm [expr {($x1 + $x2) / 2}]\n"
             tcl += "                            if {$r_west_x($net_name) == 0 || $xm < $r_west_x($net_name)} {\n"
             tcl += "                                set r_west_x($net_name) $xm\n"
@@ -7842,11 +7842,11 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "            set ring_x1 $r_south_x1($net_name)\n"
             tcl += "            set ring_x2 $r_south_x2($net_name)\n"
             tcl += "            if {$ring_y == 0} { continue }\n"
-            tcl += "            # 1. Vertical met4 trunk northwards to ring Y\n"
+            tcl += "            # 1. Vertical M4 trunk northwards to ring Y\n"
             tcl += "            catch { odb::dbSBox_create $swire $m_vert [expr {$pcx - $hw}] $py2 [expr {$pcx + $hw}] $ring_y \"STRIPE\" }\n"
             tcl += "            if {$via3_4 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via3_4 $pcx $py2 \"STRIPE\" } }\n"
             tcl += "            if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $pcx $ring_y \"STRIPE\" } }\n"
-            tcl += "            # 2. Horizontal met5 bend if outside [ring_x1, ring_x2]\n"
+            tcl += "            # 2. Horizontal M5 bend if outside [ring_x1, ring_x2]\n"
             tcl += "            if {$pcx > $ring_x2} {\n"
             tcl += "                catch { odb::dbSBox_create $swire $m_horiz [expr {$ring_x2 - $hw}] [expr {$ring_y - $hw}] [expr {$pcx + $hw}] [expr {$ring_y + $hw}] \"STRIPE\" }\n"
             tcl += "                if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $ring_x2 $ring_y \"STRIPE\" } }\n"
@@ -7859,11 +7859,11 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "            set ring_x1 $r_north_x1($net_name)\n"
             tcl += "            set ring_x2 $r_north_x2($net_name)\n"
             tcl += "            if {$ring_y == 0} { continue }\n"
-            tcl += "            # 1. Vertical met4 trunk southwards to ring Y\n"
+            tcl += "            # 1. Vertical M4 trunk southwards to ring Y\n"
             tcl += "            catch { odb::dbSBox_create $swire $m_vert [expr {$pcx - $hw}] $ring_y [expr {$pcx + $hw}] $py1 \"STRIPE\" }\n"
             tcl += "            if {$via3_4 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via3_4 $pcx $py1 \"STRIPE\" } }\n"
             tcl += "            if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $pcx $ring_y \"STRIPE\" } }\n"
-            tcl += "            # 2. Horizontal met5 bend if outside ring span\n"
+            tcl += "            # 2. Horizontal M5 bend if outside ring span\n"
             tcl += "            if {$pcx > $ring_x2} {\n"
             tcl += "                catch { odb::dbSBox_create $swire $m_horiz [expr {$ring_x2 - $hw}] [expr {$ring_y - $hw}] [expr {$pcx + $hw}] [expr {$ring_y + $hw}] \"STRIPE\" }\n"
             tcl += "                if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $ring_x2 $ring_y \"STRIPE\" } }\n"
@@ -7879,10 +7879,10 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "            # 1. Via transitions at pad inner prong\n"
             tcl += "            if {$via3_4 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via3_4 $px2 $pcy \"STRIPE\" } }\n"
             tcl += "            if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $px2 $pcy \"STRIPE\" } }\n"
-            tcl += "            # 2. Horizontal met5 trunk eastwards to West ring X\n"
+            tcl += "            # 2. Horizontal M5 trunk eastwards to West ring X\n"
             tcl += "            catch { odb::dbSBox_create $swire $m_horiz $px2 [expr {$pcy - $hw}] $ring_x [expr {$pcy + $hw}] \"STRIPE\" }\n"
             tcl += "            if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $ring_x $pcy \"STRIPE\" } }\n"
-            tcl += "            # 3. Vertical met4 bend along West ring edge if outside [ring_y1, ring_y2]\n"
+            tcl += "            # 3. Vertical M4 bend along West ring edge if outside [ring_y1, ring_y2]\n"
             tcl += "            if {$pcy > $ring_y2} {\n"
             tcl += "                catch { odb::dbSBox_create $swire $m_vert [expr {$ring_x - $hw}] $ring_y2 [expr {$ring_x + $hw}] [expr {$pcy + $hw}] \"STRIPE\" }\n"
             tcl += "                if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $ring_x $ring_y2 \"STRIPE\" } }\n"
@@ -7898,10 +7898,10 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "            # 1. Via transitions at pad inner prong\n"
             tcl += "            if {$via3_4 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via3_4 $px1 $pcy \"STRIPE\" } }\n"
             tcl += "            if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $px1 $pcy \"STRIPE\" } }\n"
-            tcl += "            # 2. Horizontal met5 trunk westwards to East ring X\n"
+            tcl += "            # 2. Horizontal M5 trunk westwards to East ring X\n"
             tcl += "            catch { odb::dbSBox_create $swire $m_horiz $ring_x [expr {$pcy - $hw}] $px1 [expr {$pcy + $hw}] \"STRIPE\" }\n"
             tcl += "            if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $ring_x $pcy \"STRIPE\" } }\n"
-            tcl += "            # 3. Vertical met4 bend along East ring edge if outside [ring_y1, ring_y2]\n"
+            tcl += "            # 3. Vertical M4 bend along East ring edge if outside [ring_y1, ring_y2]\n"
             tcl += "            if {$pcy > $ring_y2} {\n"
             tcl += "                catch { odb::dbSBox_create $swire $m_vert [expr {$ring_x - $hw}] $ring_y2 [expr {$ring_x + $hw}] [expr {$pcy + $hw}] \"STRIPE\" }\n"
             tcl += "                if {$via4_5 ne \"NULL\"} { catch { odb::dbSBox_create $swire $via4_5 $ring_x $ring_y2 \"STRIPE\" } }\n"
@@ -8045,16 +8045,16 @@ def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, re
         da = st.get("die_area") or [0.0, 0.0, 1400.0, 1400.0]
         ca = st.get("core_area") or [20.0, 20.0, 1380.0, 1380.0]
         site_name = st.get("site") or "unithd"
-        pdk_top = st.get("pdn_top_layer", "met4")
-        pdk_bot = st.get("pdn_bot_layer", "met1")
+        pdk_top = st.get("pdn_top_layer", "M4")
+        pdk_bot = st.get("pdn_bot_layer", "M1")
         pdomains = st.get("power_domains") or []
         pdn_cfg = st.get("pdn_config") or {}
         enable_ring = pdn_cfg.get("enable_ring", True) if pdn_cfg.get("enable_ring") is not None else True
         ring_w = pdn_cfg.get("ring_width") or 5.0
         ring_s = pdn_cfg.get("ring_spacing") or 2.0
         ring_off = pdn_cfg.get("ring_offset") or 5.0
-        ring_h = pdn_cfg.get("ring_h_layer") or "met5"
-        ring_v = pdn_cfg.get("ring_v_layer") or "met4"
+        ring_h = pdn_cfg.get("ring_h_layer") or "M5"
+        ring_v = pdn_cfg.get("ring_v_layer") or "M4"
         lines = [
             "# ===================================================================",
             "# SILIS AUTO-SYNTHESIZED UNIFIED FLOORPLAN (FPS ARCHITECTURE)",
