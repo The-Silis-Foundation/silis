@@ -1253,7 +1253,7 @@ class Pipeline:
         _pad_pin_v = ic_cfg.get("pad_pin_ver_layer", "M3")
         lines = [
             "# === FULL-CHIP I/O PAD RING GENERATION ===",
-            "make_tracks",
+            "catch { make_tracks }",
             "proc _resolve_pin_net {pname} {",
             "    set blk [ord::get_db_block]",
             "    set bterm [$blk findBTerm $pname]",
@@ -2593,7 +2593,7 @@ class Pipeline:
             if is_gf180:
                 lines.extend([
                     "# === 5. FULL-CHIP I/O PAD RING GENERATION (GF180MCU) ===",
-                    "make_tracks",
+                    "catch { make_tracks }",
                     "proc _resolve_pin_net {pname} {",
                     "    set blk [ord::get_db_block]",
                     "    set bterm [$blk findBTerm $pname]",
@@ -2670,7 +2670,7 @@ class Pipeline:
             min_dist = io_spec.get("min_distance", 0.5)
             lines.extend([
                 "# === 5. BLOCK PIN PLACEMENT ===",
-                "make_tracks",
+                "catch { make_tracks }",
                 f'place_pins -hor_layers "{hor_lyr}" -ver_layers "{ver_lyr}" -corner_avoidance {corn_avoid} -min_distance {min_dist}',
                 "",
             ])

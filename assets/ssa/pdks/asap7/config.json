@@ -8,17 +8,20 @@
   "display_name": "ASAP7 Predictive FinFET (7nm)",
   "node_nm": 7,
   "license": "BSD-3-Clause",
-  "nominal_voltage": 1.8,
-  "default_clock_period_ns": 10.0,
-  "default_version": "asap7_local",
+  "nominal_voltage": 0.7,
+  "time_unit": "ps",
+  "default_clock_period": 1000.0,
+  "default_clock_period_ns": 1.0,
+  "default_version": "orfs_6326b8e7",
   "versions": {
-    "asap7_local": {
+    "orfs_6326b8e7": {
       "date": "2026-12-03",
       "method": "git_sparse",
       "family": "asap7",
       "variant": "asap7",
-      "commit": "asap7_local",
-      "notes": "Pinned asap7 release"
+      "repo": "https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts.git",
+      "commit": "6326b8e7a5b6ca249524c9b56c78048abc9f9d30",
+      "notes": "Pinned OpenROAD-flow-scripts asap7 release"
     }
   },
   "tool_support": {
@@ -29,13 +32,13 @@
     "netgen": false
   },
   "paths": {
-    "tech_lef": "${PDK_ROOT}/lef/asap7_tech.tlef",
-    "std_cell_lef": "${PDK_ROOT}/lef/asap7_cells.lef",
+    "tech_lef": "${PDK_ROOT}/lef/asap7_tech_1x_201209.lef",
+    "std_cell_lef": "${PDK_ROOT}/lef/asap7sc7p5t_28_R_1x_220121a.lef",
     "extra_lefs": []
   },
   "corners": {
     "tt_025C_0v70": {
-      "lib": "${PDK_ROOT}/lib/asap7_tt.lib",
+      "lib": "${PDK_ROOT}/lib/asap7sc7p5t_RVT_TT_merged.lib",
       "role": "tt",
       "temp_c": 25,
       "volt_v": 0.7
@@ -122,8 +125,9 @@
   },
   "verify": {
     "required_files": [
-      "${PDK_ROOT}/lef/asap7_tech.tlef",
-      "${PDK_ROOT}/lef/asap7_cells.lef"
+      "${PDK_ROOT}/lef/asap7_tech_1x_201209.lef",
+      "${PDK_ROOT}/lef/asap7sc7p5t_28_R_1x_220121a.lef",
+      "${PDK_ROOT}/lib/asap7sc7p5t_RVT_TT_merged.lib"
     ],
     "expected_dbu": 1000,
     "expected_site": "",

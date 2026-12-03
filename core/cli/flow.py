@@ -191,8 +191,11 @@ class HeadlessASICRunner:
         pdk_name = self.config.get("pdk", "sky130")
         candidates = [p for p in self.ide.pdk_mgr.configs if pdk_name in p["name"].lower() or pdk_name in p.get("family", "").lower()]
         candidates_with_gds = [p for p in candidates if p.get("gds") and p.get("tech")]
+        candidates_with_lib = [p for p in candidates if p.get("lib") and p.get("lef")]
         if candidates_with_gds:
             selected_pdk = candidates_with_gds[0]
+        elif candidates_with_lib:
+            selected_pdk = candidates_with_lib[0]
         elif candidates:
             selected_pdk = candidates[0]
         elif self.ide.pdk_mgr.configs and pdk_name.lower() in ("sky130", "sky130a", "sky130b", "default", ""):

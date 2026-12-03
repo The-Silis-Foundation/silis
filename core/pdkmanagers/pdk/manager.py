@@ -625,7 +625,7 @@ class SSAForge:
         cell = SSAForge.get(pdk_name, "tap_cell", lib_path)
         dist = SSAForge.get(pdk_name, "tap_dist", lib_path)
         if not cell: return "# [SSA ERROR] No TAP cell defined in aliases"
-        return f"tapcell -distance {dist} -tapcell_master {cell}; make_tracks"
+        return f"tapcell -distance {dist} -tapcell_master {cell}; catch {{ make_tracks }}"
 
     @staticmethod
     def get_cts_cmd(pdk_name, lib_path=None):
@@ -917,6 +917,7 @@ class PDKManager:
         tlef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*.tlef"))
         tlef_candidates += glob.glob(os.path.join(pdk_path, "*.tlef"))
         tlef_candidates += glob.glob(os.path.join(pdk_path, "*tech*.lef"))
+        tlef_candidates += glob.glob(os.path.join(pdk_path, "lef", "*tech*.lef"))
         tlef_candidates += glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*tech*.lef"))
         tlef_candidates.sort(key=lambda x: (
             0 if ("nom" in x and "rram" not in x) else
@@ -931,13 +932,14 @@ class PDKManager:
         if not lef_candidates:
             lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "lef", "*.lef"))
         if not lef_candidates:
-            lef_candidates = glob.glob(os.path.join(pdk_path, "*.lef"))
+            lef_candidates = glob.glob(os.path.join(pdk_path, "lef", "*.lef"))
+        lef_candidates += glob.glob(os.path.join(pdk_path, "*.lef"))
 
         lef_candidates = [l for l in lef_candidates if not l.endswith(".tlef") and "tech" not in os.path.basename(l).lower()]
         lef_candidates.sort(key=lambda x: (
-            0 if ("stdcell_lib.lef" in x or "sc_mcu" in x) and "ef_" not in x and "pr" not in x else
-            1 if "fd_sc" in x and "ef_" not in x and "pr" not in x else
-            2 if "sc" in x and "pr" not in x else 3
+            0 if ("stdcell_lib.lef" in os.path.basename(x) or "_fd_sc_" in os.path.basename(x)) and "power_switch" not in x and "ef_" not in x and "pr" not in x else
+            1 if ("_R_1x_" in os.path.basename(x)) and "power_switch" not in x and "ef_" not in x and "pr" not in x else
+            2 if "sc" in x and "pr" not in x and "power_switch" not in x else 3
         ))
         lef = [lef_candidates[0]] if lef_candidates else []
 
@@ -964,6 +966,8 @@ class PDKManager:
             if not libs:
                 libs = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "lib", "*.lib"))
         if not libs:
+            libs = glob.glob(os.path.join(pdk_path, "lib", "*merged*.lib")) or glob.glob(os.path.join(pdk_path, "lib", "*.lib"))
+        if not libs:
             libs = glob.glob(os.path.join(pdk_path, "*.lib"))
 
         if not libs or not lef:
@@ -980,7 +984,7 @@ class PDKManager:
                 corners[bn] = l
 
         default_lib = ""
-        for k in ["tt_025C_1v80", "tt_025C_5v00", "tt_100C_1v80", "tt_100C_5v00"]:
+        for k in ["tt_025C_1v80", "tt_025C_5v00", "tt_100C_1v80", "tt_100C_5v00", "asap7sc7p5t_RVT_TT_merged"]:
             if k in corners:
                 default_lib = corners[k]
                 break
@@ -1018,7 +1022,7 @@ class PDKManager:
                     if item == "volare" or item == "pdk_master.json": continue
                     item_path = os.path.join(pdk_root, item)
                     if os.path.isdir(item_path):
-                        if item.startswith("sky130") or item.startswith("gf180"):
+                        if item.startswith("sky130") or item.startswith("gf180") or item == "asap7":
                             cfg = self._discover_pdk_path(item_path, f"Bundled_{item}")
                             if cfg:
                                 self.update_config(cfg)
