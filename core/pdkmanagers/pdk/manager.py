@@ -325,18 +325,32 @@ class SSAForge:
 
     @classmethod
     def _get_raw_alias_dict(cls, pdk_name: Optional[str] = None) -> dict:
-        if not hasattr(cls, "_RAW_ALIASES_CACHE"):
-            import json
-            _p = os.path.join(os.path.dirname(__file__), "pdk_aliases.json")
-            try:
-                cls._RAW_ALIASES_CACHE = json.load(open(_p))
-            except Exception:
-                cls._RAW_ALIASES_CACHE = {}
-        family = cls.resolve_pdk_key(pdk_name)
-        raw = cls._RAW_ALIASES_CACHE.get(family)
-        if not raw and pdk_name:
-            raw = cls._RAW_ALIASES_CACHE.get(str(pdk_name).lower())
-        return raw if isinstance(raw, dict) else {}
+        import json
+        from pathlib import Path
+        _canon_map = {
+            "sky130": "sky130A", "sky130a": "sky130A", "bundled_sky130": "sky130A", "bundled_sky130a": "sky130A", "stdcell_lib": "sky130A",
+            "sky130b": "sky130B", "bundled_sky130b": "sky130B",
+            "gf180mcu": "gf180mcuD", "gf180mcud": "gf180mcuD", "gf180": "gf180mcuD",
+            "asap7": "asap7", "asap_7nm": "asap7", "asap7sc7p5t": "asap7",
+            "freepdk45": "freepdk45", "nangate45": "freepdk45",
+        }
+        raw_key = str(pdk_name or "sky130A").strip()
+        canon_id = _canon_map.get(raw_key.lower(), raw_key)
+        silis_home = Path(os.environ.get("SILIS_HOME") or os.path.expanduser("~/.silis")).resolve()
+        cands = [
+            Path.cwd() / ".silis_ssa.json",
+            silis_home / "ssa" / "pdks" / canon_id / "config.json",
+            Path(__file__).resolve().parents[3] / "assets" / "ssa" / "pdks" / canon_id / "config.json",
+        ]
+        for cand in cands:
+            if cand.is_file():
+                try:
+                    data = json.loads(cand.read_text())
+                    if isinstance(data, dict):
+                        return data.get("ssa", data)
+                except Exception:
+                    continue
+        return {}
 
     @classmethod
     def get_interconnect(cls, pdk_name: Optional[str] = None) -> dict:

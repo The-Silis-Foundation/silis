@@ -54,20 +54,181 @@
     "openram_subdir": "openram"
   },
   "ssa": {
-    "site_config": {},
-    "metal_stack": [],
-    "interconnect": {},
+    "site_config": {
+      "name": "unithd",
+      "double_height_site": "unithddbl",
+      "width": 0.46,
+      "height": 2.72,
+      "double_height": 5.44,
+      "mfg_grid": 0.005,
+      "dbu": 1000
+    },
+    "metal_stack": [
+      {
+        "name": "met1",
+        "direction": "H",
+        "pitch_um": 0.34,
+        "min_width_um": 0.14
+      },
+      {
+        "name": "met2",
+        "direction": "V",
+        "pitch_um": 0.46,
+        "min_width_um": 0.14
+      },
+      {
+        "name": "met3",
+        "direction": "H",
+        "pitch_um": 0.68,
+        "min_width_um": 0.3
+      },
+      {
+        "name": "met4",
+        "direction": "V",
+        "pitch_um": 0.92,
+        "min_width_um": 0.3
+      },
+      {
+        "name": "met5",
+        "direction": "H",
+        "pitch_um": 3.4,
+        "min_width_um": 1.6
+      }
+    ],
+    "interconnect": {
+      "rail_layer": "met1",
+      "rail_width": 0.48,
+      "v_stripe_layer": "met4",
+      "h_stripe_layer": "met5",
+      "ring_v_layer": "met4",
+      "ring_h_layer": "met5",
+      "trunk_layer": "met4",
+      "pin_hor_layer": "met3",
+      "pin_ver_layer": "met2",
+      "pad_pin_hor_layer": "met2",
+      "pad_pin_ver_layer": "met3",
+      "signal_min_layer": "met1",
+      "signal_max_layer": "met5",
+      "clock_min_layer": "met3",
+      "clock_max_layer": "met5",
+      "rc_layer": "met3",
+      "default_layer_adjustments": {
+        "met1": 0.2,
+        "met2": 0.15,
+        "met3": 0.15
+      }
+    },
     "pdn_defaults": {},
     "cells": {
-      "tapcells": {},
-      "endcaps": {},
-      "fillers": [],
-      "decaps": [],
+      "tapcells": {
+        "default": "sky130_fd_sc_hd__tapvpwrvgnd_1",
+        "options": [
+          "sky130_fd_sc_hd__tapvpwrvgnd_1",
+          "sky130_fd_sc_hd__tap_1",
+          "sky130_fd_sc_hd__tap_2"
+        ]
+      },
+      "endcaps": {
+        "default": "sky130_fd_sc_hd__decap_4",
+        "options": [
+          "sky130_fd_sc_hd__decap_4",
+          "sky130_fd_sc_hd__fill_1"
+        ]
+      },
+      "fillers": [
+        "sky130_fd_sc_hd__fill_1",
+        "sky130_fd_sc_hd__fill_2",
+        "sky130_fd_sc_hd__fill_4",
+        "sky130_fd_sc_hd__fill_8"
+      ],
+      "decaps": [
+        "sky130_fd_sc_hd__decap_3",
+        "sky130_fd_sc_hd__decap_4",
+        "sky130_fd_sc_hd__decap_6",
+        "sky130_fd_sc_hd__decap_8",
+        "sky130_fd_sc_hd__decap_12"
+      ],
       "clock_tree": {},
       "ties": {}
     },
-    "io_pads": {},
-    "power_cells": {}
+    "io_pads": {
+      "corner": "sky130_ef_io__corner_pad",
+      "gpio": "sky130_ef_io__gpiov2_pad_wrapped",
+      "vdd_core": "sky130_ef_io__vccd_lvc_clamped_pad",
+      "vss_core": "sky130_ef_io__vssd_lvc_clamped_pad",
+      "vdd_io": "sky130_ef_io__vddio_hvc_clamped_pad",
+      "vss_io": "sky130_ef_io__vssio_hvc_clamped_pad",
+      "fillers": [
+        "sky130_ef_io__com_bus_slice_20um",
+        "sky130_ef_io__com_bus_slice_10um",
+        "sky130_ef_io__com_bus_slice_5um",
+        "sky130_ef_io__com_bus_slice_1um"
+      ],
+      "io_site": "io_pad",
+      "corner_site": "io_corner",
+      "pad_width_um": 75.0,
+      "pad_height_um": 200.0,
+      "corner_width_um": 200.0,
+      "corner_height_um": 200.0,
+      "min_pitch_um": 82.0,
+      "site_offset_um": 216.0,
+      "io_prefix_patterns": [
+        "sky130_fd_io",
+        "sky130_ef_io"
+      ],
+      "core_pwr_pins": [
+        "P_CORE",
+        "VCCD",
+        "DRN_LVC1",
+        "DRN_LVC2",
+        "OGC_LVC",
+        "VCCHIB",
+        "VDDA"
+      ],
+      "core_gnd_pins": [
+        "VSSD",
+        "VSSIO_Q",
+        "VSSA",
+        "AMUXBUS_A"
+      ],
+      "io_pwr_pins": [
+        "VDDIO",
+        "VDDIO_Q"
+      ],
+      "io_gnd_pins": [
+        "VSSIO"
+      ],
+      "sig_in_pin": "IN",
+      "sig_out_pin": "OUT",
+      "vdd_master_glob": "*vccd*",
+      "vss_master_glob": "*vssd*"
+    },
+    "power_cells": {
+      "power_switch": {
+        "master": "POWER_SWITCH",
+        "site": "unithddbl",
+        "width_um": 4.6,
+        "height_um": 5.44,
+        "site_count": 10,
+        "control_pin": "SLEEP",
+        "ack_pin": "SLEEP_OUT",
+        "switchable_pwr_pin": "VPWR",
+        "aon_pwr_pin": "VDDG",
+        "gnd_pin": "VGND"
+      },
+      "level_shifters": {
+        "default": "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4",
+        "fallbacks": [
+          "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_1",
+          "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_2"
+        ]
+      },
+      "isolation_cells": {
+        "default": "sky130_fd_sc_hd__lpflow_inputiso0p_1",
+        "clamp_0": "sky130_fd_sc_hd__lpflow_inputiso0p_1",
+        "clamp_1": "sky130_fd_sc_hd__lpflow_inputiso1p_1"
+      }
+    }
   },
   "verify": {
     "required_files": [
@@ -75,7 +236,7 @@
       "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef"
     ],
     "expected_dbu": 1000,
-    "expected_site": "",
+    "expected_site": "unithd",
     "expected_layers": [
       "met1",
       "met2",
