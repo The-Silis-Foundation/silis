@@ -33,7 +33,10 @@
     "tech_lef": "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef",
     "std_cell_lef": "${PDK_ROOT}/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef",
     "extra_lefs": [
-      "${SILIS_ASSETS}/power_switch/sky130/power_switch.lef"
+      "${PDK_ROOT}/libs.ref/sky130_power_switch/lef/power_switch.lef",
+      "${PDK_ROOT}/libs.ref/sky130_fd_io/lef/sky130_ef_io.lef",
+      "${PDK_ROOT}/libs.ref/sky130_fd_io/lef/sky130_fd_io.lef",
+      "${PDK_ROOT}/libs.ref/sky130_fd_sc_hvl/lef/sky130_fd_sc_hvl.lef"
     ]
   },
   "corners": {

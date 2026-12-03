@@ -32,7 +32,9 @@
   "paths": {
     "tech_lef": "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_tech.lef",
     "std_cell_lef": "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_sc.lef",
-    "extra_lefs": []
+    "extra_lefs": [
+      "${PDK_ROOT}/gf180mcu_fd_io.lef"
+    ]
   },
   "corners": {
     "tt_025C_5v00": {

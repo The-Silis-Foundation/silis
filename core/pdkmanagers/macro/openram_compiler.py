@@ -90,7 +90,18 @@ class OpenRAMCompiler:
             num_w_ports=num_w_ports,
             tech_name=tech_name,
         )
-        cache_dir = os.path.abspath(output_dir or os.path.expanduser(f"~/.silis/macrocache/{tech_name}/{name}"))
+        _silis_home = os.environ.get("SILIS_HOME") or os.path.expanduser("~/.silis")
+        _canon_pdk = "sky130A" if tech_name in ("sky130", "sky130A", "sky130a") else tech_name
+        _openram_dir = os.path.abspath(os.path.join(_silis_home, "macrocache", _canon_pdk, "openram", name))
+        _legacy_dir = os.path.abspath(os.path.join(_silis_home, "macrocache", tech_name, name))
+        if output_dir:
+            cache_dir = os.path.abspath(output_dir)
+        elif os.path.isfile(os.path.join(_openram_dir, f"{name}.lef")):
+            cache_dir = _openram_dir
+        elif os.path.isfile(os.path.join(_legacy_dir, f"{name}.lef")):
+            cache_dir = _legacy_dir
+        else:
+            cache_dir = _openram_dir
         os.makedirs(cache_dir, exist_ok=True)
         out_slash = cache_dir.rstrip("/") + "/"
 

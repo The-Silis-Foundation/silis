@@ -813,8 +813,8 @@ class BackendWidget(QWidget):
             os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130B'),
         ])
         for root in priority_roots:
-            ef_lef = os.path.join(root, 'libs.ref', 'pdk_io', 'lef', 'pdk_io.lef')
-            fd_lef = os.path.join(root, 'libs.ref', 'pdk_io', 'lef', 'pdk_io.lef')
+            import glob
+            return sorted(glob.glob(os.path.join(root, 'libs.ref', '*_io', 'lef', '*.lef')))
             found = [p for p in (ef_lef, fd_lef) if os.path.isfile(p)]
             if found:
                 return found

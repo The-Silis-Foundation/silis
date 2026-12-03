@@ -198,13 +198,29 @@ class PDKSetupAgent:
         sclef = cfg["paths"]["std_cell_lef"].replace("${PDK_ROOT}", str(active_root))
         def_corner = cfg.get("default_corner", "")
         lib_p = cfg.get("corners", {}).get(def_corner, {}).get("lib", "").replace("${PDK_ROOT}", str(active_root))
+        extra_lefs_raw = cfg.get("paths", {}).get("extra_lefs", [])
+        extra_lefs = []
+        missing_extra = []
+        silis_assets = str(repo_root / "silis" / "assets")
+        for el in extra_lefs_raw:
+            rel = el.replace("${PDK_ROOT}", str(active_root)).replace("${SILIS_ASSETS}", silis_assets)
+            if Path(rel).is_file():
+                extra_lefs.append(rel)
+            else:
+                missing_extra.append(rel)
+        res["missing_extra_lefs"] = missing_extra
+        res["missing_masters"] = []
+        res["has_dff"] = False
+        if missing_extra:
+            res["status"] = "INCOMPLETE"
         with tempfile.TemporaryDirectory() as tmp:
             tcl_p = Path(tmp) / "verify.tcl"
+            extra_cmds = "\n".join(f'read_lef "{x}"' for x in extra_lefs)
             tcl_p.write_text(
-                f'read_lef "{tlef}"\nread_lef "{sclef}"\n'
-                'set tech [::ord::get_db_tech]\n'
+                f'read_lef "{tlef}"\nread_lef "{sclef}"\n{extra_cmds}\n'
+                'set db [::ord::get_db]\nset tech [::ord::get_db_tech]\n'
                 'puts "SILIS_DBU=[$tech getDbUnitsPerMicron]"\n'
-                'set _sites {}; foreach _lib [[::ord::get_db] getLibs] { foreach _s [$_lib getSites] { lappend _sites [$_s getName] } }\n'
+                'set _sites {}; foreach _lib [$db getLibs] { foreach _s [$_lib getSites] { lappend _sites [$_s getName] } }\n'
                 'puts "SILIS_SITES=[join $_sites ,]"\n'
                 'set _lyrs {}; foreach _l [$tech getLayers] { lappend _lyrs [$_l getName] }\n'
                 'puts "SILIS_LAYERS=[join $_lyrs ,]"\nexit 0\n'
@@ -221,13 +237,17 @@ class PDKSetupAgent:
                     res["site"] = sites[0] if sites else cfg.get("verify", {}).get("expected_site", "")
                 elif ln.startswith("SILIS_LAYERS="):
                     all_l = set(ln.split("=", 1)[1].strip().split(","))
-                    exp_l = cfg.get("verify", {}).get("expected_layers", [])
+                    exp_l = [m["name"] for m in cfg.get("ssa", {}).get("metal_stack", [])] or cfg.get("verify", {}).get("expected_layers", [])
                     res["layers_verified"] = [l for l in exp_l if l in all_l]
             if lib_p and Path(lib_p).is_file():
                 p_yo = subprocess.run([str(yosys_bin), "-q", "-p", f'read_liberty -lib "{lib_p}"'], capture_output=True, text=True, timeout=60)
                 if p_yo.returncode != 0:
                     raise RuntimeError(f"Yosys verify failed for {pdk_id}:\n{p_yo.stdout}\n{p_yo.stderr}")
                 res["yosys_ok"] = True
+                res["has_dff"] = ("ff (" in Path(lib_p).read_text(errors="ignore") or "ff(" in Path(lib_p).read_text(errors="ignore"))
+                if not res["has_dff"]:
+                    res["status"] = "INCOMPLETE"
+                    res["reason"] = "Liberty has no sequential ff() cells"
         return res
 
     def migrate(self, apply: bool = False) -> Dict[str, Any]:

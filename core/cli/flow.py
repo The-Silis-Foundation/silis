@@ -496,8 +496,8 @@ if {[info commands gds] eq ""} {
             os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130B'),
         ])
         for root in priority_roots:
-            ef_lef = os.path.join(root, 'libs.ref', 'pdk_io', 'lef', 'pdk_io.lef')
-            fd_lef = os.path.join(root, 'libs.ref', 'pdk_io', 'lef', 'pdk_io.lef')
+            import glob
+            return sorted(glob.glob(os.path.join(root, 'libs.ref', '*_io', 'lef', '*.lef')))
             found = []
             if os.path.isfile(ef_lef):
                 found.append(ef_lef)
