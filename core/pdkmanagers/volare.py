@@ -67,7 +67,7 @@ class VolareManagerWidget(QWidget):
         hl = QHBoxLayout(top_frame)
         
         self.combo_pdk = QComboBox()
-        self.combo_pdk.addItems(["sky130", "gf180mcu"])
+        self.combo_pdk.addItems(["sky130A", "gf180mcuD"])
         
         hl.addWidget(QLabel("<b>Target PDK Family:</b>"))
         hl.addWidget(self.combo_pdk)

@@ -18,12 +18,17 @@ except ImportError:
 class DEFParser:
     _global_comp_sizes = {}
     _global_comp_classes = {}
+    _loaded_pdks = set()
 
     def __init__(self, def_path, ide=None):
         self.path = def_path
         self.ide = ide
         self.comp_sizes = {}
         self.comp_classes = {}
+        self.detected_pdk = self._resolve_pdk()
+        self.site_cfg, self.min_wire_width_um, self.min_pin_size_um = self._resolve_pdk_metrics(self.detected_pdk)
+        self.row_height_um = float(self.site_cfg.get("height") or self.site_cfg.get("row_height") or 0.0)
+        self.site_width_um = float(self.site_cfg.get("width") or self.site_cfg.get("site_width") or 0.0)
         self.parse_macro_sizes()
         self.die_rect = QRectF(0,0,0,0)
         self.comps_map = {}   
@@ -34,11 +39,12 @@ class DEFParser:
         self.pins = []       
         self.power_rails = [] 
         self.power_routes = [] 
+        self.power_rects = []
         self.signal_routes = [] 
         self.regions = []
         self.blockages = []
         self.soft_blockages = []
-        self.dbu = 1000.0    
+        self.dbu = float(self.site_cfg.get("dbu") or self.site_cfg.get("dbu_per_micron") or 1000.0)
         self.std_coords_flat = [] # [x, y, w, h, ...] for zero-overhead C++ ingest
         self.tap_coords = []
         self.macro_items = [] # (x, y, w, h, name)
@@ -46,10 +52,53 @@ class DEFParser:
         if os.path.exists(def_path):
             self.parse()
 
+    def _resolve_pdk(self):
+        try:
+            if self.ide and getattr(self.ide, 'active_pdk', None):
+                ap = self.ide.active_pdk
+                if isinstance(ap, dict) and (ap.get("name") or ap.get("id")):
+                    return str(ap.get("name") or ap.get("id"))
+        except Exception:
+            pass
+        try:
+            try:
+                from sdk.opendb_bridge import OpenDBBridge
+            except ImportError:
+                from silis.core.sdk.opendb_bridge import OpenDBBridge
+            if self.path and os.path.isfile(self.path):
+                return OpenDBBridge._detect_pdk_from_def(self.path)
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _resolve_pdk_metrics(pdk_name):
+        site_cfg = {}
+        min_w = 0.0
+        min_p = 0.0
+        try:
+            try:
+                from pdkmanagers.pdk.manager import SSAForge
+            except ImportError:
+                from silis.core.pdkmanagers.pdk.manager import SSAForge
+            if pdk_name:
+                site_cfg = SSAForge.get_site_config(pdk_name) or {}
+                stack = SSAForge.get_metal_stack(pdk_name) or []
+                widths = [float(l.get("width") or l.get("min_width") or 0.0) for l in stack if float(l.get("width") or l.get("min_width") or 0.0) > 0]
+                pitches = [float(l.get("pitch") or 0.0) for l in stack if float(l.get("pitch") or 0.0) > 0]
+                if widths:
+                    min_w = min(widths)
+                if pitches:
+                    min_p = min(pitches)
+        except Exception:
+            pass
+        return site_cfg, (min_w if min_w > 0 else 0.1), (min_p if min_p > 0 else 0.2)
+
     def parse_macro_sizes(self):
         try:
             import os, glob, re, json
-            if DEFParser._global_comp_sizes and (not self.ide or not getattr(self.ide, 'current_project_dir', None)):
+            pdk_key = self.detected_pdk or "__default__"
+            if DEFParser._global_comp_sizes and pdk_key in DEFParser._loaded_pdks and (not self.ide or not getattr(self.ide, 'current_project_dir', None)):
                 cand_check = None
                 if self.path:
                     cand_check = os.path.dirname(os.path.abspath(self.path))
@@ -88,6 +137,24 @@ class DEFParser:
                         except:
                             pass
 
+            explicit_lefs = []
+            try:
+                try:
+                    from pdkmanagers.pdk.manager import SSAForge
+                except ImportError:
+                    from silis.core.pdkmanagers.pdk.manager import SSAForge
+                if self.detected_pdk:
+                    pp = SSAForge.get_pdk_paths(self.detected_pdk)
+                    for key in ("tech_lef", "std_cell_lef"):
+                        lp = pp.get(key)
+                        if lp and os.path.isfile(lp):
+                            explicit_lefs.append(lp)
+                    for lp in pp.get("extra_lefs") or []:
+                        if lp and os.path.isfile(lp):
+                            explicit_lefs.append(lp)
+            except Exception:
+                pass
+
             repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
             bundled_pdk = os.path.join(repo_root, "third-party", "pdks")
             if os.path.isdir(bundled_pdk):
@@ -101,6 +168,35 @@ class DEFParser:
             env_pdk = os.environ.get("PDK_ROOT")
             if env_pdk and os.path.isdir(env_pdk):
                 search_dirs.append(env_pdk)
+            default_pdk_root = os.path.expanduser("~/.silis/pdks")
+            if os.path.isdir(default_pdk_root) and default_pdk_root not in search_dirs:
+                search_dirs.append(default_pdk_root)
+
+            def _ingest_lef(lef_path):
+                try:
+                    with open(lef_path, 'r', errors='ignore') as f:
+                        content = f.read()
+                    name = os.path.basename(lef_path).replace('.lef', '')
+                    m = re.search(r'SIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)', content)
+                    if m:
+                        self.comp_sizes[name] = (float(m.group(1)), float(m.group(2)))
+                    for match in re.finditer(r'MACRO\s+([\w\d_]+)([\s\S]*?)END\s+\1', content):
+                        m_name = match.group(1)
+                        m_body = match.group(2)
+                        sz_m = re.search(r'SIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)', m_body)
+                        if sz_m:
+                            self.comp_sizes[m_name] = (float(sz_m.group(1)), float(sz_m.group(2)))
+                        cls_m = re.search(r'CLASS\s+([^;\s]+)', m_body)
+                        if cls_m:
+                            self.comp_classes[m_name] = cls_m.group(1).upper()
+                except Exception:
+                    pass
+
+            seen_lefs = set()
+            for lp in explicit_lefs:
+                if lp not in seen_lefs:
+                    seen_lefs.add(lp)
+                    _ingest_lef(lp)
 
             for d in search_dirs:
                 if not os.path.exists(d): continue
@@ -111,26 +207,12 @@ class DEFParser:
                     for file in files:
                         if file.endswith(".lef"):
                             lef = os.path.join(root, file)
-                            try:
-                                with open(lef, 'r') as f:
-                                    content = f.read()
-                                name = os.path.basename(lef).replace('.lef', '')
-                                m = re.search(r'SIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)', content)
-                                if m:
-                                    self.comp_sizes[name] = (float(m.group(1)), float(m.group(2)))
-                                for match in re.finditer(r'MACRO\s+([\w\d_]+)([\s\S]*?)END\s+\1', content):
-                                    m_name = match.group(1)
-                                    m_body = match.group(2)
-                                    sz_m = re.search(r'SIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)', m_body)
-                                    if sz_m:
-                                        self.comp_sizes[m_name] = (float(sz_m.group(1)), float(sz_m.group(2)))
-                                    cls_m = re.search(r'CLASS\s+([^;\s]+)', m_body)
-                                    if cls_m:
-                                        self.comp_classes[m_name] = cls_m.group(1).upper()
-                            except:
-                                pass
+                            if lef not in seen_lefs:
+                                seen_lefs.add(lef)
+                                _ingest_lef(lef)
             if self.comp_sizes:
                 DEFParser._global_comp_sizes.update(self.comp_sizes)
+                DEFParser._loaded_pdks.add(pdk_key)
             if self.comp_classes:
                 DEFParser._global_comp_classes.update(self.comp_classes)
         except:
@@ -143,7 +225,11 @@ class DEFParser:
             lines = f.readlines()
 
         current_section = None
-        std_w, std_h = 5.0, 2.72 
+        row_h_um = self.row_height_um if self.row_height_um > 0 else 1.0
+        site_w_um = self.site_width_um if self.site_width_um > 0 else (0.5 * row_h_um)
+        std_w_um = 4.0 * site_w_um
+        std_h_um = row_h_um
+        std_w, std_h = std_w_um * self.dbu, std_h_um * self.dbu
         
         current_comp_name = None
         current_comp_model = None
@@ -168,8 +254,8 @@ class DEFParser:
                     parts = line.split()
                     if len(parts) >= 4:
                         self.dbu = float(parts[3])
-                        std_w = 5 * self.dbu 
-                        std_h = 2.72 * self.dbu 
+                        std_w = std_w_um * self.dbu
+                        std_h = std_h_um * self.dbu
 
                 elif line.startswith("DIEAREA"):
                     nums = re.findall(r'(-?\d+)', line)
@@ -224,7 +310,9 @@ class DEFParser:
                             w = self.comp_sizes[current_comp_model][0] * self.dbu
                             h = self.comp_sizes[current_comp_model][1] * self.dbu
                             
-                        is_macro_by_size = (w / self.dbu > 20 or h / self.dbu > 20)
+                        macro_h_thresh = 4.0 * row_h_um * self.dbu
+                        macro_w_thresh = 10.0 * row_h_um * self.dbu
+                        is_macro_by_size = (w > macro_w_thresh or h > macro_h_thresh)
                             
                         if is_placed:
                             bb_x, bb_y = x, y
@@ -309,7 +397,7 @@ class DEFParser:
                                 py = y + oy
                                 self.pins.append((QRectF(px, py, pw, ph), current_pin_name))
                             else:
-                                pin_sz = 1.0 * self.dbu
+                                pin_sz = (self.min_pin_size_um if self.min_pin_size_um > 0 else 0.2) * self.dbu
                                 self.pins.append((QRectF(x - pin_sz/2, y - pin_sz/2, pin_sz, pin_sz), current_pin_name))
                             current_pin_name = None
                             current_pin_port_rect = None 
@@ -366,6 +454,12 @@ class DEFParser:
                             if w_match:
                                 current_route_width = int(w_match.group(1))
 
+                    if current_section == "SPECIALNETS" and "RECT" in line:
+                        rect_m = re.search(r'RECT\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)\s+\(\s*(-?\d+)\s+(-?\d+)\s*\)', line)
+                        if rect_m:
+                            rx1, ry1, rx2, ry2 = map(int, rect_m.groups())
+                            self.power_rects.append(QRectF(min(rx1, rx2), min(ry1, ry2), abs(rx2 - rx1), abs(ry2 - ry1)))
+                        continue
                     if "RECT" in line or "LAYER" in line:
                         continue 
 
@@ -431,13 +525,21 @@ class DefLoadWorker(QThread):
                 from sdk.opendb_bridge import OpenDBBridge
             except ImportError:
                 from silis.core.sdk.opendb_bridge import OpenDBBridge
-            raw_odb = OpenDBBridge.extract_layout_geometry(self.def_path)
+            pdk_hint = None
+            if self.ide and getattr(self.ide, 'active_pdk', None):
+                ap = self.ide.active_pdk
+                if isinstance(ap, dict):
+                    pdk_hint = ap.get("name") or ap.get("id")
+            raw_odb = OpenDBBridge.extract_layout_geometry(self.def_path, pdk_name=pdk_hint)
             if raw_odb and raw_odb.get("die"):
                 # Wrap OpenDB extraction into DEFParser-compatible interface
                 class OpenDBDefData:
                     def __init__(self, data, path):
                         self.path = path
+                        self.detected_pdk = data.get("pdk")
                         self.dbu = data.get("dbu", 1000.0)
+                        self.site_cfg, self.min_wire_width_um, self.min_pin_size_um = DEFParser._resolve_pdk_metrics(self.detected_pdk)
+                        self.row_height_um = float(self.site_cfg.get("height") or self.site_cfg.get("row_height") or 0.0)
                         die = data.get("die", [0, 0, 0, 0])
                         self.die_rect = QRectF(die[0], die[1], die[2] - die[0], die[3] - die[1])
                         core = data.get("core", die)
@@ -523,7 +625,16 @@ class DefLoadWorker(QThread):
                             self.blockages.append(QRectF(bx[i], by[i], bw[i], bh[i]))
 
                         self.power_routes = []
-                        self.signal_routes = []
+                        sig = data.get("signals", {})
+                        self.sig_x1 = sig.get("x1", [])
+                        self.sig_y1 = sig.get("y1", [])
+                        self.sig_x2 = sig.get("x2", [])
+                        self.sig_y2 = sig.get("y2", [])
+                        self.sig_w = sig.get("w", [])
+                        self.signal_routes = [
+                            [QPointF(x1, y1), QPointF(x2, y2)]
+                            for x1, y1, x2, y2 in zip(self.sig_x1, self.sig_y1, self.sig_x2, self.sig_y2)
+                        ]
 
                 parsed = OpenDBDefData(raw_odb, self.def_path)
                 self.def_loaded.emit(parsed)
@@ -728,7 +839,8 @@ class FastSiliconPeeker(QWidget):
             w = rect.width()
             h = rect.height()
             
-            target_zoom = min(25.0, max(0.8, (self.width() * 0.35) / max(w, 8.0 * self.def_data.dbu)))
+            row_h_um = getattr(self.def_data, "row_height_um", 0.0) or 1.0
+            target_zoom = min(25.0, max(0.8, (self.width() * 0.35) / max(w, 3.0 * row_h_um * self.def_data.dbu)))
             self.core.pan_to(cx, cy, target_zoom)
             self.core.highlight_box(rect.x(), rect.y(), w, h, matched)
         else:
@@ -889,7 +1001,8 @@ class FastSiliconPeeker(QWidget):
             max_y = max(bottoms)
 
             # Add a small 2-cell buffer (approx 20um) around the active area
-            pad = 20.0 * getattr(self.def_data, "dbu", 1000.0)
+            row_h_um = getattr(self.def_data, "row_height_um", 0.0) or 1.0
+            pad = (8.0 * row_h_um) * getattr(self.def_data, "dbu", 1000.0)
             active_rect = QRectF(min_x - pad, min_y - pad, (max_x - min_x) + 2 * pad, (max_y - min_y) + 2 * pad)
             
             # Constrain within die_rect if die_rect is valid
@@ -941,7 +1054,7 @@ class FastSiliconPeeker(QWidget):
         if mode == 1:
             # RUDY Wire Congestion (OpenROAD standard model)
             # Accumulates true HPWL wire area / bounding box area without premature saturation
-            wire_width = 0.14 * getattr(self.def_data, "dbu", 1000.0) # nominal M1/M2 wire width
+            wire_width = float(getattr(self.def_data, "min_wire_width_um", 0.0) or 0.1) * getattr(self.def_data, "dbu", 1000.0) # nominal min-layer wire width
             for pts in getattr(self.def_data, "signal_routes", []):
                 if not pts or len(pts) < 2:
                     continue
@@ -1146,7 +1259,7 @@ class FastSiliconPeeker(QWidget):
                             # Detect units: if coordinates match DBU directly or microns
                             # Compare coordinate range to die_rect
                             is_microns = (max(c[0] for c in v_coords[:100]) < (dx1 / 10.0))
-                            unit_scale = 1000.0 if is_microns else 1.0
+                            unit_scale = float(getattr(self.def_data, "dbu", 1000.0)) if is_microns else 1.0
 
                             for vx, vy, volt in v_coords:
                                 px = vx * unit_scale
@@ -1369,7 +1482,8 @@ class FastSiliconPeeker(QWidget):
             std_x, std_y, std_w, std_h = [], [], [], []
             for name, rect in self.def_data.comps_map.items():
                 ctype = self.def_data.comp_types.get(name, "STD")
-                is_macro = (ctype == "MACRO") or (rect.width() / self.def_data.dbu > 20) or (rect.height() / self.def_data.dbu > 20)
+                row_h_um = getattr(self.def_data, "row_height_um", 0.0) or 2.0
+                is_macro = (ctype == "MACRO") or (rect.width() > 10.0 * row_h_um * self.def_data.dbu) or (rect.height() > 4.0 * row_h_um * self.def_data.dbu)
                 is_tap = (ctype == "TAP")
                 
                 if is_macro:
@@ -1464,6 +1578,10 @@ class FastSiliconPeeker(QWidget):
             for rect in self.def_data.blockages:
                 blk_x.append(rect.x()); blk_y.append(rect.y()); blk_w.append(rect.width()); blk_h.append(rect.height())
                 
+        if self.show_power and hasattr(self.def_data, 'power_rects'):
+            for r in self.def_data.power_rects:
+                pwr_x.append(r.x()); pwr_y.append(r.y()); pwr_w.append(r.width()); pwr_h.append(r.height())
+
         if self.show_power and hasattr(self.def_data, 'power_routes'):
             for width, points in self.def_data.power_routes:
                 if width <= 0 or len(points) < 2:
@@ -1482,7 +1600,12 @@ class FastSiliconPeeker(QWidget):
                     pwr_x.append(px); pwr_y.append(py); pwr_w.append(pw); pwr_h.append(ph)
                     
         sig_x1, sig_y1, sig_x2, sig_y2 = [], [], [], []
-        if self.show_nets and hasattr(self.def_data, 'signal_routes'):
+        if self.show_nets and getattr(self.def_data, 'is_opendb', False) and getattr(self.def_data, 'sig_x1', None):
+            sig_x1 = list(self.def_data.sig_x1)
+            sig_y1 = list(self.def_data.sig_y1)
+            sig_x2 = list(self.def_data.sig_x2)
+            sig_y2 = list(self.def_data.sig_y2)
+        elif self.show_nets and hasattr(self.def_data, 'signal_routes'):
             for points in self.def_data.signal_routes:
                 for i in range(len(points)-1):
                     p1 = points[i]; p2 = points[i+1]

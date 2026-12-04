@@ -188,7 +188,7 @@ class HeadlessASICRunner:
                 pass
 
         # Load PDK (prefer configurations with full GDS/Tech defined from pdk_master.json)
-        pdk_name = self.config.get("pdk", "sky130")
+        pdk_name = self.config.get("pdk", "sky130A")
         candidates = [p for p in self.ide.pdk_mgr.configs if pdk_name in p["name"].lower() or pdk_name in p.get("family", "").lower()]
         candidates_with_gds = [p for p in candidates if p.get("gds") and p.get("tech")]
         candidates_with_lib = [p for p in candidates if p.get("lib") and p.get("lef")]
@@ -198,7 +198,7 @@ class HeadlessASICRunner:
             selected_pdk = candidates_with_lib[0]
         elif candidates:
             selected_pdk = candidates[0]
-        elif self.ide.pdk_mgr.configs and pdk_name.lower() in ("sky130", "sky130a", "sky130b", "default", ""):
+        elif self.ide.pdk_mgr.configs and pdk_name.lower() in ("sky130a", "sky130b", "default", ""):
             selected_pdk = self.ide.pdk_mgr.configs[0]
         else:
             selected_pdk = None
@@ -478,7 +478,7 @@ if {[info commands gds] eq ""} {
         """Discovers IO and corner/filler pad LEFs to support clean pad placement."""
         io_lefs = []
         pdk_name = self.ide.active_pdk.get('name', '').lower() if hasattr(self, 'ide') and getattr(self.ide, 'active_pdk', None) else ''
-        if not ("sky130" in pdk_name):
+        if pdk_name:
             # For non-sky130 PDKs, query SSAForge extra_lefs or project extra_lefs
             from silis.core.pdkmanagers.pdk.manager import SSAForge
             pdk_paths = SSAForge.get_pdk_paths(pdk_name)
@@ -694,34 +694,50 @@ read_sdc "{sdc_path}"
         if not target_corners and hasattr(self, 'ide') and self.ide.active_pdk and self.ide.active_pdk.get('lib') and os.path.isfile(self.ide.active_pdk['lib']):
             target_corners = {self.ide.active_pdk.get('corner', 'default'): self.ide.active_pdk['lib']}
 
+        from pdkmanagers.pdk.manager import SSAForge
+        _pdk_name = self.ide.active_pdk.get('family') or self.ide.active_pdk.get('name', '')
+        _pdk_root = self.ide.active_pdk.get('root') or os.path.dirname(os.path.dirname(self.ide.active_pdk.get('tlef', '') or '')) or os.path.expanduser(f'~/.silis/pdks/{_pdk_name}')
+        _ssa_corners = SSAForge.get(_pdk_name, 'corners', default={}) or {}
+        _def_c = SSAForge.get(_pdk_name, 'default_corner', default='') or ''
+        _dont_use = SSAForge._get_raw_alias_dict(_pdk_name).get('dont_use_cells') or []
+
+        def _resolve_corner_libs(c_name, fallback_lib):
+            c_entry = _ssa_corners.get(c_name) or (_ssa_corners.get(_def_c) if len(target_corners) <= 1 else {}) or {}
+            libs = c_entry.get('libs') or [fallback_lib]
+            return [lp.replace('${PDK_ROOT}', _pdk_root) if _pdk_root else lp for lp in libs if lp]
+
         if target_corners and len(target_corners) > 1:
             corner_names = list(target_corners.keys())
             lib_cmd = "catch { suppress_message STA 1140 }\n"
             lib_cmd += f"define_corners {' '.join(corner_names)}\n"
             for c_name, lib_path in target_corners.items():
-                lib_cmd += f'read_liberty -corner {c_name} "{lib_path}"\n'
+                for lp in _resolve_corner_libs(c_name, lib_path):
+                    lib_cmd += f'read_liberty -corner {c_name} "{lp}"\n'
             for lib in m_libs:
                 for c_name in corner_names:
                     lib_cmd += f'read_liberty -corner {c_name} "{lib}"\n'
         else:
-            lib_cmd = f'read_liberty "{self.ide.active_pdk["lib"]}"\n'
+            c_key = next(iter(target_corners.keys()), _def_c) if target_corners else _def_c
+            c_fb = next(iter(target_corners.values()), self.ide.active_pdk['lib']) if target_corners else self.ide.active_pdk['lib']
+            lib_cmd = "".join(f'read_liberty "{lp}"\n' for lp in _resolve_corner_libs(c_key, c_fb))
             for lib in m_libs:
                 lib_cmd += f'read_liberty "{lib}"\n'
 
+        dont_use_cmd = f"set_dont_use {{{' '.join(_dont_use)}}}\n" if _dont_use else ""
         init_tcl = f"""set_thread_count [exec nproc]
 read_lef "{self.ide.active_pdk['tlef']}"
 read_lef "{self.ide.active_pdk['lef']}"
 {io_lef_cmd}{macro_lef_cmd}{lib_cmd}read_verilog "{netlist}"
 link_design {base}
-read_sdc "{sdc}"
+{dont_use_cmd}read_sdc "{sdc}"
 
 # Load UPF power intent during initial design binding if present
 set _cfg_upf "{((self.config.get('upf_file') if os.path.isabs(self.config.get('upf_file') or '') else os.path.join(root, self.config.get('upf_file') or '')) or '').replace(chr(92), '/')}"
 set upf_file "{os.path.join(root, 'power', 'design.upf').replace(chr(92), '/')}"
-if {{$_cfg_upf ne "" && [file exists "$_cfg_upf"]}} {{ set upf_file $_cfg_upf }}
-if {{![file exists "$upf_file"]}} {{ set upf_file "{os.path.join(root, 'design.upf').replace(chr(92), '/')}" }}
+if {{$_cfg_upf ne "" && [file isfile "$_cfg_upf"]}} {{ set upf_file $_cfg_upf }}
+if {{![file isfile "$upf_file"]}} {{ set upf_file "{os.path.join(root, 'design.upf').replace(chr(92), '/')}" }}
 set shim_file "{os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'backendflow', 'shims', 'openroad_upf_shim.tcl')).replace('\\', '/')}"
-if {{[file exists "$shim_file"] && [file exists "$upf_file"]}} {{
+if {{[file isfile "$shim_file"] && [file isfile "$upf_file"]}} {{
     source "$shim_file"
     read_upf -file "$upf_file"
 }}
@@ -881,7 +897,7 @@ close $fp
         if not die_area:
             die_area = [0, 0, 1400.0, 1400.0]
 
-        pdk_name = self.config.get("pdk", "sky130")
+        pdk_name = self.config.get("pdk", "sky130A")
         default_tcl = generate_floorplan_tcl_from_data(
             die_area=die_area, core_margin=core_margin,
             macros=macros, regions=regions, blockages=blockages,
@@ -1180,7 +1196,7 @@ def register_flow_parity_args(parser):
     return parser
 
 
-def build_flow_config_from_args(args, pdk_name: str = "sky130") -> dict:
+def build_flow_config_from_args(args, pdk_name: str = "sky130A") -> dict:
     """Validate CLI flow flags via SSAForge and build a canonical flow_schema dict."""
     import json
     from pdkmanagers.pdk.manager import SSAForge

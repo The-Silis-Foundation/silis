@@ -804,8 +804,6 @@ def view_magic(gds_path: str, tech_path: Optional[str] = None, launch: bool = Tr
         cands = []
         for base in [silis_root, parent_root]:
             cands.extend([
-                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.tech", "magic", "sky130A.tech"),
-                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.tech", "magic", "sky130A.magicrc"),
                 os.path.join(base, "third-party", "pdks", "sky130A", "libs.tech", "magic", "sky130A.tech"),
                 os.path.join(base, "third-party", "pdks", "sky130A", "libs.tech", "magic", "sky130A.magicrc"),
             ])
@@ -882,11 +880,9 @@ def view_openroad_gui(def_or_odb_path: str, launch: bool = True) -> Optional[sub
         for base in [silis_root, parent_root]:
             cands_tlef.extend([
                 os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "stdcell_lib", "techlef", "stdcell_nom.tlef"),
-                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "stdcell_lib", "techlef", "stdcell_nom.tlef"),
             ])
             cands_sc.extend([
                 os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "stdcell_lib", "lef", "stdcell_lib.lef"),
-                os.path.join(base, "third-party", "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "stdcell_lib", "lef", "stdcell_lib.lef"),
             ])
         tlef = next((c for c in cands_tlef if os.path.isfile(c)), "")
         sc_lef = next((c for c in cands_sc if os.path.isfile(c)), "")

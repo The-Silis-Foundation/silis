@@ -101,8 +101,8 @@ class RingSpec:
     enabled: bool = True
     v_layer: Optional[str] = None
     h_layer: Optional[str] = None
-    widths: Union[float, List[float]] = 5.0
-    spacings: Union[float, List[float]] = 2.0
+    widths: Optional[Union[float, List[float]]] = None
+    spacings: Optional[Union[float, List[float]]] = None
     core_offsets: Optional[Union[float, List[float]]] = None
     pad_offsets: Optional[Union[float, List[float]]] = None
     starts_with: Optional[str] = None
@@ -125,10 +125,10 @@ class RingSpec:
 @dataclass
 class StripeLayerSpec:
     layer: Optional[str] = None
-    width: float = 1.6
-    pitch: Optional[float] = 27.2
+    width: Optional[float] = None
+    pitch: Optional[float] = None
     spacing: Optional[float] = None
-    offset: Optional[float] = 13.6
+    offset: Optional[float] = None
     number_of_straps: Optional[int] = None
     starts_with: Optional[str] = None
     snap_to_grid: bool = False

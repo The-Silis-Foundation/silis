@@ -2348,7 +2348,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sp_core_border.setToolTip("Uniform margin between Die edge and Core boundary on all sides")
 
         self.cmb_core_site = QComboBox()
-        _site_cfg = SSAForge.get_site_config(getattr(self, "pdk_name", "sky130"))
+        _site_cfg = SSAForge.get_site_config(getattr(self, "pdk_name", "sky130A"))
         _sites = list(_site_cfg.get("available_sites") or ([_site_cfg.get("default_site")] if _site_cfg.get("default_site") else []))
         for _st in _sites:
             if _st:
@@ -2620,7 +2620,7 @@ class InteractiveFloorplannerWidget(QDialog):
         _lay_blk_lyrs.setContentsMargins(0, 0, 0, 0)
         _lay_blk_lyrs.setSpacing(4)
         self._block_layer_checks = {}
-        for _ml in SSAForge.get_metal_stack(getattr(self, "pdk_name", "sky130")):
+        for _ml in SSAForge.get_metal_stack(getattr(self, "pdk_name", "sky130A")):
             _ml_name = _ml.get("name", str(_ml)) if isinstance(_ml, dict) else str(_ml)
             _chk = QCheckBox(_ml_name)
             self._block_layer_checks[_ml_name] = _chk
@@ -2718,7 +2718,7 @@ class InteractiveFloorplannerWidget(QDialog):
         gb_switches = QGroupBox("Power Switch Matrix & Level Shifters")
         lay_sw = QVBoxLayout(gb_switches)
         from pdkmanagers.pdk.manager import SSAForge
-        _pdk = getattr(self, "pdk_name", "sky130") or "sky130"
+        _pdk = getattr(self, "pdk_name", "sky130A") or "sky130A"
         _sw_masters = list(SSAForge.get_alias_category(_pdk, "power_switches").values()) or [SSAForge.get(_pdk, "power_switch_cell", default="")]
         _ls_masters = list(SSAForge.get_alias_category(_pdk, "level_shifters").values()) or [SSAForge.get(_pdk, "level_shifter_cell", default="")]
 
@@ -2912,7 +2912,7 @@ class InteractiveFloorplannerWidget(QDialog):
         fl_ring.addRow("Trunk Width (µm):", self.sp_trunk_width)
         fl_ring.addRow(self.chk_targeted_bridges)
         fl_ring.addRow(self.chk_dual_followpins)
-        _pdk_pdn = getattr(self, "pdk_name", "sky130") or "sky130"
+        _pdk_pdn = getattr(self, "pdk_name", "sky130A") or "sky130A"
         _m_names = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in SSAForge.get_metal_stack(_pdk_pdn)]
         self.cmb_ring_starts_with = QComboBox()
         self.cmb_ring_starts_with.addItems(["POWER", "GROUND"])
@@ -3298,7 +3298,7 @@ class InteractiveFloorplannerWidget(QDialog):
         fl_cfg.addRow(self.chk_preserve_pin_order)
         fl_cfg.addRow(btn_load_cfg, btn_save_cfg)
 
-        _pdk_io = getattr(self, "pdk_name", "sky130") or "sky130"
+        _pdk_io = getattr(self, "pdk_name", "sky130A") or "sky130A"
         _ic_io = SSAForge.get_interconnect(_pdk_io)
         _mstack_io_raw = SSAForge.get_metal_stack(_pdk_io)
         _mstack_io = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in _mstack_io_raw]

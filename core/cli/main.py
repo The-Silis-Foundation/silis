@@ -121,6 +121,22 @@ def handle_cli(args_list):
     if not args_list:
         return False
 
+    if args_list[0] == "lspdk":
+        from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        ap_ls = argparse.ArgumentParser(prog="silis lspdk")
+        ap_ls.add_argument("--remote", action="store_true")
+        ns_ls = ap_ls.parse_args(args_list[1:])
+        ag = PDKSetupAgent()
+        if ns_ls.remote:
+            idx = ag.list_remote()
+            for pid, meta in idx.get("pdks", {}).items():
+                print(f"{pid:12s} | {meta.get('display_name', '')}")
+        else:
+            inst = ag.list_installed()
+            for pid, meta in inst.items():
+                print(f"{pid:12s} | active={meta.get('active_version')} | root={meta.get('versions', {}).get(meta.get('active_version'), {}).get('root', '')}")
+        return True
+
     if args_list[0] in ("pdk", "-pdk"):
         import json
         from pdkmanagers.pdk.setup_agent import PDKSetupAgent
@@ -141,8 +157,9 @@ def handle_cli(args_list):
         p_mig.add_argument("--apply", action="store_true")
         p_inst = sub.add_parser("install")
         p_inst.add_argument("pdk_id")
-        p_inst.add_argument("--from-path", required=True)
+        p_inst.add_argument("--from-path", required=False, default="")
         p_inst.add_argument("--set-default", action="store_true")
+        p_inst.add_argument("--yes", "-y", action="store_true")
         p_use = sub.add_parser("use")
         p_use.add_argument("pdk_id")
         ns = ap_pdk.parse_args(args_list[1:])
@@ -173,7 +190,10 @@ def handle_cli(args_list):
         elif ns.pdk_cmd == "migrate":
             print(json.dumps(ag.migrate(apply=bool(ns.apply)), indent=2))
         elif ns.pdk_cmd == "install":
-            print(json.dumps(ag.install_from_path(ns.pdk_id, ns.from_path, set_default=ns.set_default), indent=2))
+            if ns.from_path:
+                print(json.dumps(ag.install_from_path(ns.pdk_id, ns.from_path, set_default=ns.set_default), indent=2))
+            else:
+                print(json.dumps(ag.install(ns.pdk_id, set_default=bool(ns.set_default or ns.yes)), indent=2))
         elif ns.pdk_cmd == "use":
             print("Active:", ag.use(ns.pdk_id))
         return True
@@ -190,7 +210,7 @@ def handle_cli(args_list):
     parser.add_argument("--rtl", nargs="+", help="RTL source files or directories")
     parser.add_argument("--tb", nargs="+", help="Testbench files or directories")
     parser.add_argument("--sdc", nargs="+", help="SDC timing constraint files")
-    parser.add_argument("--pdk", default="sky130", help="Silicon PDK target: sky130 or gf180mcu")
+    parser.add_argument("--pdk", default="sky130A", help="Silicon PDK target: sky130A, gf180mcuD, asap7")
     parser.add_argument("--top", default=None, help="Top-level module name")
     parser.add_argument("--macro", nargs="+", action="append", help="Macro instances or cells")
 

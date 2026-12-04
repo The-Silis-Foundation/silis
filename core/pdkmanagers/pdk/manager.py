@@ -84,20 +84,30 @@ class SSAForge:
 
     @classmethod
     def load_dropin_configs(cls):
-        """Discovers and parses ~/.silis/ssa/<family>/config.json, AppDir assets, and ./.silis_ssa.json."""
-        candidate_dirs = [
-            os.path.expanduser("~/.silis/ssa"),
-        ]
-        appdir = os.environ.get("APPDIR")
-        if appdir:
-            candidate_dirs.append(os.path.join(appdir, "assets", "ssa"))
+        """Discovers and parses ~/.silis/ssa/pdks/<id>/config.json (highest priority), AppDir/repo assets, and ./.silis_ssa.json."""
+        silis_home = os.path.abspath(os.path.expanduser(os.environ.get("SILIS_HOME") or "~/.silis"))
         curr_dir = os.path.dirname(os.path.abspath(__file__))
         repo_root = os.path.abspath(os.path.join(curr_dir, "..", "..", ".."))
-        candidate_dirs.append(os.path.join(repo_root, "assets", "ssa"))
+        appdir = os.environ.get("APPDIR")
+
+        # Load lowest-priority bundled assets first, then $SILIS_HOME so synced configs override bundled ones.
+        candidate_dirs = [
+            os.path.join(repo_root, "assets", "ssa"),
+            os.path.join(repo_root, "assets", "ssa", "pdks"),
+        ]
+        if appdir:
+            candidate_dirs.extend([
+                os.path.join(appdir, "assets", "ssa"),
+                os.path.join(appdir, "assets", "ssa", "pdks"),
+            ])
+        candidate_dirs.extend([
+            os.path.join(silis_home, "ssa"),
+            os.path.join(silis_home, "ssa", "pdks"),
+        ])
 
         for base_dir in candidate_dirs:
             if os.path.isdir(base_dir):
-                for entry in os.listdir(base_dir):
+                for entry in sorted(os.listdir(base_dir)):
                     cfg_path = os.path.join(base_dir, entry, "config.json")
                     if os.path.isfile(cfg_path):
                         cls._load_single_config(cfg_path)
@@ -111,21 +121,27 @@ class SSAForge:
     def _load_single_config(cls, cfg_path: str):
         try:
             with open(cfg_path, "r") as f:
-                data = json.load(f)
-            pdk_name = data.get("pdk", "").strip().lower()
+                raw_data = json.load(f)
+            ssa_section = raw_data.get("ssa") if isinstance(raw_data.get("ssa"), dict) else {}
+            data = dict(raw_data)
+            if ssa_section:
+                for k, v in ssa_section.items():
+                    data.setdefault(k, v)
+            pdk_name = (data.get("pdk") or data.get("id") or "").strip().lower()
             if not pdk_name:
                 pdk_name = os.path.basename(os.path.dirname(cfg_path)).lower()
             
             cfg_dir = os.path.dirname(os.path.abspath(cfg_path))
             data["_cfg_dir"] = cfg_dir
             cls._CONFIGS[pdk_name] = data
-            for alias in data.get("aliases_pdk", []):
-                cls._CONFIGS[alias.lower()] = data
+            all_aliases = list(data.get("aliases_pdk", [])) + list(data.get("aliases", []))
+            for alias in all_aliases:
+                cls._CONFIGS[str(alias).lower()] = data
 
             # Sync canonical scalar properties into legacy ALIASES
             cells = data.get("cells", {})
             interconnect = data.get("interconnect", {})
-            site_info = data.get("site", {})
+            site_info = data.get("site") or data.get("site_config") or {}
             legacy_entry = {
                 "desc": data.get("display_name", pdk_name),
                 "site": site_info.get("name", "unithd"),
@@ -141,8 +157,8 @@ class SSAForge:
                 "driver": cells.get("clock_tree", {}).get("leaf", "stdcell_buf_1"),
             }
             cls.ALIASES[pdk_name] = legacy_entry
-            for alias in data.get("aliases_pdk", []):
-                cls.ALIASES[alias.lower()] = legacy_entry
+            for alias in all_aliases:
+                cls.ALIASES[str(alias).lower()] = legacy_entry
         except Exception as e:
             print(f"[SSA WARNING] Failed to load SSA drop-in config {cfg_path}: {e}")
 
@@ -226,7 +242,7 @@ class SSAForge:
             if "7t" in pdk_name or "7t" in lib_path:
                 return "pdk_fd_sc_mcu7t5v0"
             return "pdk_fd_sc_mcu9t5v0"
-        if "sky130" in pdk_name or "sky130" in lib_path:
+        if "sky130a" in pdk_name or "sky130b" in pdk_name or "sky130a" in lib_path or "sky130b" in lib_path:
             return "stdcell_lib"
         return cls.DEFAULT_PDK
 
@@ -328,14 +344,21 @@ class SSAForge:
         import json
         from pathlib import Path
         _canon_map = {
-            "sky130": "sky130A", "sky130a": "sky130A", "bundled_sky130": "sky130A", "bundled_sky130a": "sky130A", "stdcell_lib": "sky130A",
+            "sky130a": "sky130A", "bundled_sky130a": "sky130A", "stdcell_lib": "sky130A",
             "sky130b": "sky130B", "bundled_sky130b": "sky130B",
             "gf180mcu": "gf180mcuD", "gf180mcud": "gf180mcuD", "gf180": "gf180mcuD",
-            "asap7": "asap7", "asap_7nm": "asap7", "asap7sc7p5t": "asap7",
+            "asap7": "asap7", "bundled_asap7": "asap7", "asap_7nm": "asap7", "asap7sc7p5t": "asap7",
             "freepdk45": "freepdk45", "nangate45": "freepdk45",
         }
         raw_key = str(pdk_name or "sky130A").strip()
-        canon_id = _canon_map.get(raw_key.lower(), raw_key)
+        canon_id = _canon_map.get(raw_key.lower())
+        if not canon_id:
+            cls._ensure_initialized()
+            cfg_hit = cls._CONFIGS.get(raw_key.lower())
+            if isinstance(cfg_hit, dict) and cfg_hit.get("id"):
+                canon_id = str(cfg_hit["id"])
+            else:
+                canon_id = raw_key
         silis_home = Path(os.environ.get("SILIS_HOME") or os.path.expanduser("~/.silis")).resolve()
         cands = [
             Path.cwd() / ".silis_ssa.json",
@@ -436,7 +459,12 @@ class SSAForge:
         cls._ensure_initialized()
         sc = cls._get_raw_alias_dict(pdk_name).get("site_config")
         if isinstance(sc, dict) and sc:
-            return dict(sc)
+            out = dict(sc)
+            if "height" not in out and ("height_um" in out or "row_height" in out):
+                out["height"] = out.get("height_um") if out.get("height_um") is not None else out.get("row_height")
+            if "width" not in out and ("width_um" in out or "site_width" in out):
+                out["width"] = out.get("width_um") if out.get("width_um") is not None else out.get("site_width")
+            return out
         return {
             "name": cls.get(pdk_name, "site", default="unithd"),
             "double_height_site": cls.get(pdk_name, "site_double", default="unithddbl"),
@@ -506,7 +534,8 @@ class SSAForge:
         paths_cfg = cfg.get("paths", {})
 
         # Base directory resolution (preserve sky130B if explicitly requested)
-        variant_dir = "sky130B" if "sky130b" in req_lower else ("sky130A" if "sky130" in str(family).lower() else str(family))
+        cfg_id = str(cfg.get("id") or family)
+        variant_dir = "sky130B" if "sky130b" in req_lower else ("sky130A" if str(family).lower() in ("sky130a", "stdcell_lib") else cfg_id)
         cfg_root = paths_cfg.get("pdk_root", "")
         if "sky130b" in req_lower:
             cand_b = os.path.expanduser("~/.silis/pdks/sky130B")
@@ -540,7 +569,10 @@ class SSAForge:
         def _resolve_path(rel_or_abs):
             if not rel_or_abs:
                 return ""
-            p = os.path.expanduser(os.path.expandvars(rel_or_abs))
+            s = str(rel_or_abs)
+            if "${PDK_ROOT}" in s or "$PDK_ROOT" in s:
+                s = s.replace("${PDK_ROOT}", cfg_root).replace("$PDK_ROOT", cfg_root)
+            p = os.path.expanduser(os.path.expandvars(s))
             if os.path.isabs(p):
                 return p
             return os.path.normpath(os.path.join(cfg_root, p))
@@ -622,9 +654,14 @@ class SSAForge:
 
     @staticmethod
     def get_tap_cmd(pdk_name, lib_path=None):
-        cell = SSAForge.get(pdk_name, "tap_cell", lib_path)
-        dist = SSAForge.get(pdk_name, "tap_dist", lib_path)
+        raw = SSAForge._get_raw_alias_dict(pdk_name) or {}
+        ssa_d = raw.get("ssa", raw) if isinstance(raw.get("ssa"), dict) else raw
+        cell = ssa_d.get("tap_cell") or (ssa_d.get("cells", {}).get("tapcells", {}) or {}).get("default") or SSAForge.get(pdk_name, "tap_cell", lib_path)
+        dist = ssa_d.get("tap_dist") or SSAForge.get(pdk_name, "tap_dist", lib_path)
         if not cell: return "# [SSA ERROR] No TAP cell defined in aliases"
+        paths = SSAForge.get(pdk_name, "paths", default={}) or {}
+        if paths.get("make_tracks_tcl"):
+            return f"tapcell -distance {dist} -tapcell_master {cell}"
         return f"tapcell -distance {dist} -tapcell_master {cell}; catch {{ make_tracks }}"
 
     @staticmethod
@@ -914,34 +951,43 @@ class PDKManager:
         if not os.path.isdir(pdk_path):
             return None
 
-        tlef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*.tlef"))
-        tlef_candidates += glob.glob(os.path.join(pdk_path, "*.tlef"))
-        tlef_candidates += glob.glob(os.path.join(pdk_path, "*tech*.lef"))
-        tlef_candidates += glob.glob(os.path.join(pdk_path, "lef", "*tech*.lef"))
-        tlef_candidates += glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*tech*.lef"))
-        tlef_candidates.sort(key=lambda x: (
-            0 if ("nom" in x and "rram" not in x) else
-            1 if "tech" in os.path.basename(x).lower() else
-            2 if "rram" not in x else 3
-        ))
-        tlef = [tlef_candidates[0]] if tlef_candidates else []
+        _ssa_pp = SSAForge.get_pdk_paths(os.path.basename(os.path.normpath(pdk_path)), pdk_base=pdk_path)
+        _ssa_tlef = _ssa_pp.get("tech_lef")
+        _ssa_lef = _ssa_pp.get("std_cell_lef")
 
-        lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "stdcell_lib", "lef", "*.lef"))
-        if not lef_candidates:
-            lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*sc*", "lef", "*.lef"))
-        if not lef_candidates:
-            lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "lef", "*.lef"))
-        if not lef_candidates:
-            lef_candidates = glob.glob(os.path.join(pdk_path, "lef", "*.lef"))
-        lef_candidates += glob.glob(os.path.join(pdk_path, "*.lef"))
+        if _ssa_tlef and os.path.isfile(_ssa_tlef):
+            tlef = [_ssa_tlef]
+        else:
+            tlef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*.tlef"))
+            tlef_candidates += glob.glob(os.path.join(pdk_path, "*.tlef"))
+            tlef_candidates += glob.glob(os.path.join(pdk_path, "*tech*.lef"))
+            tlef_candidates += glob.glob(os.path.join(pdk_path, "lef", "*tech*.lef"))
+            tlef_candidates += glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*tech*.lef"))
+            tlef_candidates.sort(key=lambda x: (
+                0 if ("nom" in x and "rram" not in x) else
+                1 if "tech" in os.path.basename(x).lower() else
+                2 if "rram" not in x else 3
+            ))
+            tlef = [tlef_candidates[0]] if tlef_candidates else []
 
-        lef_candidates = [l for l in lef_candidates if not l.endswith(".tlef") and "tech" not in os.path.basename(l).lower()]
-        lef_candidates.sort(key=lambda x: (
-            0 if ("stdcell_lib.lef" in os.path.basename(x) or "_fd_sc_" in os.path.basename(x)) and "power_switch" not in x and "ef_" not in x and "pr" not in x else
-            1 if ("_R_1x_" in os.path.basename(x)) and "power_switch" not in x and "ef_" not in x and "pr" not in x else
-            2 if "sc" in x and "pr" not in x and "power_switch" not in x else 3
-        ))
-        lef = [lef_candidates[0]] if lef_candidates else []
+        if _ssa_lef and os.path.isfile(_ssa_lef):
+            lef = [_ssa_lef]
+        else:
+            lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "stdcell_lib", "lef", "*.lef"))
+            if not lef_candidates:
+                lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*sc*", "lef", "*.lef"))
+            if not lef_candidates:
+                lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "lef", "*.lef"))
+            if not lef_candidates:
+                lef_candidates = glob.glob(os.path.join(pdk_path, "lef", "*.lef"))
+            lef_candidates += glob.glob(os.path.join(pdk_path, "*.lef"))
+
+            lef_candidates = [l for l in lef_candidates if not l.endswith(".tlef") and "tech" not in os.path.basename(l).lower()]
+            lef_candidates.sort(key=lambda x: (
+                0 if ("stdcell_lib.lef" in os.path.basename(x) or "_fd_sc_" in os.path.basename(x)) and "power_switch" not in x and "ef_" not in x and "pr" not in x else
+                1 if "sc" in x and "pr" not in x and "power_switch" not in x else 2
+            ))
+            lef = [lef_candidates[0]] if lef_candidates else []
 
         gds = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "gds", "*.gds"))
         if not gds:
@@ -976,7 +1022,7 @@ class PDKManager:
         corners = {}
         for l in libs:
             bn = os.path.basename(l).replace('.lib', '')
-            if "ccsnoise" in bn: continue
+            if "ccsnoise" in bn or "sram" in bn.lower() or "_io" in bn.lower(): continue
             parts = bn.split("__")
             if len(parts) > 1:
                 corners[parts[1]] = l
@@ -1022,39 +1068,45 @@ class PDKManager:
                     if item == "volare" or item == "pdk_master.json": continue
                     item_path = os.path.join(pdk_root, item)
                     if os.path.isdir(item_path):
-                        if item.startswith("sky130") or item.startswith("gf180") or item == "asap7":
+                        if os.path.isdir(os.path.join(item_path, "libs.ref")) or os.path.isdir(os.path.join(item_path, "lef")):
                             cfg = self._discover_pdk_path(item_path, f"Bundled_{item}")
                             if cfg:
                                 self.update_config(cfg)
                                 found_any = True
 
                 local_volare = os.path.join(pdk_root, "volare")
-                for family in ["sky130", "gf180mcu"]:
-                    fam_dir = os.path.join(local_volare, family, "versions")
-                    if os.path.isdir(fam_dir) and os.listdir(fam_dir):
-                        versions = os.listdir(fam_dir)
-                        versions.sort(key=lambda v: os.path.getmtime(os.path.join(fam_dir, v)), reverse=True)
-                        latest = versions[0]
-                        variant_name = "sky130A" if family == "sky130" else "gf180mcuC"
-                        pdk_path = os.path.join(fam_dir, latest, variant_name)
-                        cfg = self._discover_pdk_path(pdk_path, f"Local_{family}_{latest[:8]}")
-                        if cfg:
-                            self.update_config(cfg)
-                            found_any = True
+                if os.path.isdir(local_volare):
+                    for family in sorted(os.listdir(local_volare)):
+                        fam_dir = os.path.join(local_volare, family, "versions")
+                        if os.path.isdir(fam_dir) and os.listdir(fam_dir):
+                            versions = os.listdir(fam_dir)
+                            versions.sort(key=lambda v: os.path.getmtime(os.path.join(fam_dir, v)), reverse=True)
+                            latest = versions[0]
+                            ver_dir = os.path.join(fam_dir, latest)
+                            for variant_name in sorted(os.listdir(ver_dir)):
+                                pdk_path = os.path.join(ver_dir, variant_name)
+                                if os.path.isdir(pdk_path):
+                                    cfg = self._discover_pdk_path(pdk_path, f"Local_{family}_{latest[:8]}")
+                                    if cfg:
+                                        self.update_config(cfg)
+                                        found_any = True
 
         user_volare = os.path.expanduser("~/.volare/volare")
-        for family in ["sky130", "gf180mcu"]:
-            fam_dir = os.path.join(user_volare, family, "versions")
-            if os.path.isdir(fam_dir) and os.listdir(fam_dir):
-                versions = os.listdir(fam_dir)
-                versions.sort(key=lambda v: os.path.getmtime(os.path.join(fam_dir, v)), reverse=True)
-                latest = versions[0]
-                variant_name = "sky130A" if family == "sky130" else "gf180mcuC"
-                pdk_path = os.path.join(fam_dir, latest, variant_name)
-                cfg = self._discover_pdk_path(pdk_path, f"Volare_{family}_{latest[:8]}")
-                if cfg:
-                    self.update_config(cfg)
-                    found_any = True
+        if os.path.isdir(user_volare):
+            for family in sorted(os.listdir(user_volare)):
+                fam_dir = os.path.join(user_volare, family, "versions")
+                if os.path.isdir(fam_dir) and os.listdir(fam_dir):
+                    versions = os.listdir(fam_dir)
+                    versions.sort(key=lambda v: os.path.getmtime(os.path.join(fam_dir, v)), reverse=True)
+                    latest = versions[0]
+                    ver_dir = os.path.join(fam_dir, latest)
+                    for variant_name in sorted(os.listdir(ver_dir)):
+                        pdk_path = os.path.join(ver_dir, variant_name)
+                        if os.path.isdir(pdk_path):
+                            cfg = self._discover_pdk_path(pdk_path, f"Volare_{family}_{latest[:8]}")
+                            if cfg:
+                                self.update_config(cfg)
+                                found_any = True
 
         if not found_any:
             bundled_sky130 = os.path.join(repo_root, "third-party", "OpenROAD", "test", "sky130hd")
@@ -1316,7 +1368,7 @@ class PDKSelector(QDialog):
             fam_buckets[fam_key].append(cfg)
 
         fam_display_map = {
-            "sky130": "SkyWater 130nm Commercial PDK (sky130)",
+            "sky130A": "SkyWater 130nm Commercial PDK (sky130A)",
             "gf180mcu": "GlobalFoundries 180nm MCU (gf180mcu)",
             "custom": "Custom ASIC PDKs"
         }
@@ -1619,7 +1671,7 @@ class PDKSelector(QDialog):
 
         self.selected_config = {
             "name": f"{cfg.get('variant', cfg.get('name'))}_{corner_name}",
-            "family": cfg.get("family", "sky130"),
+            "family": cfg.get("family", "sky130A"),
             "variant": cfg.get("variant", cfg.get("name")),
             "variant_name": cfg.get("variant_name", cfg.get("name")),
             "corner": corner_name,

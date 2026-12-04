@@ -139,7 +139,7 @@ for m in proj_macros:
             try: odb.read_lef(db, mf)
             except Exception: pass
 
-extra_lefs = {json.dumps(SSAForge.get_pdk_paths(getattr(proj, "pdk", "sky130") or "sky130").get("extra_lefs") or [])}
+extra_lefs = {json.dumps(SSAForge.get_pdk_paths(getattr(proj, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK).get("extra_lefs") or [])}
 for f in extra_lefs:
     if os.path.isfile(f):
         try: odb.read_lef(db, f)
@@ -305,22 +305,115 @@ print("___SILIS_OPENDB_JSON_END___")
         ]
 
     @classmethod
-    def extract_layout_geometry(cls, def_path: str, pdk_root: Optional[str] = None) -> Dict[str, Any]:
+    def _detect_pdk_from_def(cls, def_path: str) -> Optional[str]:
+        """Resolves PDK name from nearest silis.silisproj or DEF header (ROW site / TRACKS / DBU) via SSAForge."""
+        import re
+        # 1. Walk up from def_path looking for silis.silisproj
+        cur = os.path.dirname(os.path.abspath(def_path))
+        for _ in range(6):
+            proj_file = os.path.join(cur, "silis.silisproj")
+            if os.path.isfile(proj_file):
+                try:
+                    with open(proj_file, "r", encoding="utf-8", errors="ignore") as f:
+                        pdata = json.load(f)
+                    pdk_val = pdata.get("pdk") or pdata.get("pdk_lock") or pdata.get("active_pdk")
+                    if pdk_val:
+                        return str(pdk_val)
+                except Exception:
+                    pass
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+
+        # 2. Standalone DEF header auto-detection against registered SSAForge PDKs
+        SSAForge._ensure_initialized()
+        row_sites = set()
+        track_layers = set()
+        def_dbu = None
+        try:
+            with open(def_path, "r", encoding="utf-8", errors="ignore") as f:
+                for i, line in enumerate(f):
+                    if i > 1500:
+                        break
+                    s = line.strip()
+                    if s.startswith("COMPONENTS ") or s.startswith("PINS "):
+                        break
+                    if s.startswith("UNITS DISTANCE MICRONS"):
+                        parts = s.split()
+                        if len(parts) >= 4:
+                            try:
+                                def_dbu = int(float(parts[3]))
+                            except Exception:
+                                pass
+                    elif s.startswith("ROW "):
+                        parts = s.split()
+                        if len(parts) >= 3:
+                            row_sites.add(parts[2])
+                    elif s.startswith("TRACKS "):
+                        m_lyr = re.search(r'\bLAYER\s+(\S+)', s)
+                        if m_lyr:
+                            track_layers.add(m_lyr.group(1).rstrip(";"))
+        except Exception:
+            return None
+
+        best_pdk = None
+        best_score = 0
+        for k in SSAForge._CONFIGS.keys():
+            score = 0
+            site_cfg = SSAForge.get_site_config(k) or {}
+            site_name = str(site_cfg.get("name") or site_cfg.get("site_name") or "")
+            if site_name and site_name in row_sites:
+                score += 100
+            stack_layers = {str(l.get("name")) for l in (SSAForge.get_metal_stack(k) or []) if l.get("name")}
+            if track_layers and stack_layers:
+                overlap = len(track_layers & stack_layers)
+                score += overlap * 10
+            cfg_dbu = site_cfg.get("dbu") or site_cfg.get("dbu_per_micron")
+            if def_dbu and cfg_dbu and int(cfg_dbu) == def_dbu:
+                score += 2
+            if score > best_score:
+                best_score = score
+                best_pdk = k
+        return best_pdk
+
+    @classmethod
+    def extract_layout_geometry(
+        cls,
+        def_path: str,
+        pdk_root: Optional[str] = None,
+        pdk_name: Optional[str] = None,
+        extra_lefs: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         """
         Extracts verified geometric layout shapes directly from OpenDB via openroad -python.
         Completely eliminates regex parsing and false diagonal artifacts.
-        Returns exact DBU bounding boxes for std cells, macros, pins, and power rails.
+        Returns exact DBU bounding boxes for std cells, macros, pins, power rails, and signal wires.
         """
         if not def_path or not os.path.isfile(def_path):
             return {}
 
+        resolved_pdk = pdk_name or cls._detect_pdk_from_def(def_path)
+        if not resolved_pdk:
+            return {}
+
+        pdk_paths = SSAForge.get_pdk_paths(resolved_pdk, pdk_base=pdk_root)
+        tlef = pdk_paths.get("tech_lef") or ""
+        sc_lef = pdk_paths.get("std_cell_lef") or ""
+        if not tlef or not os.path.isfile(tlef) or not sc_lef or not os.path.isfile(sc_lef):
+            return {}
+
         home_dir = os.path.expanduser("~")
-        pdk_base = pdk_root or os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
+        pdk_base = pdk_root or pdk_paths.get("pdk_root") or os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
+        family = pdk_paths.get("family") or resolved_pdk
 
         # Find project directory for project LEFs
         proj_dir = os.path.dirname(os.path.abspath(def_path))
         if os.path.basename(proj_dir) == "results":
             proj_dir = os.path.dirname(proj_dir)
+
+        io_lefs = list(pdk_paths.get("extra_lefs") or []) + list(extra_lefs or [])
+        macrocache_dir = os.path.join(home_dir, ".silis", "macrocache", str(family))
 
         py_script = f"""
 import os, sys, json, glob
@@ -328,38 +421,40 @@ import openroad as ord
 import odb
 
 db = ord.get_db()
-pdk_base = "{pdk_base}"
-tlef = {repr(SSAForge.get_pdk_paths("sky130").get("tech_lef") or "")}
-sc_lef = {repr(SSAForge.get_pdk_paths("sky130").get("std_cell_lef") or "")}
+pdk_base = {repr(pdk_base)}
+tlef = {repr(tlef)}
+sc_lef = {repr(sc_lef)}
 
+odb.read_lef(db, tlef)
+lib = odb.read_lef(db, sc_lef)
 try:
-    odb.read_lef(db, tlef)
-    lib = odb.read_lef(db, sc_lef)
-    try:
-        s1 = odb.dbSite_create(lib, "IO_SITE")
-        s1.setWidth(1000); s1.setHeight(200000)
-        s2 = odb.dbSite_create(lib, "IO_CSITE")
-        s2.setWidth(200000); s2.setHeight(204000)
-    except Exception:
-        pass
+    s1 = odb.dbSite_create(lib, "IO_SITE")
+    s1.setWidth(1000); s1.setHeight(200000)
+    s2 = odb.dbSite_create(lib, "IO_CSITE")
+    s2.setWidth(200000); s2.setHeight(204000)
 except Exception:
     pass
 
-io_lefs = {json.dumps(SSAForge.get_pdk_paths("sky130").get("extra_lefs") or [])}
-sram_macro_lefs = sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname("{def_path}")), "macros", "*.lef"))) + glob.glob(os.path.join(pdk_base, "**", "sram_macro_macros", "lef", "*.lef"), recursive=True)
-for f in io_lefs + sram_macro_lefs:
-    if os.path.isfile(f):
+io_lefs = {json.dumps(io_lefs)}
+proj_macro_lefs = sorted(glob.glob(os.path.join({repr(proj_dir)}, "macros", "*.lef")))
+mc_lefs = sorted(glob.glob(os.path.join({repr(macrocache_dir)}, "**", "*.lef"), recursive=True)) if os.path.isdir({repr(macrocache_dir)}) else []
+seen_lefs = {{tlef, sc_lef}}
+for f in io_lefs + proj_macro_lefs + mc_lefs:
+    if f and f not in seen_lefs and os.path.isfile(f):
+        seen_lefs.add(f)
         try: odb.read_lef(db, f)
         except Exception: pass
 
-proj_dir = "{proj_dir}"
+proj_dir = {repr(proj_dir)}
 for sdir in [os.path.join(proj_dir, "source"), os.path.join(proj_dir, "rtl"), os.path.join(proj_dir, "constr"), proj_dir]:
-    for f in glob.glob(f"{{sdir}}/*.lef"):
-        try: odb.read_lef(db, f)
-        except Exception: pass
+    for f in sorted(glob.glob(f"{{sdir}}/*.lef")):
+        if f not in seen_lefs:
+            seen_lefs.add(f)
+            try: odb.read_lef(db, f)
+            except Exception: pass
 
 tech = db.getTech()
-chip = odb.read_def(tech, "{def_path}")
+chip = odb.read_def(tech, {repr(def_path)})
 if not chip:
     sys.exit(0)
 block = chip.getBlock()
@@ -420,6 +515,7 @@ for bt in block.getBTerms():
             break
 
 pwr_x, pwr_y, pwr_w, pwr_h = [], [], [], []
+sig_x1, sig_y1, sig_x2, sig_y2, sig_w, sig_layers = [], [], [], [], [], []
 for net in block.getNets():
     for sw in net.getSWires():
         for box in sw.getWires():
@@ -428,6 +524,39 @@ for net in block.getNets():
             bw = box.xMax() - bx
             bh = box.yMax() - by
             pwr_x.append(bx); pwr_y.append(by); pwr_w.append(bw); pwr_h.append(bh)
+    if net.isSpecial() or str(net.getSigType()) in ("POWER", "GROUND"):
+        continue
+    w = net.getWire()
+    if w:
+        dec = odb.dbWireDecoder()
+        dec.begin(w)
+        prev = None
+        while True:
+            op = dec.next()
+            if op == odb.dbWireDecoder.END_DECODE:
+                break
+            if op in (odb.dbWireDecoder.PATH, odb.dbWireDecoder.SHORT, odb.dbWireDecoder.VWIRE):
+                prev = None
+            elif op == odb.dbWireDecoder.POINT:
+                pt = dec.getPoint()
+                if prev is not None:
+                    lyr = dec.getLayer()
+                    sig_x1.append(prev[0]); sig_y1.append(prev[1])
+                    sig_x2.append(pt[0]); sig_y2.append(pt[1])
+                    sig_w.append(lyr.getWidth() if lyr else 0)
+                    sig_layers.append(lyr.getName() if lyr else "")
+                prev = pt
+            elif op == odb.dbWireDecoder.POINT_EXT:
+                pt = dec.getPoint_ext()
+                if prev is not None:
+                    lyr = dec.getLayer()
+                    sig_x1.append(prev[0]); sig_y1.append(prev[1])
+                    sig_x2.append(pt[0]); sig_y2.append(pt[1])
+                    sig_w.append(lyr.getWidth() if lyr else 0)
+                    sig_layers.append(lyr.getName() if lyr else "")
+                prev = (pt[0], pt[1])
+            elif op == odb.dbWireDecoder.JUNCTION:
+                prev = None
 
 reg_x, reg_y, reg_w, reg_h, reg_names = [], [], [], [], []
 try:
@@ -452,6 +581,7 @@ except Exception:
     pass
 
 out = {{
+    "pdk": {repr(resolved_pdk)},
     "dbu": dbu,
     "die": die,
     "core": core,
@@ -460,6 +590,7 @@ out = {{
     "macros": {{"x": mac_x, "y": mac_y, "w": mac_w, "h": mac_h, "names": mac_names}},
     "pins": {{"x": pin_x, "y": pin_y, "w": pin_w, "h": pin_h, "names": pin_names}},
     "power": {{"x": pwr_x, "y": pwr_y, "w": pwr_w, "h": pwr_h}},
+    "signals": {{"x1": sig_x1, "y1": sig_y1, "x2": sig_x2, "y2": sig_y2, "w": sig_w, "layers": sig_layers}},
     "regions": {{"x": reg_x, "y": reg_y, "w": reg_w, "h": reg_h, "names": reg_names}},
     "blockages": {{"x": blk_x, "y": blk_y, "w": blk_w, "h": blk_h}}
 }}

@@ -338,7 +338,8 @@ class Floorplan:
         """Dynamically queries standard cell site row height from OpenDB or project PDK."""
         if self.project and hasattr(self.project, "db") and getattr(self.project.db, "site_height", 0.0) > 0:
             return self.project.db.site_height
-        if self.project and hasattr(self.project, "pdk") and "sky130" in str(self.project.pdk).lower():
+        from pdkmanagers.pdk.manager import SSAForge
+        if self.project and hasattr(self.project, "pdk") and SSAForge.resolve_pdk_key(self.project.pdk) in ("stdcell_lib", "sky130a", "sky130b"):
             return 2.72
         return 2.72
 

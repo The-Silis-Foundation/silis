@@ -255,7 +255,7 @@ class SilisInteractiveShell:
         pdk_name = "None"
         if self.runner and self.runner.config:
             proj_name = self.runner.config.get("top_module", self.runner.config.get("project_name", "Unknown"))
-            pdk_name = self.runner.config.get("pdk", "sky130")
+            pdk_name = self.runner.config.get("pdk", "sky130A")
 
         banner = f"""
 {C_CYAN}{C_BOLD}╔════════════════════════════════════════════════════════════════════════════╗

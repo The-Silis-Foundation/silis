@@ -15,7 +15,7 @@ import re
 
 # Pre-parsed Macro definitions for Sky130 and GF180
 KNOWN_MACROS = {
-    "sky130": [
+    "sky130A": [
         {
             "name": "sram_1kbyte",
             "desc": "Sky130 1KB SRAM (32-bit x 256 words, 1RW1R)",
@@ -98,8 +98,8 @@ def resolve_pdk_name(pdk_input):
     if "asap7" in p or "7nm" in p:
         return "asap7"
     if "sky" in p or "130" in p:
-        return "sky130"
-    return p or "sky130"
+        return "sky130A"
+    return p or "sky130A"
 
 
 def create_project_structure(loc, name, top, pdk, rtl_paths=None, tb_paths=None, sdc_paths=None, macros=None):
@@ -307,7 +307,7 @@ def run_interactive_init(default_name=None):
     print("  [1] SkyWater 130nm (sky130)  [Recommended for OpenROAD]")
     print("  [2] GlobalFoundries 180nm (gf180mcu)")
     pdk_choice = input("Enter choice [1]: ").strip()
-    pdk = "gf180mcu" if pdk_choice == "2" else "sky130"
+    pdk = "gf180mcuD" if pdk_choice == "2" else "sky130A"
 
     # 3. RTL Files
     print(f"\n? Import RTL files/directory? (y/N): ", end="")
@@ -392,7 +392,7 @@ def run_interactive_init(default_name=None):
     return proj_file
 
 
-def run_cli_init(name, rtl=None, tb=None, sdc=None, pdk="sky130", macros=None, top=None, loc=None):
+def run_cli_init(name, rtl=None, tb=None, sdc=None, pdk="sky130A", macros=None, top=None, loc=None):
     """One-liner flag-based setup."""
     if loc:
         target_loc = os.path.abspath(loc)

@@ -443,7 +443,7 @@ END LIBRARY
             write_size=write_size,
             num_rw_ports=num_rw_ports,
             num_r_ports=num_r_ports,
-            tech_name="sky130",
+            tech_name="sky130A",
         )
         proj_root = getattr(self.parent(), "cwd", os.getcwd())
         if hasattr(self, "txt_compile_log"):
@@ -464,7 +464,7 @@ END LIBRARY
             "num_spare_rows": 1,
             "num_spare_cols": 1,
             "route_supplies": "ring",
-            "tech_name": "sky130",
+            "tech_name": "sky130A",
             "macro_name": macro_name,
             "project_dir": proj_root,
         }

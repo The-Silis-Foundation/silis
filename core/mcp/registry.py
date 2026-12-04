@@ -352,7 +352,7 @@ class SilisMCPContext:
             }
         elif uri == "silis://power/upf":
             from core.pdkmanagers.pdk.manager import SSAForge
-            _pdk_n = getattr(proj, "pdk", "sky130")
+            _pdk_n = getattr(proj, "pdk", "sky130A")
             _ssa_tap = SSAForge.get(_pdk_n, "tap_cell", default=None)
             _ssa_psw = SSAForge.get(_pdk_n, "power_switch", default="POWER_SWITCH")
             _ssa_ls = SSAForge.get(_pdk_n, "level_shifter", default=None)
@@ -453,7 +453,7 @@ class SilisMCPContext:
             proj = Project.create(
                 name=args["name"],
                 top=args.get("top") or args.get("top_module"),
-                pdk=args.get("pdk", "sky130"),
+                pdk=args.get("pdk", "sky130A"),
                 loc=args.get("loc") or args.get("location") or args.get("path"),
                 rtl=args.get("rtl"),
                 tb=args.get("tb"),
@@ -839,7 +839,7 @@ class SilisMCPContext:
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "power_intent")
         try:
             from core.pdkmanagers.pdk.manager import SSAForge
-            _pdk_n = getattr(proj, "pdk", "sky130")
+            _pdk_n = getattr(proj, "pdk", "sky130A")
             _ssa_tap = SSAForge.get(_pdk_n, "tap_cell", default=None)
             _ssa_psw = SSAForge.get(_pdk_n, "power_switch", default="POWER_SWITCH")
             _ssa_ls = SSAForge.get(_pdk_n, "level_shifter", default=None)

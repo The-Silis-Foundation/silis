@@ -572,7 +572,7 @@ class BackendWidget(QWidget):
         """Open a 5-tab modal Stage Settings dialog (Place, CTS & Clock NDR, Route & Layers, Fill, DFT) backed by FlowStageSpec."""
         from sdk.flow_schema import FlowStageSpec
         from pdkmanagers.pdk.manager import SSAForge
-        pdk_name = getattr(self.parent_ide, "active_pdk", {}).get("name", "sky130") if getattr(self, "parent_ide", None) else "sky130"
+        pdk_name = getattr(self.parent_ide, "active_pdk", {}).get("name", "sky130A") if getattr(self, "parent_ide", None) else "sky130A"
         spec = getattr(self, "_flow_stage_spec", None) or FlowStageSpec().resolve_defaults(pdk_name)
         mstack = [(_m.get("name", str(_m)) if isinstance(_m, dict) else str(_m)) for _m in SSAForge.get_metal_stack(pdk_name)]
 
@@ -780,10 +780,10 @@ class BackendWidget(QWidget):
 
     def _get_active_pdk_ssa_paths(self):
         """Resolves active PDK directories and files cleanly via SSAForge."""
-        pdk_name = "sky130"
+        pdk_name = "sky130A"
         pdk_base = None
         if self.active_pdk:
-            pdk_name = self.active_pdk.get("variant") or self.active_pdk.get("name") or self.active_pdk.get("family") or "sky130"
+            pdk_name = self.active_pdk.get("variant") or self.active_pdk.get("name") or self.active_pdk.get("family") or "sky130A"
             pdk_base = self.active_pdk.get("root") or None
             lib_path = self.active_pdk.get("lib", "")
             if not pdk_base and "libs.ref" in lib_path:
@@ -1467,7 +1467,7 @@ ________________________________________________________________________________
                 if cand_nets:
                     v_net = cand_nets[0]
 
-            pdk_name = self.active_pdk.get("name", "sky130") if self.active_pdk else "sky130"
+            pdk_name = self.active_pdk.get("name", "sky130A") if self.active_pdk else "sky130A"
             try:
                 try:
                     from dft.dft_engine import DFTEngine
@@ -1511,7 +1511,7 @@ ________________________________________________________________________________
         if step_name == "LVS":
             self.term_log.append("\n[SIGNOFF] Running Layout Versus Schematic (LVS) Verification...")
             base = self.ide.get_context()[1] or "design"
-            pdk_name = self.active_pdk.get("name", "sky130") if self.active_pdk else "sky130"
+            pdk_name = self.active_pdk.get("name", "sky130A") if self.active_pdk else "sky130A"
             try:
                 try:
                     from lvs.lvs_engine import LVSEngine
@@ -1536,7 +1536,7 @@ ________________________________________________________________________________
         if step_name in ["GLS", "SDF"]:
             self.term_log.append("\n[SIGNOFF] Running Gate-Level Timing Simulation (GLS & SDF)...")
             base = self.ide.get_context()[1] or "design"
-            pdk_name = self.active_pdk.get("name", "sky130") if self.active_pdk else "sky130"
+            pdk_name = self.active_pdk.get("name", "sky130A") if self.active_pdk else "sky130A"
             try:
                 try:
                     from simulation.gls_engine import GLSEngine
@@ -1567,7 +1567,7 @@ ________________________________________________________________________________
         if step_name == "Fill":
             self.term_log.append("\n[PHYSICAL] Running Decap & Metal Density Fill...")
             base = self.ide.get_context()[1] or "design"
-            pdk_name = self.active_pdk.get("name", "sky130") if self.active_pdk else "sky130"
+            pdk_name = self.active_pdk.get("name", "sky130A") if self.active_pdk else "sky130A"
             try:
                 try:
                     from tapeout.fill_engine import TapeoutEngine
@@ -1586,7 +1586,7 @@ ________________________________________________________________________________
         if step_name in ("Tapeout", "Export"):
             self.term_log.append("\n[SIGNOFF] Compiling Final Foundry Tapeout Manifest...")
             base = self.ide.get_context()[1] or "design"
-            pdk_name = self.active_pdk.get("name", "sky130") if self.active_pdk else "sky130"
+            pdk_name = self.active_pdk.get("name", "sky130A") if self.active_pdk else "sky130A"
             try:
                 try:
                     from tapeout.fill_engine import TapeoutEngine
@@ -1716,13 +1716,26 @@ read_lef "{self._make_portable_pdk_path(self.active_pdk['lef'])}"
                 # warning STA-1140 to keep log clean.
                 tcl_content += "catch { suppress_message STA 1140 }\n"
                 tcl_content += f"define_corners {' '.join(corner_names)}\n"
+                pdk_name = self.active_pdk.get("family") or self.active_pdk.get("name", "")
+                pdk_root = self.active_pdk.get("root") or os.path.dirname(os.path.dirname(self.active_pdk.get("tlef", "") or "")) or os.path.expanduser(f"~/.silis/pdks/{pdk_name}")
+                ssa_corners = SSAForge.get(pdk_name, "corners", default={}) or {}
                 for c_name, lib_path in target_corners.items():
-                    tcl_content += f'read_liberty -corner {c_name} "{self._make_portable_pdk_path(lib_path)}"\n'
+                    c_libs = (ssa_corners.get(c_name, {}) or {}).get("libs") or [lib_path]
+                    for lp in c_libs:
+                        lp_res = lp.replace("${PDK_ROOT}", pdk_root) if pdk_root else lp
+                        tcl_content += f'read_liberty -corner {c_name} "{self._make_portable_pdk_path(lp_res)}"\n'
                 for lib in macro_libs:
                     for c_name in corner_names:
                         tcl_content += f'read_liberty -corner {c_name} "{self._make_portable_pdk_path(lib)}"\n'
             else:
-                tcl_content += f"""read_liberty "{self._make_portable_pdk_path(self.active_pdk['lib'])}"\n"""
+                pdk_name = self.active_pdk.get("family") or self.active_pdk.get("name", "")
+                pdk_root = self.active_pdk.get("root") or os.path.dirname(os.path.dirname(self.active_pdk.get("tlef", "") or "")) or os.path.expanduser(f"~/.silis/pdks/{pdk_name}")
+                ssa_corners = SSAForge.get(pdk_name, "corners", default={}) or {}
+                def_c = SSAForge.get(pdk_name, "default_corner", default="") or ""
+                c_libs = (ssa_corners.get(def_c, {}) or {}).get("libs") or [self.active_pdk['lib']]
+                for lp in c_libs:
+                    lp_res = lp.replace("${PDK_ROOT}", pdk_root) if pdk_root else lp
+                    tcl_content += f'read_liberty "{self._make_portable_pdk_path(lp_res)}"\n'
                 for lib in macro_libs:
                     tcl_content += f"""read_liberty "{self._make_portable_pdk_path(lib)}"\n"""
                         

@@ -901,8 +901,8 @@ class Pipeline:
     def spec_pdn(
         self,
         enable_ring: bool = True,
-        ring_width: float = 5.0,
-        ring_spacing: float = 2.0,
+        ring_width: Optional[float] = None,
+        ring_spacing: Optional[float] = None,
         ring_offset: Optional[float] = None,
         ring_h_layer: Optional[str] = None,
         ring_v_layer: Optional[str] = None,
@@ -1253,7 +1253,7 @@ class Pipeline:
         _pad_pin_v = ic_cfg.get("pad_pin_ver_layer", "M3")
         lines = [
             "# === FULL-CHIP I/O PAD RING GENERATION ===",
-            "catch { make_tracks }",
+            self._make_tracks_cmd(),
             "proc _resolve_pin_net {pname} {",
             "    set blk [ord::get_db_block]",
             "    set bterm [$blk findBTerm $pname]",
@@ -1718,7 +1718,7 @@ class Pipeline:
         return lines
 
     @staticmethod
-    def _build_power_switch_pdn_feeders_tcl(resolved: Dict[str, Any], pdk_name: str = "sky130") -> List[str]:
+    def _build_power_switch_pdn_feeders_tcl(resolved: Dict[str, Any], pdk_name: str = SSAForge.DEFAULT_PDK) -> List[str]:
         """Straps every POWER_SWITCH.VDDG pin physically onto an always-on vertical trunk tied to the core VDD mesh."""
         active_pds = resolved.get("active_pds", [])
         psw_spec = resolved.get("psw_spec", {})
@@ -2447,14 +2447,14 @@ class Pipeline:
         spec = getattr(self, "_spec_fps", {})
         fp_spec = spec.get("floorplan", {})
         io_spec = spec.get("iopins", {"mode": "chip"})
-        pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
+        pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
         site_cfg = SSAForge.get_site_config(pdk_name)
         ic_cfg = SSAForge.get_interconnect(pdk_name)
         tap_aliases = SSAForge.get_alias_category(pdk_name, "tapcells")
         pdn_spec = spec.get("pdn", {"enable_ring": True, "enable_trunks": True, "trunk_width": 3.2})
         tap_spec = spec.get("tapcells", {
             "distance": SSAForge.get(pdk_name, "tap_dist", default=14.0),
-            "tapcell_master": tap_aliases.get("default", SSAForge.get(pdk_name, "tap_cell", default="tap_cell_default")),
+            "tapcell_master": (SSAForge._get_raw_alias_dict(pdk_name).get("tap_cell") or (SSAForge._get_raw_alias_dict(pdk_name).get("ssa", {}) or {}).get("tap_cell") or tap_aliases.get("default", SSAForge.get(pdk_name, "tap_cell", default="tap_cell_default"))),
         })
         resolved = self._resolve_power_and_shifter_config()
         regions = resolved["regions"]
@@ -2593,7 +2593,7 @@ class Pipeline:
             if is_gf180:
                 lines.extend([
                     "# === 5. FULL-CHIP I/O PAD RING GENERATION (GF180MCU) ===",
-                    "catch { make_tracks }",
+                    self._make_tracks_cmd(),
                     "proc _resolve_pin_net {pname} {",
                     "    set blk [ord::get_db_block]",
                     "    set bterm [$blk findBTerm $pname]",
@@ -2670,7 +2670,7 @@ class Pipeline:
             min_dist = io_spec.get("min_distance", 0.5)
             lines.extend([
                 "# === 5. BLOCK PIN PLACEMENT ===",
-                "catch { make_tracks }",
+                self._make_tracks_cmd(),
                 f'place_pins -hor_layers "{hor_lyr}" -ver_layers "{ver_lyr}" -corner_avoidance {corn_avoid} -min_distance {min_dist}',
                 "",
             ])
@@ -2739,8 +2739,9 @@ class Pipeline:
         lines.extend(self._build_power_switch_tcl(resolved, replace_existing=False))
 
         # 7. PDN POWER GRID & PAD TRUNK SYNTHESIS
+        _dbu_val = int((SSAForge.get_site_config(pdk_name) or {}).get("dbu") or 1000)
         trunk_w = pdn_spec.get("trunk_width", 3.2)
-        trunk_w_dbu = int(round(trunk_w * 1000))
+        trunk_w_dbu = int(round(trunk_w * _dbu_val))
         enable_ring = pdn_spec.get("enable_ring", True)
         enable_trunks = pdn_spec.get("enable_trunks", True)
         rail_layer_cfg = pdn_spec.get("rail_layer")
@@ -2754,6 +2755,9 @@ class Pipeline:
             "set _tech [::ord::get_db_tech]",
         ])
 
+        _raw_ssa = (SSAForge._get_raw_alias_dict(pdk_name) or {})
+        _pdn_def = _raw_ssa.get("pdn_defaults", {}) or {}
+
         if rail_layer_cfg:
             lines.append(f'set _pdn_bot "{rail_layer_cfg}"')
         else:
@@ -2762,7 +2766,7 @@ class Pipeline:
         if stripe_layer_cfg:
             lines.append(f'set _pdn_top "{stripe_layer_cfg}"')
         else:
-            lines.append(f'set _pdn_top "{ic_cfg.get("v_stripe_layer")}"')
+            lines.append(f'set _pdn_top "{_pdn_def.get("v_layer") or ic_cfg.get("v_stripe_layer")}"')
 
         for spd in active_pds_for_sw:
             spd_name = spd["name"]
@@ -2783,59 +2787,109 @@ class Pipeline:
         ])
         lines.extend(self._build_global_connect_tcl(resolved))
 
-        s_width = stripe_w_cfg if stripe_w_cfg is not None else 1.6
-        s_pitch = stripe_p_cfg if stripe_p_cfg is not None else 27.2
-        s_offset = s_pitch / 2.0
+        s_width = stripe_w_cfg if stripe_w_cfg is not None else (_pdn_def.get("v_width") or 1.6)
+        s_pitch = stripe_p_cfg if stripe_p_cfg is not None else (_pdn_def.get("v_pitch") or 27.2)
+        s_offset = _pdn_def.get("v_offset") if _pdn_def.get("v_offset") is not None else (s_pitch / 2.0)
 
         if rail_w_cfg is not None:
             r_width_val = rail_w_cfg
-        elif rail_layer_cfg and "metal1" in rail_layer_cfg.lower():
-            r_width_val = 0.90
-        elif rail_layer_cfg and ("m1" in rail_layer_cfg.lower() and len(rail_layer_cfg) == 2):
-            r_width_val = 0.018
         else:
-            r_width_val = 0.48
+            r_width_val = float(_pdn_def.get("rail_width") or 0.48)
 
-        ring_w = pdn_spec.get("ring_width") or 5.0
-        ring_s = pdn_spec.get("ring_spacing") or 2.0
-        ring_off = float(pdn_spec.get("ring_offset") or 5.0)
+        ring_w = pdn_spec.get("ring_width") or _pdn_def.get("ring_width") or 5.0
+        ring_vw = _pdn_def.get("ring_v_width") or ring_w
+        ring_hw = _pdn_def.get("ring_h_width") or ring_w
+        ring_s = pdn_spec.get("ring_spacing") or _pdn_def.get("ring_spacing") or 2.0
+        ring_off = float(pdn_spec.get("ring_offset") or _pdn_def.get("ring_core_offset") or 5.0)
         if active_pds_for_sw and ring_off < 10.0:
             ring_off = 10.0
-        ring_h = pdn_spec.get("ring_h_layer") or ic_cfg.get("ring_h_layer") or ic_cfg["top_mesh_layer"]
-        ring_v = pdn_spec.get("ring_v_layer") or ic_cfg.get("ring_v_layer") or ic_cfg["trunk_layer"]
+        ring_h = pdn_spec.get("ring_h_layer") or _pdn_def.get("ring_h_layer") or ic_cfg.get("ring_h_layer") or ic_cfg["top_mesh_layer"]
+        ring_v = pdn_spec.get("ring_v_layer") or _pdn_def.get("ring_v_layer") or ic_cfg.get("ring_v_layer") or ic_cfg["trunk_layer"]
+        _pins_list = _pdn_def.get("pins") or []
+        _pins_arg = f' -pins {{{" ".join(_pins_list)}}}' if _pins_list else ""
         lines.extend([
             "",
             "set_voltage_domain -name {Core} -power {VDD} -ground {VSS}",
-            "define_pdn_grid -name {grid_top} -voltage_domains {Core}",
+            f"define_pdn_grid -name {{grid_top}} -voltage_domains {{Core}}{_pins_arg}",
         ])
         if enable_ring:
             lines.extend([
-                f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v} {ring_h}" -widths {{{ring_w} {ring_w}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}}',
-                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins',
-                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{VDD}}',
-                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset + (s_pitch / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+                f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v} {ring_h}" -widths {{{ring_vw} {ring_hw}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}}',
             ])
-            if pdn_spec.get("enable_h_stripes", True):
-                _hs_l = pdn_spec.get("h_stripe_layer") or ic_cfg.get("h_stripe_layer") or ring_h
-                _hs_w = float(pdn_spec.get("h_stripe_width") or s_width)
-                _hs_p = float(pdn_spec.get("h_stripe_pitch") or (s_pitch * 2.0))
-                _hs_o = float(pdn_spec.get("h_stripe_offset") or s_offset)
+            _fp_stripes = _pdn_def.get("followpin_stripes") or []
+            if _fp_stripes:
+                for _fs in _fp_stripes:
+                    _fp_cmd = f'add_pdn_stripe -grid {{grid_top}} -layer {_fs["layer"]} -width {{{_fs.get("width", r_width_val)}}}'
+                    if "pitch" in _fs:
+                        _fp_cmd += f' -pitch {{{_fs["pitch"]}}}'
+                    if "offset" in _fs:
+                        _fp_cmd += f' -offset {{{_fs["offset"]}}}'
+                    _fp_cmd += ' -followpins'
+                    lines.append(_fp_cmd)
+            else:
+                lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins')
+            _s_w = float(pdn_spec.get("v_stripe_width") or _pdn_def.get("v_width") or s_width)
+            _s_p = float(pdn_spec.get("v_stripe_pitch") or _pdn_def.get("v_pitch") or s_pitch)
+            _s_sp = _pdn_def.get("v_spacing")
+            if _s_sp is not None:
+                lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -spacing {{{_s_sp}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -extend_to_core_ring')
+            else:
                 lines.extend([
-                    f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring -nets {{VDD}}',
-                    f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o + (_hs_p / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{VDD}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{s_offset + (_s_p / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
                 ])
-            lines.extend([
-                'add_pdn_connect -grid {grid_top} -layers "$_pdn_bot $_pdn_top"',
-                f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v} {ring_h}"',
-            ])
+            if pdn_spec.get("enable_h_stripes", True):
+                _hs_l = pdn_spec.get("h_stripe_layer") or _pdn_def.get("h_layer") or ic_cfg.get("h_stripe_layer") or ring_h
+                _hs_w = float(pdn_spec.get("h_stripe_width") or _pdn_def.get("h_width") or s_width)
+                _hs_p = float(pdn_spec.get("h_stripe_pitch") or _pdn_def.get("h_pitch") or (s_pitch * 2.0))
+                _hs_o = float(pdn_spec.get("h_stripe_offset") or _pdn_def.get("h_offset") or s_offset)
+                _hs_sp = _pdn_def.get("h_spacing")
+                if _hs_sp is not None:
+                    lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -spacing {{{_hs_sp}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring')
+                else:
+                    lines.extend([
+                        f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring -nets {{VDD}}',
+                        f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o + (_hs_p / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+                    ])
+            _conn_pairs = _pdn_def.get("connect_pairs") or []
+            if _conn_pairs:
+                for _cp in _conn_pairs:
+                    lines.append(f'add_pdn_connect -grid {{grid_top}} -layers "{_cp[0]} {_cp[1]}"')
+            else:
+                lines.extend([
+                    'add_pdn_connect -grid {grid_top} -layers "$_pdn_bot $_pdn_top"',
+                    f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v} {ring_h}"',
+                ])
         else:
-            off_vss = s_offset + (s_pitch / 2.0)
-            lines.extend([
-                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins',
-                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -nets {{VDD}}',
-                f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{off_vss}}} -nets {{VSS}}',
-                'add_pdn_connect -grid {grid_top} -layers "$_pdn_bot $_pdn_top"',
-            ])
+            _fp_stripes = _pdn_def.get("followpin_stripes") or []
+            if _fp_stripes:
+                for _fs in _fp_stripes:
+                    _fp_cmd = f'add_pdn_stripe -grid {{grid_top}} -layer {_fs["layer"]} -width {{{_fs.get("width", r_width_val)}}}'
+                    if "pitch" in _fs:
+                        _fp_cmd += f' -pitch {{{_fs["pitch"]}}}'
+                    if "offset" in _fs:
+                        _fp_cmd += f' -offset {{{_fs["offset"]}}}'
+                    _fp_cmd += ' -followpins'
+                    lines.append(_fp_cmd)
+            else:
+                lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins')
+            _s_w = float(pdn_spec.get("v_stripe_width") or _pdn_def.get("v_width") or s_width)
+            _s_p = float(pdn_spec.get("v_stripe_pitch") or _pdn_def.get("v_pitch") or s_pitch)
+            _s_sp = _pdn_def.get("v_spacing")
+            if _s_sp is not None:
+                lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -spacing {{{_s_sp}}} -pitch {{{_s_p}}} -offset {{{s_offset}}}')
+            else:
+                off_vss = s_offset + (_s_p / 2.0)
+                lines.extend([
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -nets {{VDD}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{off_vss}}} -nets {{VSS}}',
+                ])
+            _conn_pairs = _pdn_def.get("connect_pairs") or []
+            if _conn_pairs:
+                for _cp in _conn_pairs:
+                    lines.append(f'add_pdn_connect -grid {{grid_top}} -layers "{_cp[0]} {_cp[1]}"')
+            else:
+                lines.append('add_pdn_connect -grid {grid_top} -layers "$_pdn_bot $_pdn_top"')
 
         for spd in active_pds_for_sw:
             spd_name = spd["name"]
@@ -2858,7 +2912,10 @@ class Pipeline:
             )
             if spd_w >= 40.0:
                 if has_ring_clr:
-                    lines.append(f'add_pdn_ring -grid {{{grid_n}}} -layers "{ring_v} {ring_h}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}')
+                    _drw = min(2.0, float(ring_vw))
+                    _drh = min(2.0, float(ring_hw))
+                    _dro = min(2.0, float(ring_off))
+                    lines.append(f'add_pdn_ring -grid {{{grid_n}}} -layers "{ring_v} {ring_h}" -widths {{{_drw} {_drh}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{_dro} {_dro}}}')
                 lines.extend([
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_bot -width {{0.48}} -followpins',
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{{d_pwr}}}',
@@ -2881,7 +2938,7 @@ class Pipeline:
             if (not _m_lef or not os.path.isfile(_m_lef)) and _m_master:
                 _macros_dir = getattr(self.project, "macros_dir", "") or ""
                 _cands = [
-                    os.path.join(os.path.expanduser("~"), ".silis", "macrocache", pdk_name or "sky130", _m_master, f"{_m_master}.lef"),
+                    os.path.join(os.path.expanduser("~"), ".silis", "macrocache", pdk_name or SSAForge.DEFAULT_PDK, _m_master, f"{_m_master}.lef"),
                 ]
                 if _macros_dir:
                     _cands.append(os.path.join(_macros_dir, f"{_m_master}.lef"))
@@ -2926,11 +2983,14 @@ class Pipeline:
                     if _ml not in _obs:
                         _obs.append(_ml)
             _obs_cl = f"-obstructions {{{' '.join(_obs)}}}" if _obs else ""
-            _pg_top = next((l for l in (_h_l_chk, _v_l_chk, ic_cfg.get("pin_hor_layer", "M3"), ic_cfg.get("pin_ver_layer", "M2")) if l in _pg_set), None)
+            _pg_top = next((l for l in (_h_l_chk, _v_l_chk, ic_cfg.get("pin_hor_layer"), ic_cfg.get("pin_ver_layer")) if l and l in _pg_set), None)
             if _mode == "macro_ring_only" or (_mode == "auto" and _h_l_chk in _obs_set):
+                _mrw = min(2.0, float(ring_vw))
+                _mrh = min(2.0, float(ring_hw))
+                _mro = min(2.0, float(ring_off))
                 lines.extend([
                     f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
-                    f'add_pdn_ring -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
+                    f'add_pdn_ring -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}" -widths {{{_mrw} {_mrh}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{_mro} {_mro}}}',
                     f'add_pdn_connect -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}"',
                 ])
                 if _pg_top and _pg_top not in (_v_l_chk, _h_l_chk):
@@ -3213,6 +3273,31 @@ class Pipeline:
         tcl_script = "\n".join(lines) + "\n"
         return tcl_script
 
+    def _make_tracks_cmd(self) -> str:
+        """Return PDK-configured make_tracks.tcl + setRC.tcl source commands or fallback."""
+        from pdkmanagers.pdk.manager import SSAForge
+        pdk_name = getattr(self.project, "pdk", "") or ""
+        pdk_root = ""
+        if hasattr(self, "backend") and isinstance(getattr(self.backend, "active_pdk", None), dict):
+            pdk_root = self.backend.active_pdk.get("root", "")
+        if not pdk_root and pdk_name:
+            pdk_root = os.path.expanduser(f"~/.silis/pdks/{pdk_name}")
+        paths = SSAForge.get(pdk_name, "paths", default={}) or {}
+        cmds = []
+        mt = paths.get("make_tracks_tcl", "")
+        if mt and pdk_root:
+            mt = mt.replace("${PDK_ROOT}", pdk_root)
+        if mt and os.path.isfile(mt):
+            cmds.append(f'source "{mt}"')
+        else:
+            cmds.append("catch { make_tracks }")
+        rc = paths.get("set_rc_tcl", "")
+        if rc and pdk_root:
+            rc = rc.replace("${PDK_ROOT}", pdk_root)
+        if rc and os.path.isfile(rc):
+            cmds.append(f'source "{rc}"')
+        return "\n".join(cmds)
+
     def run_fps(self, tcl_out_path: Optional[str] = None, fresh: bool = True) -> bool:
         """
         Unified FloorPlan Synthesis (FPS) Orchestrator.
@@ -3230,7 +3315,7 @@ class Pipeline:
         fp_blockages = fp_spec.get("blockages", [])
         resolved = self._resolve_power_and_shifter_config()
         regions = resolved["regions"]
-        pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
+        pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
         site_cfg = SSAForge.get_site_config(pdk_name)
         def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
         stage_def = os.path.join(self.project.results_dir, f"{self.project.top_module}_floorplan.def").replace("\\", "/")
@@ -3801,7 +3886,7 @@ class Pipeline:
             placed_def = os.path.join(self.project.results_dir, f"{self.project.top_module}_placed.def").replace("\\", "/")
             idp = f"{init_density_penalty:.5e}"
             resolved = self._load_fps_power_spec()
-            pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
+            pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
 
             post_gpl_lines = self._tcl_site_snap_helpers()
             # Re-synthesize power switches on real placed stdcell coordinates if adaptive_placement is enabled
@@ -3980,7 +4065,7 @@ write_def "{placed_def}"
             safe_cp_tcl = self._tcl_safe_check_placement()
             resolved_gc = self._load_fps_power_spec()
             gc_tcl = "\n".join(self._build_global_connect_tcl(resolved_gc))
-            pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
+            pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
             ic_cfg = SSAForge.get_interconnect(pdk_name)
             rc_layer = ic_cfg.get("rc_layer") or (ic_cfg.get("pin_ver_layer") or ic_cfg.get("min_layer", ""))
             tcl = f"""set tech [::ord::get_db_tech]
@@ -4131,7 +4216,7 @@ write_def "{cts_def}"
 
         if not tcl:
             # Universal Decap & Standard Cell Gap Filler Synthesis Script resolved from SSAForge
-            pdk_name = getattr(self.project, "pdk", "sky130") or "sky130"
+            pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
             fill_dict = SSAForge.get_alias_category(pdk_name, "fillers")
             decap_dict = SSAForge.get_alias_category(pdk_name, "decaps")
             f_list = list(fill_dict.values()) if fill_dict else (SSAForge.get(pdk_name, "fillers", default=[]) or [])
@@ -4296,7 +4381,7 @@ puts "SILIS_FILL_DONE"
                 bsdl_path = os.path.join(res_dir, f"{self.project.top_module}.bsdl")
                 generate_bsdl_spec(
                     top_module=self.project.top_module,
-                    pdk_name=getattr(self.project, "pdk", "sky130"),
+                    pdk_name=getattr(self.project, "pdk", SSAForge.DEFAULT_PDK),
                     output_path=bsdl_path,
                     device_id=dft_cfg.device_id,
                     ir_length=dft_cfg.ir_length,
@@ -4522,7 +4607,7 @@ puts "SILIS_FILL_DONE"
     def export_macro(
         self,
         macro_name: Optional[str] = None,
-        pdk_name: str = "sky130",
+        pdk_name: str = SSAForge.DEFAULT_PDK,
         corners: Optional[List[Tuple[str, str, int, str]]] = None,
         def_path: Optional[str] = None,
         gds_path: Optional[str] = None,

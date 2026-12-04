@@ -19,8 +19,8 @@ log = logging.getLogger("silis.sc_bridge")
 
 # Mapping: SiliconCompiler canonical names -> Silis SSAForge PDK names
 _SC_TO_SILIS_PDK = {
-    "skywater130": "sky130",
-    "sky130": "sky130",
+    "skywater130": "sky130A",
+    "sky130a": "sky130A",
     "ihp130": "ihp130",
     "gf180": "gf180",
     "gf180mcu": "gf180",
@@ -50,7 +50,7 @@ class SilisSCPDKAdapter:
 
     def _resolve_pdk_dir(self) -> str:
         name_map = {
-            "sky130": "sky130A",
+            "sky130A": "sky130A",
             "gf180": "gf180mcuD",
             "ihp130": "ihp130_sg13g2",
             "asap7": "asap7",
@@ -263,7 +263,7 @@ def from_sc(chip, work_dir: Optional[str] = None):
         sc_pdk = chip.get("option", "pdk")
     except Exception:
         pass
-    pdk_adapter = SilisSCPDKAdapter(sc_pdk or "sky130")
+    pdk_adapter = SilisSCPDKAdapter(sc_pdk or "sky130A")
     silis_pdk = pdk_adapter.silis_pdk_name
 
     # 2. Work directory setup
@@ -390,7 +390,7 @@ def to_sc(pipe):
                 except Exception:
                     pass
             try:
-                sc_pdk_name = "skywater130" if "sky130" in proj.pdk.lower() else proj.pdk
+                sc_pdk_name = "skywater130" if str(proj.pdk).lower() in ("sky130a", "sky130b", "stdcell_lib") else proj.pdk
                 chip.set_pdk(sc_pdk_name)
             except Exception:
                 pass

@@ -82,8 +82,19 @@ class PDKSetupAgent:
             return resp.read()
 
     def list_remote(self) -> Dict[str, Any]:
-        raw = self._fetch_remote_bytes("index.json")
-        return json.loads(raw.decode("utf-8"))
+        cache_path = self.ssa_dir / "index_cache.json"
+        try:
+            raw = self._fetch_remote_bytes("index.json")
+            data = json.loads(raw.decode("utf-8"))
+            try:
+                self._atomic_write_json(cache_path, data)
+            except Exception:
+                pass
+            return data
+        except Exception:
+            if cache_path.is_file():
+                return json.loads(cache_path.read_text())
+            raise
 
     def sync(self) -> List[str]:
         self.ensure_layout()
@@ -117,6 +128,27 @@ class PDKSetupAgent:
         if not cpath.is_file():
             raise FileNotFoundError(f"No config.json found for PDK '{pdk_id}'")
         return json.loads(cpath.read_text())
+
+    def install(self, pdk_id: str, version: Optional[str] = None, set_default: bool = False) -> Dict[str, Any]:
+        """Install a PDK using its contracted fetch.py from silis-pdk-configs."""
+        import importlib.util
+        import tempfile
+        cfg = self._load_pdk_config(pdk_id)
+        ver_name = version or cfg.get("default_version", "")
+        ver_dict = cfg.get("versions", {}).get(ver_name, {})
+        repo = Path(os.environ.get("SILIS_PDK_CONFIG_REPO", "") or (self.home / "pdk-configs"))
+        fetch_py = repo / "pdks" / pdk_id.lower() / "fetch.py"
+        if not fetch_py.is_file():
+            fetch_py = repo / "pdks" / pdk_id / "fetch.py"
+        if not fetch_py.is_file():
+            raise FileNotFoundError(f"Missing fetch.py for {pdk_id} at {fetch_py}")
+        spec = importlib.util.spec_from_file_location(f"silis_fetch_{pdk_id}", str(fetch_py))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        dest = self.pdks_dir / "_downloads" / pdk_id / (ver_name or "default")
+        dest.mkdir(parents=True, exist_ok=True)
+        mod.fetch(dest, ver_dict, None)
+        return self.install_from_path(pdk_id, str(dest), version_hash=ver_name or None, set_default=set_default)
 
     def install_from_path(self, pdk_id: str, src_path: str, version_hash: Optional[str] = None, set_default: bool = False) -> Dict[str, Any]:
         self.ensure_layout()

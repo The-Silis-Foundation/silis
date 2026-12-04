@@ -80,7 +80,7 @@ class Project:
 
         self.name: str = self.config.get("project_name", os.path.basename(self.root_dir))
         self.top_module: str = self.config.get("top_module", self.name)
-        self.pdk: str = resolve_pdk_name(self.config.get("pdk", "sky130"))
+        self.pdk: str = resolve_pdk_name(self.config.get("pdk", "sky130A"))
         self.macros: List[str] = list(self.config.get("macros", []))
         self.auto_sdc: bool = bool(self.config.get("auto_sdc", False))
         self.vhdl_std: str = self.config.get("vhdl_std", "08")
@@ -633,7 +633,7 @@ class Project:
             return candidates_with_gds[0]
         elif candidates:
             return candidates[0]
-        elif pdk_name in ("sky130", "sky130a", "sky130b", "default", "") and pdk_mgr.configs:
+        elif pdk_name in ("sky130a", "sky130b", "default", "") and pdk_mgr.configs:
             return pdk_mgr.configs[0]
         return None
 
@@ -1237,7 +1237,7 @@ class Project:
         cls,
         name: str,
         top: Optional[str] = None,
-        pdk: str = "sky130",
+        pdk: str = "sky130A",
         loc: Optional[str] = None,
         rtl: Optional[List[str]] = None,
         tb: Optional[List[str]] = None,

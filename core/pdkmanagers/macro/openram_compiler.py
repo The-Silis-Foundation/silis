@@ -24,9 +24,10 @@ def canonical_sram_name(
     num_rw_ports: int = 1,
     num_r_ports: int = 0,
     num_w_ports: int = 0,
-    tech_name: str = "sky130",
+    tech_name: str = "sky130A",
 ) -> str:
     """Returns canonical OpenRAM macro identifier (e.g., sram_512byte_1rw_32x128_8)."""
+    tech_family = tech_name[:-1].lower() if tech_name.lower() in ("sky130a", "sky130b") else tech_name
     cap_bytes = (int(word_size) * int(num_words)) // 8
     if cap_bytes >= 1024 and cap_bytes % 1024 == 0:
         cap_label = f"{cap_bytes // 1024}kbyte"
@@ -38,7 +39,7 @@ def canonical_sram_name(
         ports = "1rw1r"
     else:
         ports = f"{num_rw_ports}rw{num_r_ports}r{num_w_ports}w"
-    return f"{tech_name}_sram_{cap_label}_{ports}_{word_size}x{num_words}_{write_size}"
+    return f"{tech_family}_sram_{cap_label}_{ports}_{word_size}x{num_words}_{write_size}"
 
 
 class OpenRAMCompiler:
@@ -61,7 +62,7 @@ class OpenRAMCompiler:
         num_spare_rows: int = 1,
         num_spare_cols: int = 1,
         route_supplies: str = "ring",
-        tech_name: str = "sky130",
+        tech_name: str = "sky130A",
         pdk_root: Optional[str] = None,
         macro_name: Optional[str] = None,
         output_dir: Optional[str] = None,
@@ -91,7 +92,7 @@ class OpenRAMCompiler:
             tech_name=tech_name,
         )
         _silis_home = os.environ.get("SILIS_HOME") or os.path.expanduser("~/.silis")
-        _canon_pdk = "sky130A" if tech_name in ("sky130", "sky130A", "sky130a") else tech_name
+        _canon_pdk = "sky130A" if tech_name.lower() in ("sky130a", "sky130b") else tech_name
         _openram_dir = os.path.abspath(os.path.join(_silis_home, "macrocache", _canon_pdk, "openram", name))
         _legacy_dir = os.path.abspath(os.path.join(_silis_home, "macrocache", tech_name, name))
         if output_dir:

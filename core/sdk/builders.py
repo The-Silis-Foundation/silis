@@ -102,7 +102,7 @@ class PDNBuilder:
         self._pipe = pipeline
         self._cfg: Dict[str, Any] = dict(getattr(pipeline, "_spec_fps", {}).get("pdn", {}))
 
-    def with_ring(self, enabled: bool = True, v_layer: Optional[str] = None, h_layer: Optional[str] = None, width: float = 5.0, spacing: float = 2.0, offset: Optional[float] = None) -> "PDNBuilder":
+    def with_ring(self, enabled: bool = True, v_layer: Optional[str] = None, h_layer: Optional[str] = None, width: Optional[float] = None, spacing: Optional[float] = None, offset: Optional[float] = None) -> "PDNBuilder":
         self._cfg.update({"enable_ring": enabled, "ring_v_layer": v_layer, "ring_h_layer": h_layer, "ring_width": width, "ring_spacing": spacing, "ring_offset": offset})
         return self
 
