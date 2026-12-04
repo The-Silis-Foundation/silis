@@ -253,10 +253,10 @@ class PDNSpec:
     macro_pdn: MacroPDNSpec = field(default_factory=MacroPDNSpec)
     trunk_mode: str = "targeted_odb"  # targeted_odb | openroad_native | off
     trunk_layer: Optional[str] = None
-    trunk_width: float = 3.2
+    trunk_width: Optional[float] = None
     dogleg_to_domain_ring: bool = True
     domain_pdn: Dict[str, DomainPDNSpec] = field(default_factory=dict)
-    tap_distance: float = 14.0
+    tap_distance: Optional[float] = None
     tapcell_master: Optional[str] = None
     endcap_cpp: Optional[int] = None
     endcap_master: Optional[str] = None
@@ -265,16 +265,37 @@ class PDNSpec:
     def resolve_defaults(self, pdk_name: Optional[str] = None) -> "PDNSpec":
         ssa = _ssa()
         ic = ssa.get_interconnect(pdk_name)
+        pdn_def = ssa.get_pdn_defaults(pdk_name) if hasattr(ssa, "get_pdn_defaults") else {}
         if not self.ring.v_layer:
-            self.ring.v_layer = ic.get("ring_v_layer")
+            self.ring.v_layer = pdn_def.get("ring_v_layer") or ic.get("ring_v_layer")
         if not self.ring.h_layer:
-            self.ring.h_layer = ic.get("ring_h_layer")
+            self.ring.h_layer = pdn_def.get("ring_h_layer") or ic.get("ring_h_layer")
+        if self.ring.widths is None and (pdn_def.get("ring_v_width") is not None or pdn_def.get("ring_width") is not None):
+            vw = float(pdn_def.get("ring_v_width") or pdn_def.get("ring_width"))
+            hw = float(pdn_def.get("ring_h_width") or pdn_def.get("ring_width") or vw)
+            self.ring.widths = [vw, hw]
+        if self.ring.spacings is None and pdn_def.get("ring_spacing") is not None:
+            sp = float(pdn_def.get("ring_spacing"))
+            self.ring.spacings = [sp, sp]
+        if self.ring.core_offsets is None and pdn_def.get("ring_core_offset") is not None:
+            off = float(pdn_def.get("ring_core_offset"))
+            self.ring.core_offsets = [off, off]
         if not self.rail_layer:
-            self.rail_layer = ic.get("rail_layer")
+            self.rail_layer = pdn_def.get("rail_layer") or ic.get("rail_layer")
         if self.rail_width is None:
-            self.rail_width = float(ic.get("rail_width", 0.48))
+            rw = pdn_def.get("rail_width") or ic.get("rail_width")
+            if rw is not None:
+                self.rail_width = float(rw)
         if not self.trunk_layer:
-            self.trunk_layer = ic.get("trunk_layer")
+            self.trunk_layer = pdn_def.get("trunk_layer") or ic.get("trunk_layer")
+        if self.trunk_width is None:
+            tw = pdn_def.get("trunk_width") or pdn_def.get("ring_v_width") or pdn_def.get("ring_width")
+            if tw is not None:
+                self.trunk_width = float(tw)
+        if self.tap_distance is None:
+            td = pdn_def.get("tap_distance") or ssa.get(pdk_name, "tap_dist", default=None)
+            if td is not None:
+                self.tap_distance = float(td)
         if not self.tapcell_master:
             self.tapcell_master = ssa.get(pdk_name, "tap_cell", default=None)
         return self

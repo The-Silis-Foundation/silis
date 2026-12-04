@@ -476,6 +476,35 @@ class SSAForge:
         }
 
     @classmethod
+    def get_pdn_defaults(cls, pdk_name: Optional[str] = None) -> dict:
+        """Returns declarative PDN defaults (ring, followpins, stripes, connections, tap_distance) for the PDK."""
+        cls._ensure_initialized()
+        raw = cls._get_raw_alias_dict(pdk_name)
+        pdn_def = dict(raw.get("pdn_defaults") or {})
+        ic = cls.get_interconnect(pdk_name)
+        pdn_def.setdefault("ring_v_layer", ic.get("ring_v_layer"))
+        pdn_def.setdefault("ring_h_layer", ic.get("ring_h_layer"))
+        pdn_def.setdefault("rail_layer", ic.get("rail_layer"))
+        pdn_def.setdefault("rail_width", ic.get("rail_width", 0.48))
+        pdn_def.setdefault("v_layer", ic.get("v_stripe_layer"))
+        pdn_def.setdefault("h_layer", ic.get("h_stripe_layer"))
+        pdn_def.setdefault("trunk_layer", ic.get("trunk_layer"))
+        pdn_def.setdefault("ring_width", 5.0)
+        pdn_def.setdefault("ring_v_width", pdn_def["ring_width"])
+        pdn_def.setdefault("ring_h_width", pdn_def["ring_width"])
+        pdn_def.setdefault("ring_spacing", 2.0)
+        pdn_def.setdefault("ring_core_offset", 5.0)
+        pdn_def.setdefault("v_width", 1.6)
+        pdn_def.setdefault("v_pitch", 27.2)
+        pdn_def.setdefault("h_width", 1.6)
+        pdn_def.setdefault("h_pitch", 54.4)
+        pdn_def.setdefault("trunk_width", 3.2)
+        if "tap_distance" not in pdn_def:
+            site = raw.get("site") or raw.get("site_config") or {}
+            pdn_def["tap_distance"] = float(site.get("tap_dist") or cls.get(pdk_name, "tap_dist", default=14.0) or 14.0)
+        return pdn_def
+
+    @classmethod
     def get_io_pad_config(cls, pdk_name: Optional[str] = None) -> dict:
         """Returns IO bond-pad masters, dimensions, and pin patterns for the PDK."""
         cls._ensure_initialized()

@@ -102,23 +102,56 @@ class PDNBuilder:
         self._pipe = pipeline
         self._cfg: Dict[str, Any] = dict(getattr(pipeline, "_spec_fps", {}).get("pdn", {}))
 
-    def with_ring(self, enabled: bool = True, v_layer: Optional[str] = None, h_layer: Optional[str] = None, width: Optional[float] = None, spacing: Optional[float] = None, offset: Optional[float] = None) -> "PDNBuilder":
-        self._cfg.update({"enable_ring": enabled, "ring_v_layer": v_layer, "ring_h_layer": h_layer, "ring_width": width, "ring_spacing": spacing, "ring_offset": offset})
+    def with_ring(
+        self,
+        enabled: bool = True,
+        v_layer: Optional[str] = None,
+        h_layer: Optional[str] = None,
+        width: Optional[float] = None,
+        spacing: Optional[float] = None,
+        offset: Optional[float] = None,
+        v_width: Optional[float] = None,
+        h_width: Optional[float] = None,
+        core_offset: Optional[float] = None,
+    ) -> "PDNBuilder":
+        self._cfg.update({
+            "enable_ring": enabled,
+            "ring_v_layer": v_layer,
+            "ring_h_layer": h_layer,
+            "ring_width": width,
+            "ring_v_width": v_width,
+            "ring_h_width": h_width,
+            "ring_spacing": spacing,
+            "ring_offset": offset if offset is not None else core_offset,
+            "ring_core_offset": core_offset if core_offset is not None else offset,
+        })
         return self
 
-    def with_followpins(self, rail_layer: Optional[str] = None, rail_width: Optional[float] = None) -> "PDNBuilder":
+    def with_followpins(self, rail_layer: Optional[str] = None, rail_width: Optional[float] = None, followpin_stripes: Optional[List[Dict[str, Any]]] = None) -> "PDNBuilder":
         self._cfg.update({"rail_layer": rail_layer, "rail_width": rail_width})
+        if followpin_stripes is not None:
+            self._cfg["followpin_stripes"] = list(followpin_stripes)
         return self
 
-    def with_v_stripes(self, layer: Optional[str] = None, width: Optional[float] = None, pitch: Optional[float] = None) -> "PDNBuilder":
+    def with_v_stripes(self, layer: Optional[str] = None, width: Optional[float] = None, pitch: Optional[float] = None, spacing: Optional[float] = None, offset: Optional[float] = None) -> "PDNBuilder":
         self._cfg.update({"stripe_layer": layer, "stripe_width": width, "stripe_pitch": pitch})
+        if spacing is not None:
+            self._cfg["v_spacing"] = spacing
+        if offset is not None:
+            self._cfg["stripe_offset"] = offset
         return self
 
-    def with_h_stripes(self, enabled: bool = True, layer: Optional[str] = None, width: Optional[float] = None, pitch: Optional[float] = None, offset: Optional[float] = None) -> "PDNBuilder":
+    def with_h_stripes(self, enabled: bool = True, layer: Optional[str] = None, width: Optional[float] = None, pitch: Optional[float] = None, offset: Optional[float] = None, spacing: Optional[float] = None) -> "PDNBuilder":
         self._cfg.update({"enable_h_stripes": enabled, "h_stripe_layer": layer, "h_stripe_width": width, "h_stripe_pitch": pitch, "h_stripe_offset": offset})
+        if spacing is not None:
+            self._cfg["h_spacing"] = spacing
         return self
 
-    def with_pad_trunks(self, enabled: bool = True, layer: Optional[str] = None, width: float = 3.2) -> "PDNBuilder":
+    def with_connections(self, connect_pairs: List[List[str]]) -> "PDNBuilder":
+        self._cfg["connect_pairs"] = [list(p) for p in connect_pairs]
+        return self
+
+    def with_pad_trunks(self, enabled: bool = True, layer: Optional[str] = None, width: Optional[float] = None) -> "PDNBuilder":
         self._cfg.update({"enable_trunks": enabled, "trunk_layer": layer, "trunk_width": width})
         return self
 
@@ -130,7 +163,7 @@ class PDNBuilder:
         self._cfg.setdefault("domain_pdn", {})[name] = overrides
         return self
 
-    def with_tapcells(self, distance: float = 14.0, master: Optional[str] = None, endcap_cpp: Optional[int] = None, endcap_master: Optional[str] = None) -> "PDNBuilder":
+    def with_tapcells(self, distance: Optional[float] = None, master: Optional[str] = None, endcap_cpp: Optional[int] = None, endcap_master: Optional[str] = None) -> "PDNBuilder":
         self._pipe.spec_tapcells(distance=distance, tapcell_master=master, endcap_cpp=endcap_cpp, endcap_master=endcap_master)
         return self
 

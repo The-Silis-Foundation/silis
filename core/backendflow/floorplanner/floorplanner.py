@@ -1517,6 +1517,97 @@ class InteractiveFloorplannerWidget(QDialog):
                     return matches[0]
         return None
 
+    @property
+    def sdk_project(self):
+        return getattr(self, "_sdk_project", None)
+
+    @sdk_project.setter
+    def sdk_project(self, proj):
+        self._sdk_project = proj
+        pdk_n = getattr(proj, "pdk", None) if proj is not None else None
+        if pdk_n:
+            self.pdk_name = pdk_n
+            if hasattr(self, "sp_ring_width"):
+                self.seed_pdk_defaults(pdk_n)
+
+    @staticmethod
+    def _pair_row(w1, w2):
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(w1)
+        lay.addWidget(w2)
+        return box
+
+    def seed_pdk_defaults(self, pdk_name=None):
+        """Seeds all PDN spinboxes and layer dropdowns from SSAForge for the active PDK."""
+        from pdkmanagers.pdk.manager import SSAForge
+        pdk = pdk_name or getattr(self, "pdk_name", None) or (getattr(self._sdk_project, "pdk", None) if getattr(self, "_sdk_project", None) else None) or SSAForge.DEFAULT_PDK
+        self.pdk_name = pdk
+        pdn_def = SSAForge.get_pdn_defaults(pdk)
+        ic_cfg = SSAForge.get_interconnect(pdk)
+        mstack = SSAForge.get_metal_stack(pdk)
+        site_cfg = SSAForge.get_site_config(pdk)
+        row_h = float(site_cfg.get("height") or site_cfg.get("height_um") or 2.72)
+        step = 0.01 if row_h < 1.0 else 0.1
+
+        h_layers = [l["name"] for l in reversed(mstack) if l.get("direction", "").upper() == "H"] or [l["name"] for l in reversed(mstack)]
+        v_layers = [l["name"] for l in reversed(mstack) if l.get("direction", "").upper() == "V"] or [l["name"] for l in reversed(mstack)]
+        all_layers = [l["name"] for l in mstack]
+
+        def _repop(cmb, items, target):
+            if not hasattr(self, cmb):
+                return
+            item_list = list(items)
+            if target and target not in item_list:
+                item_list.insert(0, target)
+            w = getattr(self, cmb)
+            w.blockSignals(True)
+            w.clear()
+            w.addItems(item_list)
+            if target and target in item_list:
+                w.setCurrentText(target)
+            w.blockSignals(False)
+
+        _repop("cmb_ring_h_layer", h_layers, pdn_def.get("ring_h_layer") or ic_cfg.get("ring_h_layer"))
+        _repop("cmb_ring_v_layer", v_layers, pdn_def.get("ring_v_layer") or ic_cfg.get("ring_v_layer"))
+        _repop("cmb_h_stripe_layer", h_layers, pdn_def.get("h_layer") or ic_cfg.get("h_stripe_layer"))
+        _repop("cmb_v_stripe_layer", v_layers, pdn_def.get("v_layer") or ic_cfg.get("v_stripe_layer"))
+        _repop("cmb_trunk_layer", v_layers, pdn_def.get("trunk_layer") or ic_cfg.get("trunk_layer"))
+        _repop("cmb_rail_layer", all_layers, pdn_def.get("rail_layer") or ic_cfg.get("rail_layer"))
+        _repop("cmb_io_hor_layer", h_layers, ic_cfg.get("pin_hor_layer"))
+        _repop("cmb_io_ver_layer", v_layers, ic_cfg.get("pin_ver_layer"))
+
+        def _seed_sp(attr, val, min_v=0.0, max_v=500.0):
+            if not hasattr(self, attr) or val is None:
+                return
+            sp = getattr(self, attr)
+            sp.blockSignals(True)
+            sp.setDecimals(3)
+            sp.setSingleStep(step)
+            sp.setRange(min_v, max_v)
+            sp.setValue(float(val))
+            sp.blockSignals(False)
+
+        ring_vw = pdn_def.get("ring_v_width") if pdn_def.get("ring_v_width") is not None else pdn_def.get("ring_width")
+        ring_hw = pdn_def.get("ring_h_width") if pdn_def.get("ring_h_width") is not None else pdn_def.get("ring_width")
+        _seed_sp("sp_ring_width", ring_vw, 0.001, 50.0)
+        _seed_sp("sp_ring_v_width", ring_vw, 0.001, 50.0)
+        _seed_sp("sp_ring_h_width", ring_hw, 0.001, 50.0)
+        _seed_sp("sp_ring_spacing", pdn_def.get("ring_spacing"), 0.0, 20.0)
+        _seed_sp("sp_ring_offset", pdn_def.get("ring_core_offset"), 0.0, 50.0)
+        _seed_sp("sp_v_stripe_width", pdn_def.get("v_width"), 0.001, 20.0)
+        _seed_sp("sp_v_stripe_spacing", pdn_def.get("v_spacing") if pdn_def.get("v_spacing") is not None else 0.0, 0.0, 20.0)
+        _seed_sp("sp_v_stripe_pitch", pdn_def.get("v_pitch"), 0.001, 500.0)
+        _seed_sp("sp_v_stripe_offset", pdn_def.get("v_offset") if pdn_def.get("v_offset") is not None else 0.0, 0.0, 500.0)
+        _seed_sp("sp_h_stripe_width", pdn_def.get("h_width"), 0.001, 20.0)
+        _seed_sp("sp_h_stripe_spacing", pdn_def.get("h_spacing") if pdn_def.get("h_spacing") is not None else 0.0, 0.0, 20.0)
+        _seed_sp("sp_h_stripe_pitch", pdn_def.get("h_pitch"), 0.001, 500.0)
+        _seed_sp("sp_h_stripe_offset", pdn_def.get("h_offset") if pdn_def.get("h_offset") is not None else 0.0, 0.0, 500.0)
+        _seed_sp("sp_rail_width", pdn_def.get("rail_width") or ic_cfg.get("rail_width"), 0.001, 10.0)
+        _seed_sp("sp_trunk_width", pdn_def.get("trunk_width") if pdn_def.get("trunk_width") is not None else ring_vw, 0.001, 30.0)
+        _seed_sp("sp_tap_distance", pdn_def.get("tap_distance"), 0.1, 200.0)
+
     def __init__(self, project_config=None, pdk_mgr=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Silis Floorplan & Power Studio (FPS)")
@@ -1551,6 +1642,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self._standing_autosave_timer.start()
 
         # Power Domain Manager
+        self._sdk_project = None
         proj_root, base = self._get_project_context()
         self.pdm = PowerDomainManager(proj_root=proj_root, top_module=base)
         self.pdm.load_or_create_upf()
@@ -2021,17 +2113,33 @@ class InteractiveFloorplannerWidget(QDialog):
             "regions": [],
             "power_domains": [],
             "pins": self.pins_data,
-            "tap_distance": self.sp_tap_distance.value() if hasattr(self, "sp_tap_distance") else 14.0,
+            "tap_distance": self.sp_tap_distance.value() if hasattr(self, "sp_tap_distance") else None,
             "pdn_config": {
                 "enable_ring": self.chk_enable_ring.isChecked() if hasattr(self, "chk_enable_ring") else True,
-                "ring_width": self.sp_ring_width.value() if hasattr(self, "sp_ring_width") else 5.0,
-                "ring_spacing": self.sp_ring_spacing.value() if hasattr(self, "sp_ring_spacing") else 2.0,
-                "ring_offset": self.sp_ring_offset.value() if hasattr(self, "sp_ring_offset") else 5.0,
-                "ring_h_layer": self.cmb_ring_h_layer.currentText() if hasattr(self, "cmb_ring_h_layer") else "M5",
-                "ring_v_layer": self.cmb_ring_v_layer.currentText() if hasattr(self, "cmb_ring_v_layer") else "M4",
+                "ring_width": self.sp_ring_width.value() if hasattr(self, "sp_ring_width") else None,
+                "ring_v_width": self.sp_ring_v_width.value() if hasattr(self, "sp_ring_v_width") else (self.sp_ring_width.value() if hasattr(self, "sp_ring_width") else None),
+                "ring_h_width": self.sp_ring_h_width.value() if hasattr(self, "sp_ring_h_width") else (self.sp_ring_width.value() if hasattr(self, "sp_ring_width") else None),
+                "ring_spacing": self.sp_ring_spacing.value() if hasattr(self, "sp_ring_spacing") else None,
+                "ring_offset": self.sp_ring_offset.value() if hasattr(self, "sp_ring_offset") else None,
+                "ring_core_offset": self.sp_ring_offset.value() if hasattr(self, "sp_ring_offset") else None,
+                "ring_h_layer": self.cmb_ring_h_layer.currentText() if hasattr(self, "cmb_ring_h_layer") else None,
+                "ring_v_layer": self.cmb_ring_v_layer.currentText() if hasattr(self, "cmb_ring_v_layer") else None,
+                "rail_layer": self.cmb_rail_layer.currentText() if hasattr(self, "cmb_rail_layer") else None,
+                "rail_width": self.sp_rail_width.value() if hasattr(self, "sp_rail_width") else None,
+                "stripe_layer": self.cmb_v_stripe_layer.currentText() if hasattr(self, "cmb_v_stripe_layer") else None,
+                "stripe_width": self.sp_v_stripe_width.value() if hasattr(self, "sp_v_stripe_width") else None,
+                "stripe_pitch": self.sp_v_stripe_pitch.value() if hasattr(self, "sp_v_stripe_pitch") else None,
+                "stripe_offset": self.sp_v_stripe_offset.value() if hasattr(self, "sp_v_stripe_offset") else None,
+                "v_stripe_width": self.sp_v_stripe_width.value() if hasattr(self, "sp_v_stripe_width") else None,
+                "v_stripe_pitch": self.sp_v_stripe_pitch.value() if hasattr(self, "sp_v_stripe_pitch") else None,
+                "v_spacing": self.sp_v_stripe_spacing.value() if (hasattr(self, "sp_v_stripe_spacing") and self.sp_v_stripe_spacing.value() > 0) else None,
+                "h_stripe_width": self.sp_h_stripe_width.value() if hasattr(self, "sp_h_stripe_width") else None,
+                "h_stripe_pitch": self.sp_h_stripe_pitch.value() if hasattr(self, "sp_h_stripe_pitch") else None,
+                "h_stripe_offset": self.sp_h_stripe_offset.value() if hasattr(self, "sp_h_stripe_offset") else None,
+                "h_spacing": self.sp_h_stripe_spacing.value() if (hasattr(self, "sp_h_stripe_spacing") and self.sp_h_stripe_spacing.value() > 0) else None,
                 "enable_trunks": self.chk_enable_trunks.isChecked() if hasattr(self, "chk_enable_trunks") else True,
-                "trunk_layer": self.cmb_trunk_layer.currentText() if hasattr(self, "cmb_trunk_layer") else "M4",
-                "trunk_width": self.sp_trunk_width.value() if hasattr(self, "sp_trunk_width") else 3.2,
+                "trunk_layer": self.cmb_trunk_layer.currentText() if hasattr(self, "cmb_trunk_layer") else None,
+                "trunk_width": self.sp_trunk_width.value() if hasattr(self, "sp_trunk_width") else None,
                 "targeted_bridges": self.chk_targeted_bridges.isChecked() if hasattr(self, "chk_targeted_bridges") else True,
             },
         }
@@ -2798,8 +2906,8 @@ class InteractiveFloorplannerWidget(QDialog):
         fl_tap = QFormLayout(gb_tap)
         
         self.sp_tap_distance = QDoubleSpinBox()
-        self.sp_tap_distance.setRange(5.0, 50.0)
-        self.sp_tap_distance.setValue(14.0)
+        self.sp_tap_distance.setDecimals(3)
+        self.sp_tap_distance.setRange(0.1, 200.0)
         self.sp_tap_distance.setSuffix(" µm")
         
         self.cmb_default_tapcell = QComboBox()
@@ -2830,18 +2938,28 @@ class InteractiveFloorplannerWidget(QDialog):
         self.chk_enable_ring.toggled.connect(self._on_pdn_ring_controls_toggled)
 
         self.sp_ring_width = QDoubleSpinBox()
-        self.sp_ring_width.setRange(0.5, 50.0)
-        self.sp_ring_width.setValue(5.0)
+        self.sp_ring_width.setDecimals(3)
+        self.sp_ring_width.setRange(0.001, 50.0)
         self.sp_ring_width.setSuffix(" µm")
-        
+
+        self.sp_ring_v_width = QDoubleSpinBox()
+        self.sp_ring_v_width.setDecimals(3)
+        self.sp_ring_v_width.setRange(0.001, 50.0)
+        self.sp_ring_v_width.setSuffix(" µm")
+
+        self.sp_ring_h_width = QDoubleSpinBox()
+        self.sp_ring_h_width.setDecimals(3)
+        self.sp_ring_h_width.setRange(0.001, 50.0)
+        self.sp_ring_h_width.setSuffix(" µm")
+
         self.sp_ring_spacing = QDoubleSpinBox()
-        self.sp_ring_spacing.setRange(0.2, 20.0)
-        self.sp_ring_spacing.setValue(2.0)
+        self.sp_ring_spacing.setDecimals(3)
+        self.sp_ring_spacing.setRange(0.0, 20.0)
         self.sp_ring_spacing.setSuffix(" µm")
 
         self.sp_ring_offset = QDoubleSpinBox()
+        self.sp_ring_offset.setDecimals(3)
         self.sp_ring_offset.setRange(0.0, 50.0)
-        self.sp_ring_offset.setValue(5.0)
         self.sp_ring_offset.setSuffix(" µm")
 
         from pdkmanagers.pdk.manager import SSAForge
@@ -2868,11 +2986,14 @@ class InteractiveFloorplannerWidget(QDialog):
         if _ic_cfg.get("h_stripe_layer") in _h_layers:
             self.cmb_h_stripe_layer.setCurrentText(_ic_cfg["h_stripe_layer"])
         self.sp_h_stripe_width = QDoubleSpinBox()
-        self.sp_h_stripe_width.setRange(0.2, 20.0)
-        self.sp_h_stripe_width.setValue(1.6)
+        self.sp_h_stripe_width.setDecimals(3)
+        self.sp_h_stripe_width.setRange(0.001, 20.0)
+        self.sp_h_stripe_spacing = QDoubleSpinBox()
+        self.sp_h_stripe_spacing.setDecimals(3)
+        self.sp_h_stripe_spacing.setRange(0.0, 20.0)
         self.sp_h_stripe_pitch = QDoubleSpinBox()
-        self.sp_h_stripe_pitch.setRange(5.0, 500.0)
-        self.sp_h_stripe_pitch.setValue(54.4)
+        self.sp_h_stripe_pitch.setDecimals(3)
+        self.sp_h_stripe_pitch.setRange(0.001, 500.0)
 
         # Dedicated Pad Trunk Bridges
         self.chk_enable_trunks = QCheckBox("Enable Low-Impedance Power Pad Trunk Straps")
@@ -2885,8 +3006,8 @@ class InteractiveFloorplannerWidget(QDialog):
             self.cmb_trunk_layer.setCurrentText(_ic_cfg["trunk_layer"])
 
         self.sp_trunk_width = QDoubleSpinBox()
-        self.sp_trunk_width.setRange(0.5, 30.0)
-        self.sp_trunk_width.setValue(3.2)
+        self.sp_trunk_width.setDecimals(3)
+        self.sp_trunk_width.setRange(0.001, 30.0)
         self.sp_trunk_width.setSuffix(" µm")
 
         self.chk_targeted_bridges = QCheckBox("Targeted Pad Bridges Solely to P_CORE/G_CORE (Prevent shorts)")
@@ -2897,6 +3018,7 @@ class InteractiveFloorplannerWidget(QDialog):
 
         fl_ring.addRow(self.chk_enable_ring)
         fl_ring.addRow("Ring Width (µm):", self.sp_ring_width)
+        fl_ring.addRow("Ring V/H Widths (µm):", self._pair_row(self.sp_ring_v_width, self.sp_ring_h_width) if hasattr(self, "_pair_row") else self.sp_ring_v_width)
         fl_ring.addRow("Ring Spacing (µm):", self.sp_ring_spacing)
         fl_ring.addRow("Ring Core Offset (µm):", self.sp_ring_offset)
         fl_ring.addRow("Ring Horiz Layer:", self.cmb_ring_h_layer)
@@ -2921,8 +3043,8 @@ class InteractiveFloorplannerWidget(QDialog):
         if _ic_cfg.get("rail_layer") in _m_names:
             self.cmb_rail_layer.setCurrentText(_ic_cfg["rail_layer"])
         self.sp_rail_width = QDoubleSpinBox()
-        self.sp_rail_width.setRange(0.1, 10.0)
-        self.sp_rail_width.setValue(float(_ic_cfg.get("rail_width", 0.48) or 0.48))
+        self.sp_rail_width.setDecimals(3)
+        self.sp_rail_width.setRange(0.001, 10.0)
         self.sp_rail_width.setSuffix(" µm")
         _rail_row = QHBoxLayout()
         _rail_row.addWidget(self.cmb_rail_layer)
@@ -2933,13 +3055,16 @@ class InteractiveFloorplannerWidget(QDialog):
         self.cmb_v_stripe_layer = QComboBox(); self.cmb_v_stripe_layer.addItems(_v_layers)
         if _ic_cfg.get("v_stripe_layer") in _v_layers:
             self.cmb_v_stripe_layer.setCurrentText(_ic_cfg["v_stripe_layer"])
-        self.sp_v_stripe_width = QDoubleSpinBox(); self.sp_v_stripe_width.setRange(0.2, 20.0); self.sp_v_stripe_width.setValue(1.6)
-        self.sp_v_stripe_pitch = QDoubleSpinBox(); self.sp_v_stripe_pitch.setRange(5.0, 500.0); self.sp_v_stripe_pitch.setValue(27.2)
-        self.sp_h_stripe_offset = QDoubleSpinBox(); self.sp_h_stripe_offset.setRange(0.0, 500.0); self.sp_h_stripe_offset.setValue(13.6)
+        self.sp_v_stripe_width = QDoubleSpinBox(); self.sp_v_stripe_width.setDecimals(3); self.sp_v_stripe_width.setRange(0.001, 20.0)
+        self.sp_v_stripe_spacing = QDoubleSpinBox(); self.sp_v_stripe_spacing.setDecimals(3); self.sp_v_stripe_spacing.setRange(0.0, 20.0)
+        self.sp_v_stripe_pitch = QDoubleSpinBox(); self.sp_v_stripe_pitch.setDecimals(3); self.sp_v_stripe_pitch.setRange(0.001, 500.0)
+        self.sp_v_stripe_offset = QDoubleSpinBox(); self.sp_v_stripe_offset.setDecimals(3); self.sp_v_stripe_offset.setRange(0.0, 500.0)
+        self.sp_h_stripe_offset = QDoubleSpinBox(); self.sp_h_stripe_offset.setDecimals(3); self.sp_h_stripe_offset.setRange(0.0, 500.0)
         _v_row = QHBoxLayout()
         _v_row.addWidget(self.cmb_v_stripe_layer); _v_row.addWidget(self.sp_v_stripe_width); _v_row.addWidget(self.sp_v_stripe_pitch)
         fl_ring.addRow("V-Stripes (L/W/P):", _v_row)
         fl_ring.addRow("H-Stripe Offset (µm):", self.sp_h_stripe_offset)
+        self.seed_pdk_defaults(_pdk_pdn)
 
         self.cmb_trunk_mode = QComboBox(); self.cmb_trunk_mode.addItems(["targeted_odb", "openroad_native", "off"])
         self.chk_dogleg_domain_ring = QCheckBox("Dogleg Domain Ring"); self.chk_dogleg_domain_ring.setChecked(True)
@@ -5669,8 +5794,14 @@ class InteractiveFloorplannerWidget(QDialog):
                 pdn_cfg = state['pdn_config']
                 if 'enable_ring' in pdn_cfg and hasattr(self, 'chk_enable_ring'):
                     self.chk_enable_ring.setChecked(bool(pdn_cfg['enable_ring']))
-                if 'ring_width' in pdn_cfg and hasattr(self, 'sp_ring_width'):
+                if 'ring_width' in pdn_cfg and pdn_cfg['ring_width'] is not None and hasattr(self, 'sp_ring_width'):
                     try: self.sp_ring_width.setValue(float(pdn_cfg['ring_width']))
+                    except (ValueError, TypeError): pass
+                if 'ring_v_width' in pdn_cfg and pdn_cfg['ring_v_width'] is not None and hasattr(self, 'sp_ring_v_width'):
+                    try: self.sp_ring_v_width.setValue(float(pdn_cfg['ring_v_width']))
+                    except (ValueError, TypeError): pass
+                if 'ring_h_width' in pdn_cfg and pdn_cfg['ring_h_width'] is not None and hasattr(self, 'sp_ring_h_width'):
+                    try: self.sp_ring_h_width.setValue(float(pdn_cfg['ring_h_width']))
                     except (ValueError, TypeError): pass
                 if 'ring_spacing' in pdn_cfg and hasattr(self, 'sp_ring_spacing'):
                     try: self.sp_ring_spacing.setValue(float(pdn_cfg['ring_spacing']))
@@ -7491,7 +7622,9 @@ class InteractiveFloorplannerWidget(QDialog):
                 tcl += f"catch {{ place_pin -pin_name \"{name}\" -layer {layer} -location {{{px:.3f} {py:.3f}}} }}\n"
 
         # === TAPCELL INSERTION RULES PER POWER DOMAIN ===
-        tap_dist = self.sp_tap_distance.value() if hasattr(self, 'sp_tap_distance') else 14.0
+        from pdkmanagers.pdk.manager import SSAForge as _SSA_fp
+        _pdn_def_fp = _SSA_fp.get_pdn_defaults(getattr(self, "pdk_name", None))
+        tap_dist = self.sp_tap_distance.value() if hasattr(self, 'sp_tap_distance') else float(_pdn_def_fp.get("tap_distance") or 14.0)
         default_tap = self.cmb_default_tapcell.currentText() if hasattr(self, 'cmb_default_tapcell') else "tap_cell_default"
         tcl += f"\n# === TAPCELL INSERTION ===\n"
         tcl += "set _blk [ord::get_db_block]\n"
@@ -7660,25 +7793,29 @@ class InteractiveFloorplannerWidget(QDialog):
         tcl += "catch { set_voltage_domain -name {Core} -power {VDD} -ground {VSS} }\n"
         tcl += "catch { define_pdn_grid -name {grid_top} -voltage_domains {Core} }\n"
         # Core Power Ring options from GUI
+        from pdkmanagers.pdk.manager import SSAForge as _SSA_pdn
+        _pdn_def_g = _SSA_pdn.get_pdn_defaults(getattr(self, "pdk_name", None))
+        _dbu_g = int((_SSA_pdn.get_site_config(getattr(self, "pdk_name", None)) or {}).get("dbu") or 1000)
         enable_ring = self.chk_enable_ring.isChecked() if hasattr(self, 'chk_enable_ring') else True
-        ring_w = self.sp_ring_width.value() if hasattr(self, 'sp_ring_width') else 5.0
-        ring_s = self.sp_ring_spacing.value() if hasattr(self, 'sp_ring_spacing') else 2.0
-        ring_off = self.sp_ring_offset.value() if hasattr(self, 'sp_ring_offset') else 5.0
-        ring_h_layer = self.cmb_ring_h_layer.currentText() if hasattr(self, 'cmb_ring_h_layer') else "M5"
-        ring_v_layer = self.cmb_ring_v_layer.currentText() if hasattr(self, 'cmb_ring_v_layer') else "M4"
+        ring_w = self.sp_ring_width.value() if hasattr(self, 'sp_ring_width') else float(_pdn_def_g.get("ring_width") or 5.0)
+        ring_s = self.sp_ring_spacing.value() if hasattr(self, 'sp_ring_spacing') else float(_pdn_def_g.get("ring_spacing") or 2.0)
+        ring_off = self.sp_ring_offset.value() if hasattr(self, 'sp_ring_offset') else float(_pdn_def_g.get("ring_core_offset") or 5.0)
+        ring_h_layer = self.cmb_ring_h_layer.currentText() if hasattr(self, 'cmb_ring_h_layer') else (_pdn_def_g.get("ring_h_layer") or "")
+        ring_v_layer = self.cmb_ring_v_layer.currentText() if hasattr(self, 'cmb_ring_v_layer') else (_pdn_def_g.get("ring_v_layer") or "")
 
         # Pad Trunk Bridge options from GUI
         enable_trunks = self.chk_enable_trunks.isChecked() if hasattr(self, 'chk_enable_trunks') else True
-        trunk_layer = self.cmb_trunk_layer.currentText() if hasattr(self, 'cmb_trunk_layer') else "M4"
-        trunk_width = self.sp_trunk_width.value() if hasattr(self, 'sp_trunk_width') else 3.2
-        trunk_width_dbu = int(round(trunk_width * 1000))
+        trunk_layer = self.cmb_trunk_layer.currentText() if hasattr(self, 'cmb_trunk_layer') else (_pdn_def_g.get("trunk_layer") or "")
+        trunk_width = self.sp_trunk_width.value() if hasattr(self, 'sp_trunk_width') else float(_pdn_def_g.get("trunk_width") or ring_w)
+        trunk_width_dbu = int(round(trunk_width * _dbu_g))
 
         if enable_ring:
             tcl += f"# Core Peripheral Power Ring\n"
             tcl += f"catch {{ add_pdn_ring -grid {{grid_top}} -layers \"{ring_v_layer} {ring_h_layer}\" -widths {{{ring_w} {ring_w}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}} }}\n"
 
-        tcl += "# Standard cell followpin rails on M1\n"
-        tcl += "catch { add_pdn_stripe -grid {grid_top} -layer $_pdn_bot -width {0.48} -followpins }\n"
+        _rail_w_g = self.sp_rail_width.value() if hasattr(self, 'sp_rail_width') else float(_pdn_def_g.get("rail_width") or 0.48)
+        tcl += "# Standard cell followpin rails\n"
+        tcl += f"catch {{ add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{_rail_w_g}}} -followpins }}\n"
         tcl += "# Power distribution grid stripes on M4\n"
         stripe_ext = "-extend_to_boundary" if (is_pad_mode and not enable_ring) else "-extend_to_core_ring"
         tcl += f"catch {{ add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} {stripe_ext} }}\n"

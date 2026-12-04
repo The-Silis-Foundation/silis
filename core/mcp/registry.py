@@ -942,26 +942,37 @@ class SilisMCPContext:
         _lock_owner = f"sync_pdn_{_uuid.uuid4().hex[:8]}"
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "pdn_configure")
         try:
+            def _opt_f(key):
+                return float(args[key]) if args.get(key) is not None else None
+
             pipe.spec_pdn(
                 enable_ring=bool(args.get("enable_ring", True)),
-                ring_width=float(args.get("ring_width", 5.0)),
-                ring_spacing=float(args.get("ring_spacing", 2.0)),
-                ring_offset=float(args["ring_offset"]) if args.get("ring_offset") is not None else None,
+                ring_width=_opt_f("ring_width"),
+                ring_v_width=_opt_f("ring_v_width"),
+                ring_h_width=_opt_f("ring_h_width"),
+                ring_spacing=_opt_f("ring_spacing"),
+                ring_offset=_opt_f("ring_offset"),
+                ring_core_offset=_opt_f("ring_core_offset"),
                 ring_v_layer=args.get("ring_v_layer"),
                 ring_h_layer=args.get("ring_h_layer"),
                 rail_layer=args.get("rail_layer"),
-                rail_width=float(args["rail_width"]) if args.get("rail_width") is not None else None,
+                rail_width=_opt_f("rail_width"),
                 stripe_layer=args.get("stripe_layer"),
-                stripe_width=float(args["stripe_width"]) if args.get("stripe_width") is not None else None,
-                stripe_pitch=float(args["stripe_pitch"]) if args.get("stripe_pitch") is not None else None,
+                stripe_width=_opt_f("stripe_width"),
+                stripe_pitch=_opt_f("stripe_pitch"),
+                stripe_offset=_opt_f("stripe_offset"),
+                v_spacing=_opt_f("v_spacing"),
                 enable_h_stripes=bool(args.get("enable_h_stripes", True)),
                 h_stripe_layer=args.get("h_stripe_layer"),
-                h_stripe_width=float(args["h_stripe_width"]) if args.get("h_stripe_width") is not None else None,
-                h_stripe_pitch=float(args["h_stripe_pitch"]) if args.get("h_stripe_pitch") is not None else None,
-                h_stripe_offset=float(args["h_stripe_offset"]) if args.get("h_stripe_offset") is not None else None,
+                h_stripe_width=_opt_f("h_stripe_width"),
+                h_stripe_pitch=_opt_f("h_stripe_pitch"),
+                h_stripe_offset=_opt_f("h_stripe_offset"),
+                h_spacing=_opt_f("h_spacing"),
+                followpin_stripes=args.get("followpin_stripes"),
+                connect_pairs=args.get("connect_pairs"),
                 enable_trunks=bool(args.get("enable_trunks", True)),
                 trunk_layer=args.get("trunk_layer"),
-                trunk_width=float(args.get("trunk_width", 3.2)),
+                trunk_width=_opt_f("trunk_width"),
                 domain_pdn=args.get("domain_pdn"),
                 macro_pdn=args.get("macro_pdn"),
             )
@@ -970,8 +981,9 @@ class SilisMCPContext:
             if args.get("domain_tapcells"):
                 dom_taps.update({str(k): str(v) for k, v in dict(args["domain_tapcells"]).items()})
             if args.get("tap_distance") is not None or args.get("tapcell_master") is not None or args.get("domain_tapcells") is not None:
+                _td = _opt_f("tap_distance") if args.get("tap_distance") is not None else prev_taps.get("distance")
                 pipe.spec_tapcells(
-                    distance=float(args.get("tap_distance") if args.get("tap_distance") is not None else prev_taps.get("distance", 14.0)),
+                    distance=_td,
                     tapcell_master=args.get("tapcell_master") if args.get("tapcell_master") is not None else prev_taps.get("tapcell_master"),
                     domain_tapcells=dom_taps,
                 )
@@ -982,6 +994,36 @@ class SilisMCPContext:
             })
         finally:
             self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_pdk_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        ag = PDKSetupAgent()
+        if bool(args.get("remote", False)):
+            idx = ag.list_remote()
+            return self._envelope("pdk_list", t0, {"remote": True, "pdks": idx.get("pdks", {})})
+        return self._envelope("pdk_list", t0, {"remote": False, "pdks": ag.list_installed()})
+
+    def _t_pdk_sync(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        ag = PDKSetupAgent()
+        synced = ag.sync()
+        return self._envelope("pdk_sync", t0, {"synced": synced})
+
+    def _t_pdk_verify(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        ag = PDKSetupAgent()
+        res = ag.verify(str(args["pdk_name"]), deep=not bool(args.get("shallow", False)))
+        return self._envelope("pdk_verify", t0, res)
+
+    def _t_pdk_install(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        ag = PDKSetupAgent()
+        res = ag.install(str(args["pdk_name"]), set_default=bool(args.get("set_default", False)))
+        return self._envelope("pdk_install", t0, res)
 
     def _t_flow_run(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
@@ -1463,19 +1505,37 @@ class SilisMCPContext:
                 "validate": {"type": "boolean"}, "export": {"type": "boolean"},
             }), self._t_power_intent),
             "pdn_configure": ("Stage dual-layer PDN power rings, trunks, rails, and tapcells into FloorplanSpec (then run `flow_run(['fps'])`).", _obj({
-                "enable_ring": {"type": "boolean"}, "ring_width": {"type": "number"}, "ring_spacing": {"type": "number"},
-                "ring_offset": {"type": "number"}, "ring_v_layer": {"type": "string"}, "ring_h_layer": {"type": "string"},
+                "enable_ring": {"type": "boolean"},
+                "ring_width": {"type": "number"}, "ring_v_width": {"type": "number"}, "ring_h_width": {"type": "number"},
+                "ring_spacing": {"type": "number"}, "ring_offset": {"type": "number"}, "ring_core_offset": {"type": "number"},
+                "ring_v_layer": {"type": "string"}, "ring_h_layer": {"type": "string"},
                 "rail_layer": {"type": "string"}, "rail_width": {"type": "number"},
-                "stripe_layer": {"type": "string"}, "stripe_width": {"type": "number"}, "stripe_pitch": {"type": "number"},
+                "followpin_stripes": {"type": "array", "items": {"type": "object"}},
+                "stripe_layer": {"type": "string"}, "stripe_width": {"type": "number"},
+                "stripe_pitch": {"type": "number"}, "stripe_offset": {"type": "number"}, "v_spacing": {"type": "number"},
                 "enable_h_stripes": {"type": "boolean"}, "h_stripe_layer": {"type": "string"},
-                "h_stripe_width": {"type": "number"}, "h_stripe_pitch": {"type": "number"}, "h_stripe_offset": {"type": "number"},
+                "h_stripe_width": {"type": "number"}, "h_stripe_pitch": {"type": "number"},
+                "h_stripe_offset": {"type": "number"}, "h_spacing": {"type": "number"},
+                "connect_pairs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
                 "enable_trunks": {"type": "boolean"}, "trunk_layer": {"type": "string"}, "trunk_width": {"type": "number"},
-                "domain_pdn": {"type": "object"},
+                "domain_pdn": {"type": "object"}, "macro_pdn": {"type": "object"},
                 "tapcells": {"type": "boolean"}, "tap_distance": {"type": "number"},
                 "tapcell_master": {"type": "string"}, "domain_tapcells": {"type": "object"},
                 "endcap_cpp": {"type": "integer"}, "endcap_master": {"type": "string"},
                 "execute": {"type": "boolean"}, "wait_seconds": {"type": "number"},
             }), self._t_pdn_configure),
+            "pdk_list": ("List locally installed PDKs or remote PDKs from silis-pdk-configs.", _obj({
+                "remote": {"type": "boolean"},
+            }), self._t_pdk_list),
+            "pdk_sync": ("Sync PDK manifests from silis-pdk-configs into $SILIS_HOME/ssa/pdks/.", _obj({}), self._t_pdk_sync),
+            "pdk_verify": ("Verify a PDK installation (LEFs, Liberty, DBU, site, OpenROAD, Yosys).", _obj({
+                "pdk_name": {"type": "string"},
+                "shallow": {"type": "boolean"},
+            }, ["pdk_name"]), self._t_pdk_verify),
+            "pdk_install": ("Install a PDK cleanly via PDKSetupAgent.install().", _obj({
+                "pdk_name": {"type": "string"},
+                "set_default": {"type": "boolean"},
+            }, ["pdk_name"]), self._t_pdk_install),
             "flow_run": ("Execute PnR & signoff stages (`synth`, `fps`, `place`, `cts`, `route`, `fill`, `gds`, `sta`, `drc`, `antenna`, `dft`, `lvs`, `gls`, `tapeout`, `signoff_all`, `compile_openram`, `export_macro`).", _obj({
                 "steps": {"type": "array", "items": {"type": "string"}}, "wait_seconds": {"type": "number"},
                 "step_options": {"type": "object"},

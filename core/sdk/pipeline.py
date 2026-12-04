@@ -908,7 +908,7 @@ class Pipeline:
         ring_v_layer: Optional[str] = None,
         enable_trunks: bool = True,
         trunk_layer: Optional[str] = None,
-        trunk_width: float = 3.2,
+        trunk_width: Optional[float] = None,
         rail_layer: Optional[str] = None,
         stripe_layer: Optional[str] = None,
         stripe_width: Optional[float] = None,
@@ -921,6 +921,14 @@ class Pipeline:
         h_stripe_offset: Optional[float] = None,
         domain_pdn: Optional[Dict[str, Dict[str, Any]]] = None,
         macro_pdn: Optional[Dict[str, Any]] = None,
+        ring_v_width: Optional[float] = None,
+        ring_h_width: Optional[float] = None,
+        ring_core_offset: Optional[float] = None,
+        stripe_offset: Optional[float] = None,
+        v_spacing: Optional[float] = None,
+        h_spacing: Optional[float] = None,
+        followpin_stripes: Optional[List[Dict[str, Any]]] = None,
+        connect_pairs: Optional[List[List[str]]] = None,
     ) -> "Pipeline":
         """
         Declaratively specifies the PDN mesh, core power rings, and dedicated pad trunk synthesis parameters.
@@ -931,8 +939,11 @@ class Pipeline:
         self._spec_fps["pdn"] = {
             "enable_ring": enable_ring,
             "ring_width": ring_width,
+            "ring_v_width": ring_v_width,
+            "ring_h_width": ring_h_width,
             "ring_spacing": ring_spacing,
-            "ring_offset": ring_offset,
+            "ring_offset": ring_offset if ring_offset is not None else ring_core_offset,
+            "ring_core_offset": ring_core_offset if ring_core_offset is not None else ring_offset,
             "ring_h_layer": ring_h_layer,
             "ring_v_layer": ring_v_layer,
             "enable_trunks": enable_trunks,
@@ -943,11 +954,16 @@ class Pipeline:
             "stripe_layer": stripe_layer,
             "stripe_width": stripe_width,
             "stripe_pitch": stripe_pitch,
+            "stripe_offset": stripe_offset,
+            "v_spacing": v_spacing,
             "enable_h_stripes": enable_h_stripes,
             "h_stripe_layer": h_stripe_layer,
             "h_stripe_width": h_stripe_width,
             "h_stripe_pitch": h_stripe_pitch,
             "h_stripe_offset": h_stripe_offset,
+            "h_spacing": h_spacing,
+            "followpin_stripes": followpin_stripes,
+            "connect_pairs": connect_pairs,
             "domain_pdn": domain_pdn or {},
             "macro_pdn": macro_pdn or {"mode": "auto"},
         }
@@ -1030,7 +1046,7 @@ class Pipeline:
 
     def spec_tapcells(
         self,
-        distance: float = 14.0,
+        distance: Optional[float] = None,
         tapcell_master: Optional[str] = None,
         endcap_cpp: Optional[int] = None,
         endcap_master: Optional[str] = None,
@@ -2676,8 +2692,14 @@ class Pipeline:
             ])
 
         # 6. ROW DEDUPLICATION & TAPCELL INSERTION
-        tap_dist = tap_spec.get("distance", 14.0)
-        raw_tap = tap_spec.get("tapcell_master", "tap_cell_default")
+        tap_dist = tap_spec.get("distance") or SSAForge.get(pdk_name, "tap_dist", default=14.0)
+        raw_tap = (
+            tap_spec.get("tapcell_master")
+            or SSAForge._get_raw_alias_dict(pdk_name).get("tap_cell")
+            or (SSAForge._get_raw_alias_dict(pdk_name).get("ssa", {}) or {}).get("tap_cell")
+            or tap_aliases.get("default")
+            or SSAForge.get(pdk_name, "tap_cell", default="tap_cell_default")
+        )
         tap_master = tap_aliases.get(raw_tap, raw_tap)
         lines.extend([
             "# === 6. TAPCELL INSERTION ===",
@@ -2739,9 +2761,11 @@ class Pipeline:
         lines.extend(self._build_power_switch_tcl(resolved, replace_existing=False))
 
         # 7. PDN POWER GRID & PAD TRUNK SYNTHESIS
+        _raw_ssa = (SSAForge._get_raw_alias_dict(pdk_name) or {})
+        _pdn_def = _raw_ssa.get("pdn_defaults", {}) or {}
         _dbu_val = int((SSAForge.get_site_config(pdk_name) or {}).get("dbu") or 1000)
-        trunk_w = pdn_spec.get("trunk_width", 3.2)
-        trunk_w_dbu = int(round(trunk_w * _dbu_val))
+        trunk_w = pdn_spec.get("trunk_width") if pdn_spec.get("trunk_width") is not None else (_pdn_def.get("trunk_width") or 3.2)
+        trunk_w_dbu = int(round(float(trunk_w) * _dbu_val))
         enable_ring = pdn_spec.get("enable_ring", True)
         enable_trunks = pdn_spec.get("enable_trunks", True)
         rail_layer_cfg = pdn_spec.get("rail_layer")
@@ -2789,7 +2813,8 @@ class Pipeline:
 
         s_width = stripe_w_cfg if stripe_w_cfg is not None else (_pdn_def.get("v_width") or 1.6)
         s_pitch = stripe_p_cfg if stripe_p_cfg is not None else (_pdn_def.get("v_pitch") or 27.2)
-        s_offset = _pdn_def.get("v_offset") if _pdn_def.get("v_offset") is not None else (s_pitch / 2.0)
+        _s_off_spec = pdn_spec.get("stripe_offset")
+        s_offset = float(_s_off_spec) if _s_off_spec is not None else (_pdn_def.get("v_offset") if _pdn_def.get("v_offset") is not None else (s_pitch / 2.0))
 
         if rail_w_cfg is not None:
             r_width_val = rail_w_cfg
@@ -2797,10 +2822,11 @@ class Pipeline:
             r_width_val = float(_pdn_def.get("rail_width") or 0.48)
 
         ring_w = pdn_spec.get("ring_width") or _pdn_def.get("ring_width") or 5.0
-        ring_vw = _pdn_def.get("ring_v_width") or ring_w
-        ring_hw = _pdn_def.get("ring_h_width") or ring_w
-        ring_s = pdn_spec.get("ring_spacing") or _pdn_def.get("ring_spacing") or 2.0
-        ring_off = float(pdn_spec.get("ring_offset") or _pdn_def.get("ring_core_offset") or 5.0)
+        ring_vw = pdn_spec.get("ring_v_width") if pdn_spec.get("ring_v_width") is not None else (_pdn_def.get("ring_v_width") or ring_w)
+        ring_hw = pdn_spec.get("ring_h_width") if pdn_spec.get("ring_h_width") is not None else (_pdn_def.get("ring_h_width") or ring_w)
+        ring_s = pdn_spec.get("ring_spacing") if pdn_spec.get("ring_spacing") is not None else (_pdn_def.get("ring_spacing") or 2.0)
+        _ro_spec = pdn_spec.get("ring_core_offset") if pdn_spec.get("ring_core_offset") is not None else pdn_spec.get("ring_offset")
+        ring_off = float(_ro_spec if _ro_spec is not None else (_pdn_def.get("ring_core_offset") or 5.0))
         if active_pds_for_sw and ring_off < 10.0:
             ring_off = 10.0
         ring_h = pdn_spec.get("ring_h_layer") or _pdn_def.get("ring_h_layer") or ic_cfg.get("ring_h_layer") or ic_cfg["top_mesh_layer"]
@@ -2816,7 +2842,7 @@ class Pipeline:
             lines.extend([
                 f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v} {ring_h}" -widths {{{ring_vw} {ring_hw}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}}',
             ])
-            _fp_stripes = _pdn_def.get("followpin_stripes") or []
+            _fp_stripes = pdn_spec.get("followpin_stripes") or _pdn_def.get("followpin_stripes") or []
             if _fp_stripes:
                 for _fs in _fp_stripes:
                     _fp_cmd = f'add_pdn_stripe -grid {{grid_top}} -layer {_fs["layer"]} -width {{{_fs.get("width", r_width_val)}}}'
@@ -2830,7 +2856,7 @@ class Pipeline:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins')
             _s_w = float(pdn_spec.get("v_stripe_width") or _pdn_def.get("v_width") or s_width)
             _s_p = float(pdn_spec.get("v_stripe_pitch") or _pdn_def.get("v_pitch") or s_pitch)
-            _s_sp = _pdn_def.get("v_spacing")
+            _s_sp = pdn_spec.get("v_spacing") if pdn_spec.get("v_spacing") is not None else _pdn_def.get("v_spacing")
             if _s_sp is not None:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -spacing {{{_s_sp}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -extend_to_core_ring')
             else:
@@ -2843,7 +2869,7 @@ class Pipeline:
                 _hs_w = float(pdn_spec.get("h_stripe_width") or _pdn_def.get("h_width") or s_width)
                 _hs_p = float(pdn_spec.get("h_stripe_pitch") or _pdn_def.get("h_pitch") or (s_pitch * 2.0))
                 _hs_o = float(pdn_spec.get("h_stripe_offset") or _pdn_def.get("h_offset") or s_offset)
-                _hs_sp = _pdn_def.get("h_spacing")
+                _hs_sp = pdn_spec.get("h_spacing") if pdn_spec.get("h_spacing") is not None else _pdn_def.get("h_spacing")
                 if _hs_sp is not None:
                     lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -spacing {{{_hs_sp}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring')
                 else:
@@ -2851,7 +2877,7 @@ class Pipeline:
                         f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring -nets {{VDD}}',
                         f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o + (_hs_p / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
                     ])
-            _conn_pairs = _pdn_def.get("connect_pairs") or []
+            _conn_pairs = pdn_spec.get("connect_pairs") or _pdn_def.get("connect_pairs") or []
             if _conn_pairs:
                 for _cp in _conn_pairs:
                     lines.append(f'add_pdn_connect -grid {{grid_top}} -layers "{_cp[0]} {_cp[1]}"')
@@ -2861,7 +2887,7 @@ class Pipeline:
                     f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v} {ring_h}"',
                 ])
         else:
-            _fp_stripes = _pdn_def.get("followpin_stripes") or []
+            _fp_stripes = pdn_spec.get("followpin_stripes") or _pdn_def.get("followpin_stripes") or []
             if _fp_stripes:
                 for _fs in _fp_stripes:
                     _fp_cmd = f'add_pdn_stripe -grid {{grid_top}} -layer {_fs["layer"]} -width {{{_fs.get("width", r_width_val)}}}'
@@ -2875,7 +2901,7 @@ class Pipeline:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins')
             _s_w = float(pdn_spec.get("v_stripe_width") or _pdn_def.get("v_width") or s_width)
             _s_p = float(pdn_spec.get("v_stripe_pitch") or _pdn_def.get("v_pitch") or s_pitch)
-            _s_sp = _pdn_def.get("v_spacing")
+            _s_sp = pdn_spec.get("v_spacing") if pdn_spec.get("v_spacing") is not None else _pdn_def.get("v_spacing")
             if _s_sp is not None:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -spacing {{{_s_sp}}} -pitch {{{_s_p}}} -offset {{{s_offset}}}')
             else:
@@ -2884,7 +2910,7 @@ class Pipeline:
                     f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -nets {{VDD}}',
                     f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{off_vss}}} -nets {{VSS}}',
                 ])
-            _conn_pairs = _pdn_def.get("connect_pairs") or []
+            _conn_pairs = pdn_spec.get("connect_pairs") or _pdn_def.get("connect_pairs") or []
             if _conn_pairs:
                 for _cp in _conn_pairs:
                     lines.append(f'add_pdn_connect -grid {{grid_top}} -layers "{_cp[0]} {_cp[1]}"')
