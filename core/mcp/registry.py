@@ -354,7 +354,7 @@ class SilisMCPContext:
             from core.pdkmanagers.pdk.manager import SSAForge
             _pdk_n = getattr(proj, "pdk", "sky130A")
             _ssa_tap = SSAForge.get(_pdk_n, "tap_cell", default=None)
-            _ssa_psw = SSAForge.get(_pdk_n, "power_switch", default="POWER_SWITCH")
+            _ssa_psw = (SSAForge.get_power_switch_config(_pdk_n) or {}).get("master")
             _ssa_ls = SSAForge.get(_pdk_n, "level_shifter", default=None)
             pnet = proj.get_power_network()
             data = {
@@ -811,19 +811,28 @@ class SilisMCPContext:
         t0 = time.time()
         proj, pipe = self._require_project()
         import uuid as _uuid
+        from core.pdkmanagers.pdk.manager import SSAForge, PDKCapabilityError, PDKConfigError
+        _pdk_n = getattr(proj, "pdk", None) or SSAForge.DEFAULT_PDK
         _lock_owner = f"sync_io_{_uuid.uuid4().hex[:8]}"
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "io_configure")
         try:
             mode = args.get("mode", "chip")
-            pipe.spec_iopins(
-                mode=mode,
-                pad_strategy=args.get("pad_strategy", "single"),
-                pad_ring_margin=float(args.get("pad_ring_margin", 250.0)),
-                upf_aware=bool(args.get("upf_aware", True)),
-                supply_pairs_per_edge=args.get("supply_pairs_per_edge"),
-                edge_assignments=args.get("edge_assignments"),
-                pin_constraints=args.get("pin_constraints"),
-            )
+            try:
+                if pipe._normalize_iopins_mode(mode) == "chip":
+                    SSAForge.require_capability("padring", _pdk_n)
+                pipe.spec_iopins(
+                    mode=mode,
+                    pad_strategy=args.get("pad_strategy", "single"),
+                    pad_ring_margin=float(args.get("pad_ring_margin", 250.0)),
+                    upf_aware=bool(args.get("upf_aware", True)),
+                    supply_pairs_per_edge=args.get("supply_pairs_per_edge"),
+                    edge_assignments=args.get("edge_assignments"),
+                    pin_constraints=args.get("pin_constraints"),
+                )
+            except PDKCapabilityError as e:
+                return {"ok": False, "tool": "io_configure", "error_code": "PDK_CAPABILITY_UNSUPPORTED", "pdk": _pdk_n, "capability": "padring", "error": str(e)}
+            except PDKConfigError as e:
+                return {"ok": False, "tool": "io_configure", "error_code": "PDK_CONFIG_ERROR", "pdk": _pdk_n, "error": str(e)}
             return self._envelope("io_configure", t0, {
                 "staged": True, "mode": mode,
                 "next_action": "Staged in FloorplanSpec (_spec_fps). Call pdn_configure then flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']) to synthesize pad ring and PDN.",
@@ -838,17 +847,28 @@ class SilisMCPContext:
         _lock_owner = f"sync_pwr_{_uuid.uuid4().hex[:8]}"
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "power_intent")
         try:
-            from core.pdkmanagers.pdk.manager import SSAForge
-            _pdk_n = getattr(proj, "pdk", "sky130A")
+            from core.pdkmanagers.pdk.manager import SSAForge, PDKCapabilityError, PDKConfigError
+            _pdk_n = getattr(proj, "pdk", None) or SSAForge.DEFAULT_PDK
             _ssa_tap = SSAForge.get(_pdk_n, "tap_cell", default=None)
-            _ssa_psw = SSAForge.get(_pdk_n, "power_switch", default="POWER_SWITCH")
+            _ssa_psw = (SSAForge.get_power_switch_config(_pdk_n) or {}).get("master")
             _ssa_ls = SSAForge.get(_pdk_n, "level_shifter", default=None)
+            _dom_list = args.get("domains") or []
+            try:
+                if any((d.get("power_switches") or d.get("daisy_chain_stages")) for d in _dom_list):
+                    SSAForge.require_capability("power_switches", _pdk_n)
+                if any(d.get("level_shifters") for d in _dom_list):
+                    SSAForge.require_capability("level_shifters", _pdk_n)
+            except PDKCapabilityError as e:
+                _cap = "power_switches" if "power_switches" in str(e) else "level_shifters"
+                return {"ok": False, "tool": "power_intent", "error_code": "PDK_CAPABILITY_UNSUPPORTED", "pdk": _pdk_n, "capability": _cap, "error": str(e)}
+            except PDKConfigError as e:
+                return {"ok": False, "tool": "power_intent", "error_code": "PDK_CONFIG_ERROR", "pdk": _pdk_n, "error": str(e)}
             pnet = proj.get_power_network()
             allowed_dom_keys = {"name", "voltage", "elements", "area", "isolation_rules", "level_shifters", "power_switches", "daisy_chain_stages", "tapcell"}
             dom_taps: Dict[str, str] = {}
             sw_domains: List[str] = []
             ls_rules: List[Dict[str, Any]] = []
-            for dom in args.get("domains") or []:
+            for dom in _dom_list:
                 bad_dk = sorted(set(dom.keys()) - allowed_dom_keys)
                 if bad_dk:
                     raise ValueError(f"Unsupported domain key(s) {bad_dk} on '{dom.get('name', '?')}'. Allowed: {sorted(allowed_dom_keys)}")
@@ -942,40 +962,47 @@ class SilisMCPContext:
         _lock_owner = f"sync_pdn_{_uuid.uuid4().hex[:8]}"
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "pdn_configure")
         try:
+            from core.pdkmanagers.pdk.manager import PDKCapabilityError, PDKConfigError
+            _pdk_n = getattr(proj, "pdk", None)
             def _opt_f(key):
                 return float(args[key]) if args.get(key) is not None else None
 
-            pipe.spec_pdn(
-                enable_ring=bool(args.get("enable_ring", True)),
-                ring_width=_opt_f("ring_width"),
-                ring_v_width=_opt_f("ring_v_width"),
-                ring_h_width=_opt_f("ring_h_width"),
-                ring_spacing=_opt_f("ring_spacing"),
-                ring_offset=_opt_f("ring_offset"),
-                ring_core_offset=_opt_f("ring_core_offset"),
-                ring_v_layer=args.get("ring_v_layer"),
-                ring_h_layer=args.get("ring_h_layer"),
-                rail_layer=args.get("rail_layer"),
-                rail_width=_opt_f("rail_width"),
-                stripe_layer=args.get("stripe_layer"),
-                stripe_width=_opt_f("stripe_width"),
-                stripe_pitch=_opt_f("stripe_pitch"),
-                stripe_offset=_opt_f("stripe_offset"),
-                v_spacing=_opt_f("v_spacing"),
-                enable_h_stripes=bool(args.get("enable_h_stripes", True)),
-                h_stripe_layer=args.get("h_stripe_layer"),
-                h_stripe_width=_opt_f("h_stripe_width"),
-                h_stripe_pitch=_opt_f("h_stripe_pitch"),
-                h_stripe_offset=_opt_f("h_stripe_offset"),
-                h_spacing=_opt_f("h_spacing"),
-                followpin_stripes=args.get("followpin_stripes"),
-                connect_pairs=args.get("connect_pairs"),
-                enable_trunks=bool(args.get("enable_trunks", True)),
-                trunk_layer=args.get("trunk_layer"),
-                trunk_width=_opt_f("trunk_width"),
-                domain_pdn=args.get("domain_pdn"),
-                macro_pdn=args.get("macro_pdn"),
-            )
+            try:
+                pipe.spec_pdn(
+                    enable_ring=bool(args.get("enable_ring", True)),
+                    ring_width=_opt_f("ring_width"),
+                    ring_v_width=_opt_f("ring_v_width"),
+                    ring_h_width=_opt_f("ring_h_width"),
+                    ring_spacing=_opt_f("ring_spacing"),
+                    ring_offset=_opt_f("ring_offset"),
+                    ring_core_offset=_opt_f("ring_core_offset"),
+                    ring_v_layer=args.get("ring_v_layer"),
+                    ring_h_layer=args.get("ring_h_layer"),
+                    rail_layer=args.get("rail_layer"),
+                    rail_width=_opt_f("rail_width"),
+                    stripe_layer=args.get("stripe_layer"),
+                    stripe_width=_opt_f("stripe_width"),
+                    stripe_pitch=_opt_f("stripe_pitch"),
+                    stripe_offset=_opt_f("stripe_offset"),
+                    v_spacing=_opt_f("v_spacing"),
+                    enable_h_stripes=bool(args.get("enable_h_stripes", True)),
+                    h_stripe_layer=args.get("h_stripe_layer"),
+                    h_stripe_width=_opt_f("h_stripe_width"),
+                    h_stripe_pitch=_opt_f("h_stripe_pitch"),
+                    h_stripe_offset=_opt_f("h_stripe_offset"),
+                    h_spacing=_opt_f("h_spacing"),
+                    followpin_stripes=args.get("followpin_stripes"),
+                    connect_pairs=args.get("connect_pairs"),
+                    enable_trunks=bool(args.get("enable_trunks", True)),
+                    trunk_layer=args.get("trunk_layer"),
+                    trunk_width=_opt_f("trunk_width"),
+                    domain_pdn=args.get("domain_pdn"),
+                    macro_pdn=args.get("macro_pdn"),
+                )
+            except PDKCapabilityError as e:
+                return {"ok": False, "tool": "pdn_configure", "error_code": "PDK_CAPABILITY_UNSUPPORTED", "pdk": _pdk_n, "error": str(e)}
+            except PDKConfigError as e:
+                return {"ok": False, "tool": "pdn_configure", "error_code": "PDK_CONFIG_ERROR", "pdk": _pdk_n, "error": str(e)}
             prev_taps = getattr(pipe, "_spec_fps", {}).get("tapcells", {})
             dom_taps = dict(prev_taps.get("domain_tapcells") or {})
             if args.get("domain_tapcells"):
@@ -1100,7 +1127,13 @@ class SilisMCPContext:
             gv = _route_for_step(steps[-1])
             return self._envelope(f"flow_{steps[-1]}", t0, {"steps_completed": steps, **extra}, gui_view=gv)
 
-        return self._submit_qt_job(f"flow_{'_'.join(steps[:3])}", _run, wait_seconds=wait_s)
+        from core.pdkmanagers.pdk.manager import PDKCapabilityError, PDKConfigError
+        try:
+            return self._submit_qt_job(f"flow_{'_'.join(steps[:3])}", _run, wait_seconds=wait_s)
+        except PDKCapabilityError as e:
+            return {"ok": False, "tool": "flow_run", "error_code": "PDK_CAPABILITY_UNSUPPORTED", "pdk": getattr(proj, "pdk", None), "error": str(e)}
+        except PDKConfigError as e:
+            return {"ok": False, "tool": "flow_run", "error_code": "PDK_CONFIG_ERROR", "pdk": getattr(proj, "pdk", None), "error": str(e)}
 
     def _t_job_control(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = args.get("action", "status")

@@ -1198,13 +1198,17 @@ class MacroItem(QGraphicsRectItem):
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange:
-            # Snap to manufacturing grid (0.005 um) and site row height (2.72 um)
+            # Snap to manufacturing grid and site row height via SSAForge
             new_pos = value
-            row_h = 2.72
-            if hasattr(self, 'widget_ref') and getattr(self.widget_ref, 'project', None):
-                pdk = str(getattr(self.widget_ref.project, 'pdk', '')).lower()
-                if 'sky130' in pdk: row_h = 2.72
-            x = round(round(new_pos.x() / 0.005) * 0.005, 3)
+            from pdkmanagers.pdk.manager import SSAForge
+            _pdk_ic = getattr(self.widget_ref, 'pdk_name', None) if hasattr(self, 'widget_ref') else None
+            if not _pdk_ic and hasattr(self, 'widget_ref') and getattr(self.widget_ref, 'project', None):
+                _pdk_ic = getattr(self.widget_ref.project, 'pdk', None)
+            _sc_ic = SSAForge.get_site_config(_pdk_ic)
+            _gc_ic = SSAForge.get_grid_config(_pdk_ic)
+            row_h = float(_sc_ic["height"])
+            mfg_g = float(_gc_ic["manufacturing_grid_um"])
+            x = round(round(new_pos.x() / mfg_g) * mfg_g, 3)
             y = round(round(new_pos.y() / row_h) * row_h, 3)
             
             swapped = ["R90", "R270", "MX90", "MY90", "MXR90", "MYR90"]
@@ -1443,7 +1447,7 @@ def is_io_pad_cell(inst_name: str = "", master_name: str = "") -> bool:
         return True
     if any(p in m for p in ("_io__", "io_site", "corner_pad", "_pad", "pad_")):
         return True
-    if any(m.endswith(p) for p in ("_io", "_pad", "_gpiov2")):
+    if any(m.endswith(p) for p in ("_io", "_pad")):
         return True
     if any(p in n for p in ("pad_", "io_corner", "io_pad", "iopad")):
         return True
@@ -1548,7 +1552,7 @@ class InteractiveFloorplannerWidget(QDialog):
         ic_cfg = SSAForge.get_interconnect(pdk)
         mstack = SSAForge.get_metal_stack(pdk)
         site_cfg = SSAForge.get_site_config(pdk)
-        row_h = float(site_cfg.get("height") or site_cfg.get("height_um") or 2.72)
+        row_h = float(site_cfg["height"])
         step = 0.01 if row_h < 1.0 else 0.1
 
         h_layers = [l["name"] for l in reversed(mstack) if l.get("direction", "").upper() == "H"] or [l["name"] for l in reversed(mstack)]
@@ -1607,6 +1611,49 @@ class InteractiveFloorplannerWidget(QDialog):
         _seed_sp("sp_rail_width", pdn_def.get("rail_width") or ic_cfg.get("rail_width"), 0.001, 10.0)
         _seed_sp("sp_trunk_width", pdn_def.get("trunk_width") if pdn_def.get("trunk_width") is not None else ring_vw, 0.001, 30.0)
         _seed_sp("sp_tap_distance", pdn_def.get("tap_distance"), 0.1, 200.0)
+        self._apply_pdk_capabilities(pdk)
+
+    def _apply_pdk_capabilities(self, pdk_name=None):
+        """Enables/disables padring, power-switch, and level-shifter UI controls from SSAForge."""
+        from pdkmanagers.pdk.manager import SSAForge
+        pdk = pdk_name or getattr(self, "pdk_name", None) or SSAForge.DEFAULT_PDK
+        has_padring = SSAForge.has_capability("padring", pdk)
+        has_sw = SSAForge.has_capability("power_switches", pdk)
+        has_ls = SSAForge.has_capability("level_shifters", pdk)
+
+        pad_msg = f"Padring not supported on {pdk}" if not has_padring else ""
+        if hasattr(self, "rb_chip"):
+            self.rb_chip.setEnabled(has_padring)
+            self.rb_chip.setToolTip(pad_msg)
+            if not has_padring and self.rb_chip.isChecked() and hasattr(self, "rb_macro"):
+                self.rb_macro.setChecked(True)
+        if hasattr(self, "chk_enable_trunks"):
+            self.chk_enable_trunks.setEnabled(has_padring)
+            self.chk_enable_trunks.setToolTip(pad_msg)
+            if not has_padring:
+                self.chk_enable_trunks.setChecked(False)
+        for wname in ("sp_trunk_width", "cmb_trunk_layer", "chk_targeted_bridges"):
+            w = getattr(self, wname, None)
+            if w is not None:
+                w.setEnabled(has_padring and (not hasattr(self, "chk_enable_trunks") or self.chk_enable_trunks.isChecked()))
+                w.setToolTip(pad_msg)
+
+        sw_msg = f"Power switches not supported on {pdk}" if not has_sw else ""
+        for wname in ("cmb_sw_topology", "cmb_sw_ctrl", "cmb_sw_feeder", "sp_sw_cols", "sp_sw_pitch"):
+            w = getattr(self, wname, None)
+            if w is not None:
+                w.setEnabled(has_sw)
+                w.setToolTip(sw_msg)
+        if hasattr(self, "cmb_sw_ring_edges"):
+            topo = self.cmb_sw_topology.currentText() if hasattr(self, "cmb_sw_topology") else ""
+            self.cmb_sw_ring_edges.setEnabled(has_sw and topo == "perimeter_ring")
+            self.cmb_sw_ring_edges.setToolTip(sw_msg)
+        self._pdk_capabilities = {
+            "pdk": pdk,
+            "padring": has_padring,
+            "power_switches": has_sw,
+            "level_shifters": has_ls,
+        }
 
     def __init__(self, project_config=None, pdk_mgr=None, parent=None):
         super().__init__(parent)
@@ -1675,6 +1722,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self._build_power_pdn_tab()
         self._build_io_tab()
         self._build_tcl_tab()
+        self._apply_pdk_capabilities(getattr(self, "pdk_name", None))
 
         if self.pins_data:
             self._refresh_pads_table()
@@ -2859,7 +2907,7 @@ class InteractiveFloorplannerWidget(QDialog):
         # Row 3 (3x1): Cols | Pitch (um) | Stride
         r_sw3 = QHBoxLayout()
         self.sp_sw_cols = QSpinBox(); self.sp_sw_cols.setRange(1, 64); self.sp_sw_cols.setValue(4)
-        self.sp_sw_pitch = QDoubleSpinBox(); self.sp_sw_pitch.setRange(1.0, 1000.0); self.sp_sw_pitch.setValue(27.2); self.sp_sw_pitch.setSuffix(" µm")
+        self.sp_sw_pitch = QDoubleSpinBox(); self.sp_sw_pitch.setRange(1.0, 1000.0); self.sp_sw_pitch.setValue(20.0); self.sp_sw_pitch.setSuffix(" µm")
         self.cmb_sw_stride = QComboBox(); self.cmb_sw_stride.addItems(["1x", "2x"])
         r_sw3.addWidget(QLabel("Cols:")); r_sw3.addWidget(self.sp_sw_cols)
         r_sw3.addWidget(QLabel("Pitch:")); r_sw3.addWidget(self.sp_sw_pitch)
@@ -3010,7 +3058,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sp_trunk_width.setRange(0.001, 30.0)
         self.sp_trunk_width.setSuffix(" µm")
 
-        self.chk_targeted_bridges = QCheckBox("Targeted Pad Bridges Solely to P_CORE/G_CORE (Prevent shorts)")
+        self.chk_targeted_bridges = QCheckBox("Targeted Pad Bridges Solely to Core PG Pins (Prevent shorts)")
         self.chk_targeted_bridges.setChecked(True)
 
         self.chk_dual_followpins = QCheckBox("Emit Dual-Rail Followpins for Switched Islands (VPWR vs VPWRG)")
@@ -3577,7 +3625,7 @@ class InteractiveFloorplannerWidget(QDialog):
                     if l in self.pins_data:
                         self.pins_data[l]["edge"] = cur_edge
                     else:
-                        self.pins_data[l] = {"edge": cur_edge, "dir": "input", "box": "All Edges", "cell": "top_gpiov2"}
+                        self.pins_data[l] = {"edge": cur_edge, "dir": "input", "box": "All Edges", "cell": "sig_bi"}
         except Exception as e:
             print(f"[Floorplanner] Note loading pin order cfg: {e}")
 
@@ -4638,22 +4686,32 @@ class InteractiveFloorplannerWidget(QDialog):
             self.table_domain_supplies.setCellWidget(r, 2, cmb_supply)
             self.table_domain_supplies.setItem(r, 3, item_source)
 
-            # Column 4: Row Site / Height (unithd / 2.72 um vs unithddbl / 5.44 um)
+            # Column 4: Row Site / Height from SSAForge
+            from pdkmanagers.pdk.manager import SSAForge as _SsaSite
+            _sc_tbl = _SsaSite.get_site_config(getattr(self, "pdk_name", None))
+            _s1_name = _sc_tbl["name"]
+            _s1_h = float(_sc_tbl["height"])
+            _s2_name = _sc_tbl.get("double_height_site") or ""
+            _s2_h = float(_sc_tbl.get("double_height") or (_s1_h * 2.0))
+            _s1_lbl = f"{_s1_name} ({_s1_h:.2f} µm)"
+            _s2_lbl = f"{_s2_name} ({_s2_h:.2f} µm)" if _s2_name and _s2_name != _s1_name else None
             cmb_site = QComboBox()
-            cmb_site.addItems(["unithd (2.72 µm)", "unithddbl (5.44 µm)"])
-            cur_site = getattr(pd, 'site_type', 'unithd')
-            if cur_site == 'unithddbl':
-                cmb_site.setCurrentText("unithddbl (5.44 µm)")
+            cmb_site.addItem(_s1_lbl)
+            if _s2_lbl:
+                cmb_site.addItem(_s2_lbl)
+            cur_site = getattr(pd, 'site_type', _s1_name)
+            if _s2_lbl and cur_site == _s2_name:
+                cmb_site.setCurrentText(_s2_lbl)
             else:
-                cmb_site.setCurrentText("unithd (2.72 µm)")
+                cmb_site.setCurrentText(_s1_lbl)
 
-            def _on_site_changed(text, domain_obj=pd):
-                if "unithddbl" in text:
-                    domain_obj.site_type = "unithddbl"
-                    domain_obj.row_height = 5.44
+            def _on_site_changed(text, domain_obj=pd, s1=_s1_name, h1=_s1_h, s2=_s2_name, h2=_s2_h):
+                if s2 and s2 in text:
+                    domain_obj.site_type = s2
+                    domain_obj.row_height = h2
                 else:
-                    domain_obj.site_type = "unithd"
-                    domain_obj.row_height = 2.72
+                    domain_obj.site_type = s1
+                    domain_obj.row_height = h1
                 self._trigger_autosave()
                 self.update_live_tcl()
 
@@ -4743,7 +4801,7 @@ class InteractiveFloorplannerWidget(QDialog):
         QMessageBox.information(self, "Core Power Ring", "Configured M4 (horizontal) and M5 (vertical) dual core power rings around the core boundary.")
 
     def route_pad_trunk_bridges(self):
-        QMessageBox.information(self, "Targeted Pad Bridges", "Targeted trunk bridges connected solely from core power rings to P_CORE/G_CORE pad terminals.")
+        QMessageBox.information(self, "Targeted Pad Bridges", "Targeted trunk bridges connected solely from core power rings to core PG pad terminals.")
 
     def configure_dual_followpins(self):
         QMessageBox.information(self, "Dual-Rail Followpins", "Configured M1 followpins: VPWR for always-on standard cells, VPWRG for gated standard cells.")
@@ -6119,16 +6177,27 @@ class InteractiveFloorplannerWidget(QDialog):
                 existing_obstacles.append(it.sceneBoundingRect())
 
         try:
-            _, _, placed = compute_peripheral_macro_placement(
+            adj_dw, adj_dh, placed = compute_peripheral_macro_placement(
                 macros_to_place,
                 die_w=self.die_rect.width(),
                 die_h=self.die_rect.height(),
                 margins=(ml, mr, mb, mt),
                 macro_sizes=self.macro_sizes,
-                existing_obstacles=existing_obstacles
+                existing_obstacles=existing_obstacles,
+                pdk_name=getattr(self, "pdk_name", None),
             )
         except Exception:
-            placed = []
+            adj_dw, adj_dh, placed = self.die_rect.width(), self.die_rect.height(), []
+
+        if adj_dw > self.die_rect.width() or adj_dh > self.die_rect.height():
+            self.die_rect = QRectF(0, 0, adj_dw, adj_dh)
+            self.core_rect = QRectF(ml, mb, max(1.0, adj_dw - ml - mr), max(1.0, adj_dh - mt - mb))
+            if hasattr(self, "die_rect_item") and self.die_rect_item is not None:
+                self.die_rect_item.setRect(self.die_rect)
+            if hasattr(self, "core_rect_item") and self.core_rect_item is not None:
+                self.core_rect_item.setRect(self.core_rect)
+            self.sp_die_w.setValue(adj_dw)
+            self.sp_die_h.setValue(adj_dh)
 
         if placed:
             used_coords = set()
@@ -7363,8 +7432,9 @@ class InteractiveFloorplannerWidget(QDialog):
                 if ori == "MX90": ori = "MXR90"
                 elif ori == "MY90": ori = "MYR90"
                 tcl += f'place_macro -inst "{item.inst_name}"{cell_str} -location {{{ox} {oy}}} -orient {ori}{halo_str}\n'
-            # Cut rows around macros with their 10um halos so std cells and tapcells never place inside macro bodies or keepouts
-            tcl += "catch { cut_rows -halo_width_x 10.0 -halo_width_y 10.0 }\n\n"
+            from pdkmanagers.pdk.manager import SSAForge as _SsaCut
+            _rc_halo = float(_SsaCut.get_pdn_defaults(getattr(self, "pdk_name", None))["row_cut_halo"])
+            tcl += f"catch {{ cut_rows -halo_width_x {_rc_halo:g} -halo_width_y {_rc_halo:g} }}\n\n"
 
         # If Auto Place is checked with Hierarchical or Analytical mode, inject OpenROAD macro placer pass
         if getattr(self, 'chk_autoplace', None) and self.chk_autoplace.isChecked():
@@ -7448,26 +7518,32 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += "    }\n"
             tcl += "    return $pname\n"
             tcl += "}\n"
+            from pdkmanagers.pdk.manager import SSAForge as _SsaPad
+            _pdk_pad = getattr(self, "pdk_name", None)
+            _pad_cfg_f = _SsaPad.require_capability("padring", _pdk_pad)
+            _ic_pad_f = _SsaPad.get_interconnect(_pdk_pad)
+            _pm_f = _pad_cfg_f["masters"]
+            _pr_f = _pad_cfg_f["rotations"]
             tcl += "set _db [::ord::get_db]\n"
             tcl += "set _has_site 0\n"
-            tcl += "foreach _lib [$_db getLibs] { if {[$_lib findSite \"IO_SITE\"] != \"NULL\"} { set _has_site 1; break } }\n"
-            tcl += "if {!$_has_site} { make_fake_io_site -name IO_SITE -width 1 -height 200 }\n"
+            tcl += f"foreach _lib [$_db getLibs] {{ if {{[$_lib findSite \"{_pad_cfg_f['site_name']}\"] != \"NULL\"}} {{ set _has_site 1; break }} }}\n"
+            tcl += f"if {{!$_has_site}} {{ make_fake_io_site -name {_pad_cfg_f['site_name']} -width {float(_pad_cfg_f['site_w']):g} -height {float(_pad_cfg_f['site_h']):g} }}\n"
             tcl += "set _has_csite 0\n"
-            tcl += "foreach _lib [$_db getLibs] { if {[$_lib findSite \"IO_CSITE\"] != \"NULL\"} { set _has_csite 1; break } }\n"
-            tcl += "if {!$_has_csite} { make_fake_io_site -name IO_CSITE -width 200 -height 204 }\n"
-            tcl += "catch { make_io_sites -horizontal_site IO_SITE -vertical_site IO_SITE -corner_site IO_CSITE -offset 10 -rotation_horizontal R180 -rotation_vertical R180 -rotation_corner R180 }\n"
-            tcl += "catch { place_corners io_pad_corner_pad }\n\n"
+            tcl += f"foreach _lib [$_db getLibs] {{ if {{[$_lib findSite \"{_pad_cfg_f['corner_site_name']}\"] != \"NULL\"}} {{ set _has_csite 1; break }} }}\n"
+            tcl += f"if {{!$_has_csite}} {{ make_fake_io_site -name {_pad_cfg_f['corner_site_name']} -width {float(_pad_cfg_f['corner_w']):g} -height {float(_pad_cfg_f['corner_h']):g} }}\n"
+            tcl += f"catch {{ make_io_sites -horizontal_site {_pad_cfg_f['site_name']} -vertical_site {_pad_cfg_f['site_name']} -corner_site {_pad_cfg_f['corner_site_name']} -offset 10 -rotation_horizontal {_pr_f['horizontal']} -rotation_vertical {_pr_f['vertical']} -rotation_corner {_pr_f['corner']} }}\n"
+            tcl += f"catch {{ place_corners {_pm_f['corner']} }}\n\n"
 
             def _pad_master(data):
                 if isinstance(data, dict) and data.get("pad_cell"):
-                    return data["pad_cell"]
+                    return _pm_f.get(data["pad_cell"], data["pad_cell"])
                 direction = data.get("dir", "input") if isinstance(data, dict) else str(data)
                 if direction in ("power",):
-                    return "io_pad_top_power_lvc_wpad"
+                    return _pm_f["pwr_core"]
                 elif direction in ("ground",):
-                    return "io_pad_top_ground_lvc_wpad"
+                    return _pm_f["gnd_core"]
                 else:
-                    return "io_pad_top_gpiov2"
+                    return _pm_f.get("sig_bi") or _pm_f["sig_in"]
 
             is_staggered = getattr(self, "pad_strategy", "single") == "staggered"
             dw = die_w
@@ -7594,13 +7670,13 @@ class InteractiveFloorplannerWidget(QDialog):
                             tcl += f"catch {{ connect_pin $_pnet \"{inst_name}/PAD\" }}\n"
 
             tcl += "\n# --- Pad Ring Fillers and Abutment ---\n"
-            tcl += "set pad_fill {io_pad_com_bus_slice_20um io_pad_com_bus_slice_10um io_pad_com_bus_slice_5um io_pad_com_bus_slice_1um}\n"
+            tcl += f"set pad_fill {{{' '.join(_pm_f.get('fillers', []))}}}\n"
             tcl += "foreach row {IO_NORTH IO_SOUTH IO_WEST IO_EAST} {\n"
             tcl += "    catch { place_io_fill -row $row {*}$pad_fill }\n"
             tcl += "}\n"
             tcl += "catch { connect_by_abutment }\n"
             tcl += "\n# Ensure any internal logic ports (e.g. UPF sleep control nets) are placed\n"
-            tcl += "catch { place_pins -random -hor_layers M3 -ver_layers M2 }\n"
+            tcl += f"catch {{ place_pins -random -hor_layers {_ic_pad_f['pin_hor_layer']} -ver_layers {_ic_pad_f['pin_ver_layer']} }}\n"
         else:
             tcl += "\n# === MACRO PERIPHERAL PORT PLACEMENT (Pure WYSIWYG) ===\n"
             tcl += "make_tracks\n"
@@ -7741,7 +7817,12 @@ class InteractiveFloorplannerWidget(QDialog):
                         net_name = f"VDD_{pdom}" if is_pwr else f"VSS_{pdom}"
 
                     # Primary supply pin binding
-                    pin_pat = "{^P_CORE$|^VCCD$|^VPWR$|^VDD$}" if is_pwr else "{^G_CORE$|^VSSD$|^VGND$|^VSS$}"
+                    from pdkmanagers.pdk.manager import SSAForge as _SsaPin
+                    _pp_pad = _SsaPin.get_power_pin_rules(getattr(self, "pdk_name", None))
+                    _pr_pad = _SsaPin.get_padring_config(getattr(self, "pdk_name", None))
+                    _pad_p_rx = _pr_pad["pins"]["pwr_pin_regex"] if _pr_pad else _pp_pad["std_power_regex"]
+                    _pad_g_rx = _pr_pad["pins"]["gnd_pin_regex"] if _pr_pad else _pp_pad["std_ground_regex"]
+                    pin_pat = f"{{{_pad_p_rx}|{_pp_pad['std_power_regex']}}}" if is_pwr else f"{{{_pad_g_rx}|{_pp_pad['std_ground_regex']}}}"
                     tcl += f"# Power Pad: {pad_name} -> Domain: {pdom} ({pdir})\n"
                     tcl += f"catch {{ add_global_connection -net {{{net_name}}} -inst_pattern {{{inst_name}}} -pin_pattern {pin_pat} {flag} }}\n"
             tcl += "\n"
@@ -7771,21 +7852,29 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += f"catch {{ add_global_connection -net {{{d_pwr}}} -region {{{pd.name}}} -pin_pattern {{^VPWR$|^VDD$}} -power }}\n"
             tcl += f"catch {{ add_global_connection -net {{{d_gnd}}} -region {{{pd.name}}} -pin_pattern {{^VGND$|^VSS$}} -ground }}\n"
 
-        # Pad ring core supply and internal ESD clamp/body connections:
-        tcl += "catch { add_global_connection -net {VDD} -inst_pattern {.*pad_v.*|.*IO_CORNER.*} -pin_pattern {^P_CORE$|^VCCD$|^DRN_LVC[12]$|^OGC_LVC$|^VCCHIB$|^VDDA$} -power }\n"
-        tcl += "catch { add_global_connection -net {VSS} -inst_pattern {.*pad_v.*|.*IO_CORNER.*} -pin_pattern {^G_CORE$|^VSSD$|^SRC_BDY_LVC[12]$|^BDY2_B2B$|^VSSA$} -ground }\n"
-        # Pad ring I/O buffer high-voltage rail connections:
-        tcl += "catch { add_global_connection -net {VDDIO} -inst_pattern {.*} -pin_pattern {^VDDIO$|^VDDIO_Q$|^VSWITCH$} -power }\n"
-        tcl += "catch { add_global_connection -net {VSSIO} -inst_pattern {.*} -pin_pattern {^VSSIO$|^VSSIO_Q$} -ground }\n"
-        # Default top-level standard cells (after switched domain specific patterns)
-        tcl += "catch { add_global_connection -net {VDD} -pin_pattern {^VPWR$|^VDD$|^vccd1$} -power }\n"
-        tcl += "catch { add_global_connection -net {VSS} -pin_pattern {^VGND$|^VSS$|^vssd1$} -ground }\n"
+        from pdkmanagers.pdk.manager import SSAForge as _SSA_pdn
+        _pdk_g = getattr(self, "pdk_name", None)
+        _pp_g = _SSA_pdn.get_power_pin_rules(_pdk_g)
+        _pad_g = _SSA_pdn.get_padring_config(_pdk_g)
+        _sw_g = _SSA_pdn.get_power_switch_config(_pdk_g)
+        if _pad_g:
+            _ppins_g = _pad_g["pins"]
+            _csite_g = _pad_g["corner_site_name"]
+            tcl += f"catch {{ add_global_connection -net {{VDD}} -inst_pattern {{.*pad_v.*|.*{_csite_g}.*}} -pin_pattern {{{_ppins_g['pwr_pin_regex']}}} -power }}\n"
+            tcl += f"catch {{ add_global_connection -net {{VSS}} -inst_pattern {{.*pad_v.*|.*{_csite_g}.*}} -pin_pattern {{{_ppins_g['gnd_pin_regex']}}} -ground }}\n"
+            tcl += f"catch {{ add_global_connection -net {{VDDIO}} -inst_pattern {{.*}} -pin_pattern {{{_ppins_g['io_pwr_pin_regex']}}} -power }}\n"
+            tcl += f"catch {{ add_global_connection -net {{VSSIO}} -inst_pattern {{.*}} -pin_pattern {{{_ppins_g['io_gnd_pin_regex']}}} -ground }}\n"
+        _base_p_rx = f"{_pp_g['std_power_regex']}|{_pp_g['well_power_regex']}|{_pp_g['macro_pg_power_regex']}"
+        _base_g_rx = f"{_pp_g['std_ground_regex']}|{_pp_g['well_ground_regex']}|{_pp_g['macro_pg_ground_regex']}"
+        tcl += f"catch {{ add_global_connection -net {{VDD}} -pin_pattern {{{_base_p_rx}}} -power }}\n"
+        tcl += f"catch {{ add_global_connection -net {{VSS}} -pin_pattern {{{_base_g_rx}}} -ground }}\n"
 
-        # Multi-Voltage UPF Physical Power Switch Definition
+        # Multi-Voltage & Switched Power Domains: define separate nets and regional global connections
         has_gated_domain = any(getattr(p, "gated", False) or getattr(p, "power_switch_master", None) is not None or "internal" in str(getattr(p, "domain_type", "")).lower() or "gated" in str(getattr(p, "domain_type", "")).lower() for p in switched_domains)
-        if has_gated_domain:
-            tcl += "catch { add_global_connection -net {VDD} -power -pin_pattern {^VDDG$} }\n"
-            tcl += "catch { define_power_switch_cell -name POWER_SWITCH -control SLEEP -acknowledge SLEEP_OUT -power_switchable VPWR -power VDDG -ground VGND }\n"
+        if has_gated_domain and _sw_g:
+            _swp_g = _sw_g["pins"]
+            tcl += f"catch {{ add_global_connection -net {{VDD}} -power -pin_pattern {{^{_swp_g['always_on']}$}} }}\n"
+            tcl += f"catch {{ define_power_switch_cell -name {_sw_g['master']} -control {_swp_g['sleep']} -acknowledge {_swp_g['sleep_out']} -power_switchable {_swp_g['switched']} -power {_swp_g['always_on']} -ground {_swp_g['ground']} }}\n"
 
         tcl += "catch { global_connect }\n\n"
 
@@ -7793,9 +7882,8 @@ class InteractiveFloorplannerWidget(QDialog):
         tcl += "catch { set_voltage_domain -name {Core} -power {VDD} -ground {VSS} }\n"
         tcl += "catch { define_pdn_grid -name {grid_top} -voltage_domains {Core} }\n"
         # Core Power Ring options from GUI
-        from pdkmanagers.pdk.manager import SSAForge as _SSA_pdn
-        _pdn_def_g = _SSA_pdn.get_pdn_defaults(getattr(self, "pdk_name", None))
-        _dbu_g = int((_SSA_pdn.get_site_config(getattr(self, "pdk_name", None)) or {}).get("dbu") or 1000)
+        _pdn_def_g = _SSA_pdn.get_pdn_defaults(_pdk_g)
+        _dbu_g = int(_SSA_pdn.get_grid_config(_pdk_g)["dbu_per_micron"])
         enable_ring = self.chk_enable_ring.isChecked() if hasattr(self, 'chk_enable_ring') else True
         ring_w = self.sp_ring_width.value() if hasattr(self, 'sp_ring_width') else float(_pdn_def_g.get("ring_width") or 5.0)
         ring_s = self.sp_ring_spacing.value() if hasattr(self, 'sp_ring_spacing') else float(_pdn_def_g.get("ring_spacing") or 2.0)
@@ -7813,12 +7901,18 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += f"# Core Peripheral Power Ring\n"
             tcl += f"catch {{ add_pdn_ring -grid {{grid_top}} -layers \"{ring_v_layer} {ring_h_layer}\" -widths {{{ring_w} {ring_w}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}} }}\n"
 
-        _rail_w_g = self.sp_rail_width.value() if hasattr(self, 'sp_rail_width') else float(_pdn_def_g.get("rail_width") or 0.48)
+        _rail_w_g = self.sp_rail_width.value() if hasattr(self, 'sp_rail_width') else float(_pdn_def_g["rail_width"])
+        _vw_g = float(_pdn_def_g["v_width"])
+        _vp_g = float(_pdn_def_g["v_pitch"])
+        _vo_g = float(_pdn_def_g.get("v_offset") if _pdn_def_g.get("v_offset") is not None else (_vp_g / 2.0))
+        _drw_g = float(_pdn_def_g["domain_ring_width"])
+        _drs_g = float(_pdn_def_g["domain_ring_spacing"])
+        _dro_g = float(_pdn_def_g["domain_ring_offset"])
         tcl += "# Standard cell followpin rails\n"
         tcl += f"catch {{ add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{_rail_w_g}}} -followpins }}\n"
-        tcl += "# Power distribution grid stripes on M4\n"
+        tcl += "# Power distribution grid stripes\n"
         stripe_ext = "-extend_to_boundary" if (is_pad_mode and not enable_ring) else "-extend_to_core_ring"
-        tcl += f"catch {{ add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} {stripe_ext} }}\n"
+        tcl += f"catch {{ add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_vw_g}}} -pitch {{{_vp_g}}} -offset {{{_vo_g}}} {stripe_ext} }}\n"
         tcl += "catch { add_pdn_connect -grid {grid_top} -layers \"$_pdn_bot $_pdn_top\" }\n"
         if enable_ring:
             tcl += f"catch {{ add_pdn_connect -grid {{grid_top}} -layers \"{ring_v_layer} {ring_h_layer}\" }}\n"
@@ -7834,15 +7928,15 @@ class InteractiveFloorplannerWidget(QDialog):
             tcl += f"\n# === Dedicated PDN Grid for Power Domain {pd.name} ===\n"
             tcl += f"catch {{ set_voltage_domain -name {{{pd.name}}} -power {{{d_pwr}}} -ground {{{d_gnd}}} -region {{{pd.name}}} }}\n"
             tcl += f"catch {{ define_pdn_grid -name {{{grid_name}}} -voltage_domains {{{pd.name}}}{pwr_net_opt} }}\n"
-            tcl += f"catch {{ add_pdn_ring -grid {{{grid_name}}} -layers \"{ring_v_layer} {ring_h_layer}\" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}} }}\n"
-            tcl += f"catch {{ add_pdn_stripe -grid {{{grid_name}}} -layer $_pdn_bot -width {{0.48}} -followpins }}\n"
-            tcl += f"catch {{ add_pdn_stripe -grid {{{grid_name}}} -layer $_pdn_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} -extend_to_core_ring }}\n"
+            tcl += f"catch {{ add_pdn_ring -grid {{{grid_name}}} -layers \"{ring_v_layer} {ring_h_layer}\" -widths {{{_drw_g} {_drw_g}}} -spacings {{{_drs_g} {_drs_g}}} -core_offsets {{{_dro_g} {_dro_g}}} }}\n"
+            tcl += f"catch {{ add_pdn_stripe -grid {{{grid_name}}} -layer $_pdn_bot -width {{{_rail_w_g}}} -followpins }}\n"
+            tcl += f"catch {{ add_pdn_stripe -grid {{{grid_name}}} -layer $_pdn_top -width {{{_vw_g}}} -pitch {{{_vp_g}}} -offset {{{_vo_g}}} -extend_to_core_ring }}\n"
             tcl += f"catch {{ add_pdn_connect -grid {{{grid_name}}} -layers \"$_pdn_bot $_pdn_top\" }}\n"
             tcl += f"catch {{ add_pdn_connect -grid {{{grid_name}}} -layers \"{ring_v_layer} {ring_h_layer}\" }}\n"
 
         tcl += "\ncatch { pdngen }\n\n"
 
-        # Dedicated targeted power pad trunk straps (connecting P_CORE/G_CORE to the core power ring)
+        # Dedicated targeted power pad trunk straps (connecting core PG pins to the core power ring)
         if is_pad_mode and enable_trunks:
             tcl += "# === DEDICATED POWER PAD TRUNK BRIDGES ===\n"
             tcl += "# Connect pad power/ground pins directly to the core power ring using OpenDB SBoxes with vias\n"
@@ -8181,17 +8275,31 @@ def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, re
         top_mod = str(st.get("top_module", "top"))
         da = st.get("die_area") or [0.0, 0.0, 1400.0, 1400.0]
         ca = st.get("core_area") or [20.0, 20.0, 1380.0, 1380.0]
-        site_name = st.get("site") or "unithd"
-        pdk_top = st.get("pdn_top_layer", "M4")
-        pdk_bot = st.get("pdn_bot_layer", "M1")
+        from pdkmanagers.pdk.manager import SSAForge as _SsaD
+        _pdk_d = st.get("pdk") or st.get("pdk_name") or _SsaD.DEFAULT_PDK
+        _sc_d = _SsaD.get_site_config(_pdk_d)
+        _ic_d = _SsaD.get_interconnect(_pdk_d)
+        _pdn_d = _SsaD.get_pdn_defaults(_pdk_d)
+        _pp_d = _SsaD.get_power_pin_rules(_pdk_d)
+        _sw_d = _SsaD.get_power_switch_config(_pdk_d)
+        site_name = st.get("site") or _sc_d["name"]
+        pdk_top = st.get("pdn_top_layer") or _ic_d["v_stripe_layer"]
+        pdk_bot = st.get("pdn_bot_layer") or _ic_d["rail_layer"]
         pdomains = st.get("power_domains") or []
         pdn_cfg = st.get("pdn_config") or {}
         enable_ring = pdn_cfg.get("enable_ring", True) if pdn_cfg.get("enable_ring") is not None else True
-        ring_w = pdn_cfg.get("ring_width") or 5.0
-        ring_s = pdn_cfg.get("ring_spacing") or 2.0
-        ring_off = pdn_cfg.get("ring_offset") or 5.0
-        ring_h = pdn_cfg.get("ring_h_layer") or "M5"
-        ring_v = pdn_cfg.get("ring_v_layer") or "M4"
+        ring_w = pdn_cfg.get("ring_width") or _pdn_d["ring_width"]
+        ring_s = pdn_cfg.get("ring_spacing") or _pdn_d["ring_spacing"]
+        ring_off = pdn_cfg.get("ring_offset") or _pdn_d["ring_core_offset"]
+        ring_h = pdn_cfg.get("ring_h_layer") or _pdn_d["ring_h_layer"]
+        ring_v = pdn_cfg.get("ring_v_layer") or _pdn_d["ring_v_layer"]
+        _rail_w_d = float(pdn_cfg.get("rail_width") or _pdn_d["rail_width"])
+        _vw_d = float(pdn_cfg.get("v_width") or _pdn_d["v_width"])
+        _vp_d = float(pdn_cfg.get("v_pitch") or _pdn_d["v_pitch"])
+        _vo_d = float(pdn_cfg.get("v_offset") if pdn_cfg.get("v_offset") is not None else (_pdn_d.get("v_offset") if _pdn_d.get("v_offset") is not None else (_vp_d / 2.0)))
+        _drw_d = float(_pdn_d["domain_ring_width"])
+        _drs_d = float(_pdn_d["domain_ring_spacing"])
+        _dro_d = float(_pdn_d["domain_ring_offset"])
         lines = [
             "# ===================================================================",
             "# SILIS AUTO-SYNTHESIZED UNIFIED FLOORPLAN (FPS ARCHITECTURE)",
@@ -8209,19 +8317,20 @@ def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, re
             d_pwr = f"VDD_{pname}"
             elems = (pd.get("elements") if isinstance(pd, dict) else getattr(pd, "elements", None)) or [pname]
             for el in elems:
-                lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*{el}.*}} -pin_pattern {{^VPWR$|^VDD$}} -power')
+                lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*{el}.*}} -pin_pattern {{{_pp_d["std_power_regex"]}}} -power')
         lines.extend([
-            'add_global_connection -net {VDD} -pin_pattern {^VPWR$|^VDD$|^vccd1$} -power',
-            'add_global_connection -net {VSS} -pin_pattern {^VGND$|^VSS$|^vssd1$} -ground',
+            f'add_global_connection -net {{VDD}} -pin_pattern {{{_pp_d["std_power_regex"]}|{_pp_d["macro_pg_power_regex"]}}} -power',
+            f'add_global_connection -net {{VSS}} -pin_pattern {{{_pp_d["std_ground_regex"]}|{_pp_d["macro_pg_ground_regex"]}}} -ground',
         ])
         has_gated = any(
             (p.get("power_switches") or p.get("gated") or p.get("power_switch_master")) if isinstance(p, dict)
             else (getattr(p, "gated", False) or getattr(p, "power_switch_master", None) is not None)
             for p in switched
         )
-        if has_gated:
-            lines.append('add_global_connection -net {VDD} -power -pin_pattern {^VDDG$}')
-            lines.append('catch { define_power_switch_cell -name POWER_SWITCH -control SLEEP -acknowledge SLEEP_OUT -power_switchable VPWR -power VDDG -ground VGND }')
+        if has_gated and _sw_d:
+            _swp_d = _sw_d["pins"]
+            lines.append(f'add_global_connection -net {{VDD}} -power -pin_pattern {{^{_swp_d["always_on"]}$}}')
+            lines.append(f'catch {{ define_power_switch_cell -name {_sw_d["master"]} -control {_swp_d["sleep"]} -acknowledge {_swp_d["sleep_out"]} -power_switchable {_swp_d["switched"]} -power {_swp_d["always_on"]} -ground {_swp_d["ground"]} }}')
         lines.extend([
             "global_connect",
             "set_voltage_domain -name {Core} -power {VDD} -ground {VSS}",
@@ -8230,8 +8339,8 @@ def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, re
         if enable_ring:
             lines.append(f'add_pdn_ring -grid {{grid_top}} -layers "{ring_v} {ring_h}" -widths {{{ring_w} {ring_w}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{ring_off} {ring_off}}}')
         lines.extend([
-            'add_pdn_stripe -grid {grid_top} -layer $_pdn_bot -width {0.48} -followpins',
-            'add_pdn_stripe -grid {grid_top} -layer $_pdn_top -width {1.6} -pitch {27.2} -offset {13.6} -extend_to_core_ring',
+            f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{_rail_w_d}}} -followpins',
+            f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_vw_d}}} -pitch {{{_vp_d}}} -offset {{{_vo_d}}} -extend_to_core_ring',
             'add_pdn_connect -grid {grid_top} -layers "$_pdn_bot $_pdn_top"',
             f'add_pdn_connect -grid {{grid_top}} -layers "{ring_v} {ring_h}"',
         ])
@@ -8244,9 +8353,9 @@ def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, re
             lines.extend([
                 f'set_voltage_domain -name {{{pname}}} -power {{{d_pwr}}} -ground {{VSS}} -region {{{pname}}}',
                 f'define_pdn_grid -name {{{gname}}} -voltage_domains {{{pname}}}{pwr_opt}',
-                f'add_pdn_ring -grid {{{gname}}} -layers "{ring_v} {ring_h}" -widths {{2.0 2.0}} -spacings {{2.0 2.0}} -core_offsets {{2.0 2.0}}',
-                f'add_pdn_stripe -grid {{{gname}}} -layer $_pdn_bot -width {{0.48}} -followpins',
-                f'add_pdn_stripe -grid {{{gname}}} -layer $_pdn_top -width {{1.6}} -pitch {{27.2}} -offset {{13.6}} -extend_to_core_ring',
+                f'add_pdn_ring -grid {{{gname}}} -layers "{ring_v} {ring_h}" -widths {{{_drw_d} {_drw_d}}} -spacings {{{_drs_d} {_drs_d}}} -core_offsets {{{_dro_d} {_dro_d}}}',
+                f'add_pdn_stripe -grid {{{gname}}} -layer $_pdn_bot -width {{{_rail_w_d}}} -followpins',
+                f'add_pdn_stripe -grid {{{gname}}} -layer $_pdn_top -width {{{_vw_d}}} -pitch {{{_vp_d}}} -offset {{{_vo_d}}} -extend_to_core_ring',
                 f'add_pdn_connect -grid {{{gname}}} -layers "$_pdn_bot $_pdn_top"',
                 f'add_pdn_connect -grid {{{gname}}} -layers "{ring_v} {ring_h}"',
             ])
@@ -8280,13 +8389,8 @@ def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, re
 
     site_name = site
     if not site_name:
-        try:
-            from pdkmanagers.pdk.manager import SSAForge
-            site_name = SSAForge.get(pdk_name, "site") if pdk_name else "unithd"
-        except Exception:
-            site_name = "unithd"
-    if not site_name:
-        site_name = "unithd"
+        from pdkmanagers.pdk.manager import SSAForge
+        site_name = SSAForge.get_site_config(pdk_name)["name"]
 
     helper_tcl = os.path.join(os.path.dirname(__file__), "silis_fp.tcl").replace("\\", "/")
     tcl = f'if {{[info procs create_fence] eq ""}} {{ source "{helper_tcl}" }}\n\n'
@@ -8334,7 +8438,9 @@ def generate_floorplan_tcl_from_data(die_area, core_margin=20.0, macros=None, re
             halo = m.get("halo", [10, 10, 10, 10])
             cell_arg = f' -cell "{cell}"' if cell else ""
             tcl += f'place_macro -inst "{inst}"{cell_arg} -location {{{loc[0]} {loc[1]}}} -orient {orient} -halo {{{halo[0]} {halo[1]} {halo[2]} {halo[3]}}}\n'
-        tcl += "catch { cut_rows -halo_width_x 10.0 -halo_width_y 10.0 }\n"
+        from pdkmanagers.pdk.manager import SSAForge as _SsaCut2
+        _rc_halo2 = float(_SsaCut2.get_pdn_defaults(pdk_name)["row_cut_halo"])
+        tcl += f"catch {{ cut_rows -halo_width_x {_rc_halo2:g} -halo_width_y {_rc_halo2:g} }}\n"
         # Deduplicate and prune narrow isolated row slivers to ensure clean OpenROAD pdngen channel routing
         tcl += """set _blk [ord::get_db_block]
 set _dbu [[ord::get_db_tech] getDbUnitsPerMicron]

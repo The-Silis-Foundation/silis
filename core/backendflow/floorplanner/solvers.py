@@ -50,8 +50,13 @@ def compute_peripheral_macro_placement(
     macro_sizes: Optional[Dict[str, Tuple[float, float]]] = None,
     is_pad_mode: bool = False,
     existing_obstacles: Optional[List[Any]] = None,
+    pdk_name: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Place macros inside the core cavity with site-aligned origins and halo clearance."""
+    from pdkmanagers.pdk.manager import SSAForge
+    site_cfg = SSAForge.get_site_config(pdk_name)
+    _row_h = float(site_cfg["height"])
+    _site_w = float(site_cfg["width"])
     ml, mb, mr, mt = margins
     cx1, cy1 = float(ml), float(mb)
     cx2, cy2 = float(die_w) - float(mr), float(die_h) - float(mt)
@@ -87,16 +92,16 @@ def compute_peripheral_macro_placement(
         for orient, rw, rh in ((m.get("orient", "R0"), mw, mh), ("R90", mh, mw)):
             y = cy1 + hb
             while y + rh + ht <= cy2 + 1e-6:
-                sy = round(round(y / 2.72) * 2.72, 3)
+                sy = round(round(y / _row_h) * _row_h, 3)
                 if sy < cy1 + hb - 1e-6:
-                    sy = round(sy + 2.72, 3)
+                    sy = round(sy + _row_h, 3)
                 if sy + rh + ht > cy2 + 1e-6:
                     break
                 x = cx1 + hl
                 while x + rw + hr <= cx2 + 1e-6:
-                    sx = round(round(x / 0.46) * 0.46, 3)
+                    sx = round(round(x / _site_w) * _site_w, 3)
                     if sx < cx1 + hl - 1e-6:
-                        sx = round(sx + 0.46, 3)
+                        sx = round(sx + _site_w, 3)
                     if sx + rw + hr > cx2 + 1e-6:
                         break
                     bx1, by1, bx2, by2 = sx - hl, sy - hb, sx + rw + hr, sy + rh + ht
@@ -107,7 +112,7 @@ def compute_peripheral_macro_placement(
                     x += 20.0
                 if found:
                     break
-                y += 2.72
+                y += _row_h
             if found:
                 break
 

@@ -42,10 +42,15 @@ class PowerDomain:
         sleep_en: Optional[str] = None,
         sleep_ack: Optional[str] = None,
         tapcell_type: str = "tap_cell_default",
-        site_type: str = "unithd",
-        row_height: float = 2.72,
+        site_type: Optional[str] = None,
+        row_height: Optional[float] = None,
         enable_physical_switch: bool = False
     ):
+        if site_type is None or row_height is None:
+            from pdkmanagers.pdk.manager import SSAForge
+            _sc = SSAForge.get_site_config(None)
+            site_type = site_type or _sc["name"]
+            row_height = row_height if row_height is not None else float(_sc["height"])
         self.name = name
         self.voltage = voltage
         self.domain_type = domain_type
@@ -102,8 +107,8 @@ class PowerDomain:
             sleep_en=data.get("sleep_en"),
             sleep_ack=data.get("sleep_ack"),
             tapcell_type=data.get("tapcell_type", "tap_cell_default"),
-            site_type=data.get("site_type", "unithd"),
-            row_height=data.get("row_height", 2.72),
+            site_type=data.get("site_type"),
+            row_height=data.get("row_height"),
             enable_physical_switch=data.get("enable_physical_switch", False)
         )
         pd.clamps = data.get("clamps", {})

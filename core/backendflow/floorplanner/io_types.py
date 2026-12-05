@@ -25,12 +25,12 @@ def snap_to_grid(val: float, grid: float = 0.005) -> float:
 
 
 PAD_CELL_MAP: Dict[str, str] = {
-    "GPIO (top_gpiov2)": "io_pad_top_gpiov2",
-    "Core VDD 1.8V (top_power_lvc)": "io_pad_top_power_lvc_wpad",
-    "Core VSS Ground (top_ground_lvc)": "io_pad_top_ground_lvc_wpad",
-    "I/O VDDIO 3.3V (top_power_hvc)": "io_pad_top_power_hvc_wpad",
-    "I/O VSSIO Ground (top_ground_hvc)": "io_pad_top_ground_hvc_wpad",
-    "Analog / ESD Pad (analog_pad)": "io_pad_analog_pad",
+    "GPIO Bidirectional Pad": "sig_bi",
+    "Core VDD Pad": "pwr_core",
+    "Core VSS Ground Pad": "gnd_core",
+    "I/O VDDIO Pad": "pwr_io",
+    "I/O VSSIO Ground Pad": "gnd_io",
+    "Analog / ESD Pad": "analog_pad",
 }
 
 PAD_CELL_DISPLAY_LIST: List[str] = list(PAD_CELL_MAP.keys())

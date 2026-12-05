@@ -1210,9 +1210,9 @@ class BackendWidget(QWidget):
                 target_corners = {self.active_pdk.get('corner', 'default'): self.active_pdk['lib']}
 
             pdk_name_pat, ssa_paths_pat = self._get_active_pdk_ssa_paths()
-            site_cfg_pat = SSAForge.get_site_config(pdk_name_pat)
-            io_site_pat = site_cfg_pat.get("io_site", "IO_SITE")
-            io_csite_pat = site_cfg_pat.get("io_corner_site", "IO_CSITE")
+            pad_cfg_pat = SSAForge.get_padring_config(pdk_name_pat) or {}
+            io_site_pat = pad_cfg_pat.get("site_name", "IO_SITE")
+            io_csite_pat = pad_cfg_pat.get("corner_site_name", "")
             pat_tlef = self.active_pdk.get("tlef") or ssa_paths_pat.get("tech_lef", "")
             pat_lef = self.active_pdk.get("lef") or ssa_paths_pat.get("std_cell_lef", "")
 
@@ -1740,11 +1740,13 @@ read_lef "{self._make_portable_pdk_path(self.active_pdk['lef'])}"
                     tcl_content += f"""read_liberty "{self._make_portable_pdk_path(lib)}"\n"""
                         
             if getattr(self, 'resume_def', None):
-                tcl_content += (
-                    "catch { make_fake_io_site -name IO_SITE -width 1 -height 200 }\n"
-                    "catch { make_fake_io_site -name IO_CSITE -width 200 -height 200 }\n"
-                    f"""read_def "{self.resume_def}"\nread_sdc "{sdc_path}"\n"""
-                )
+                _pad_cfg_r = SSAForge.get_padring_config(self._get_active_pdk_ssa_paths()[0])
+                if _pad_cfg_r:
+                    tcl_content += (
+                        f"catch {{ make_fake_io_site -name {_pad_cfg_r['site_name']} -width {float(_pad_cfg_r['site_w']):g} -height {float(_pad_cfg_r['site_h']):g} }}\n"
+                        f"catch {{ make_fake_io_site -name {_pad_cfg_r['corner_site_name']} -width {float(_pad_cfg_r['corner_w']):g} -height {float(_pad_cfg_r['corner_h']):g} }}\n"
+                    )
+                tcl_content += f"""read_def "{self.resume_def}"\nread_sdc "{sdc_path}"\n"""
             else:
                 tcl_content += f"""read_verilog "{netlist_path}"\nlink_design {ctx}\nread_sdc "{sdc_path}"\n"""
 
@@ -2094,9 +2096,12 @@ foreach net [$blk getNets] {
                 script_content += f"gds read {gds_p}\n"
 
         # Realize LEF-only abstract cells lacking foundry GDS (e.g. POWER_SWITCH) so gds write succeeds cleanly
+        _sc_m = SSAForge.get_site_config(self._get_active_pdk_ssa_paths()[0])
+        _sn_1 = _sc_m["name"]
+        _sn_2 = _sc_m.get("double_height_site") or _sn_1
         script_content += (
             "foreach _ac [cellname list allcells] {\n"
-            "    if {[string match \"*site*\" [string tolower $_ac]] || $_ac eq \"unithd\" || $_ac eq \"unithddbl\" || $_ac eq \"(UNNAMED)\"} continue\n"
+            f'    if {{[string match "*site*" [string tolower $_ac]] || $_ac eq "{_sn_1}" || $_ac eq "{_sn_2}" || $_ac eq "(UNNAMED)"}} continue\n'
             "    if {![catch {load $_ac -silent}]} {\n"
             "        if {[string match \"*LEFview*\" [property]]} {\n"
             "            property LEFview \"\"\n"
@@ -2305,13 +2310,15 @@ foreach net [$blk getNets] {
             tcl_content += f'read_lef "{lef}"\n'
 
         # Ensure IO sites are declared so DEF rows don't cause ODB-0155
-        tcl_content += 'set _db [::ord::get_db]\n'
-        tcl_content += 'set _has_site 0\n'
-        tcl_content += 'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_SITE"] != "NULL"} { set _has_site 1; break } }\n'
-        tcl_content += 'if {!$_has_site} { make_fake_io_site -name IO_SITE -width 1 -height 200 }\n'
-        tcl_content += 'set _has_csite 0\n'
-        tcl_content += 'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_CSITE"] != "NULL"} { set _has_csite 1; break } }\n'
-        tcl_content += 'if {!$_has_csite} { make_fake_io_site -name IO_CSITE -width 200 -height 204 }\n'
+        _pad_cfg_v = SSAForge.get_padring_config(self._get_active_pdk_ssa_paths()[0])
+        if _pad_cfg_v:
+            tcl_content += 'set _db [::ord::get_db]\n'
+            tcl_content += 'set _has_site 0\n'
+            tcl_content += f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_pad_cfg_v["site_name"]}"] != "NULL"}} {{ set _has_site 1; break }} }}\n'
+            tcl_content += f'if {{!$_has_site}} {{ make_fake_io_site -name {_pad_cfg_v["site_name"]} -width {float(_pad_cfg_v["site_w"]):g} -height {float(_pad_cfg_v["site_h"]):g} }}\n'
+            tcl_content += 'set _has_csite 0\n'
+            tcl_content += f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_pad_cfg_v["corner_site_name"]}"] != "NULL"}} {{ set _has_csite 1; break }} }}\n'
+            tcl_content += f'if {{!$_has_csite}} {{ make_fake_io_site -name {_pad_cfg_v["corner_site_name"]} -width {float(_pad_cfg_v["corner_w"]):g} -height {float(_pad_cfg_v["corner_h"]):g} }}\n'
                     
         tcl_content += f'read_def -continue_on_errors "{def_path}"\n'
         

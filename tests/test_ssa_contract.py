@@ -17,6 +17,12 @@ from pdkmanagers.pdk.manager import (  # noqa: E402
     SSAForge,
 )
 
+try:
+    from PyQt6.QtCore import QCoreApplication, Qt
+    QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+except Exception:
+    pass
+
 
 class TestSSAContract(unittest.TestCase):
     ALL_PDKS = ("sky130A", "sky130B", "gf180mcuD", "asap7", "freepdk45")
@@ -232,6 +238,90 @@ class TestSSAContract(unittest.TestCase):
                 self.assertIn('findMaster "POWER_SWITCH"', sw_tcl)
                 self.assertIn('findSite "unithddbl"', sw_tcl)
                 self.assertIn("$_dbu", sw_tcl)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_11_mcp_capability_gates_return_structured_errors(self):
+        import tempfile
+        from core.mcp.registry import SilisMCPContext
+
+        orig_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self._make_pipeline(tmp, "asap7")
+                ctx = SilisMCPContext(project_path=tmp)
+                res_io = ctx._t_io_configure({"mode": "chip"})
+                self.assertFalse(res_io.get("ok", True))
+                self.assertEqual(res_io.get("error_code"), "PDK_CAPABILITY_UNSUPPORTED")
+
+                res_sw = ctx._t_power_intent({
+                    "domains": [
+                        {"name": "PD_TOP", "voltage": 0.7},
+                        {"name": "PD_SW", "voltage": 0.7, "elements": ["u_alu"], "power_switches": {"enable": True}},
+                    ],
+                    "export": False,
+                })
+                self.assertFalse(res_sw.get("ok", True))
+                self.assertEqual(res_sw.get("error_code"), "PDK_CAPABILITY_UNSUPPORTED")
+            os.chdir(orig_cwd)
+
+            with tempfile.TemporaryDirectory() as tmp_gf:
+                self._make_pipeline(tmp_gf, "gf180mcuD")
+                ctx_gf = SilisMCPContext(project_path=tmp_gf)
+                res_gf = ctx_gf._t_power_intent({
+                    "domains": [
+                        {"name": "PD_TOP", "voltage": 5.0},
+                        {"name": "PD_SW", "voltage": 5.0, "elements": ["u_alu"], "power_switches": {"enable": True}},
+                    ],
+                    "export": False,
+                })
+                self.assertFalse(res_gf.get("ok", True))
+                self.assertEqual(res_gf.get("error_code"), "PDK_CAPABILITY_UNSUPPORTED")
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_12_fps_gui_pdk_transition_capability_gating(self):
+        import json
+        import tempfile
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        os.environ.setdefault("SILIS_HEADLESS_TEST", "1")
+        from PyQt6.QtCore import QCoreApplication, Qt
+        QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+        from PyQt6.QtWidgets import QApplication
+        from core.backendflow.floorplanner.floorplanner import InteractiveFloorplannerWidget
+
+        app = QApplication.instance() or QApplication([])
+        self.__class__._qt_app = app
+        orig_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with open(os.path.join(tmp, "silis.silisproj"), "w") as f:
+                    json.dump({"name": "gui_cap_test", "top_module": "counter8", "pdk": "sky130A"}, f)
+                fp = InteractiveFloorplannerWidget(
+                    project_config={"project_file": os.path.join(tmp, "silis.silisproj"), "pdk": "sky130A", "top_module": "counter8"}
+                )
+                # 1. sky130A: padring, pad_trunks, power_switches all enabled
+                self.assertTrue(fp.rb_chip.isEnabled())
+                self.assertTrue(fp.chk_enable_trunks.isEnabled())
+                self.assertTrue(fp.cmb_sw_topology.isEnabled())
+
+                # 2. sky130A -> gf180mcuD: padring + trunks enabled, switches disabled
+                fp.seed_pdk_defaults("gf180mcuD")
+                self.assertTrue(fp.rb_chip.isEnabled())
+                self.assertTrue(fp.chk_enable_trunks.isEnabled())
+                self.assertFalse(fp.cmb_sw_topology.isEnabled())
+
+                # 3. gf180mcuD -> asap7: padring, trunks, switches all disabled
+                fp.seed_pdk_defaults("asap7")
+                self.assertFalse(fp.rb_chip.isEnabled())
+                self.assertFalse(fp.chk_enable_trunks.isEnabled())
+                self.assertFalse(fp.cmb_sw_topology.isEnabled())
+
+                # 4. asap7 -> sky130A: all re-enabled cleanly
+                fp.seed_pdk_defaults("sky130A")
+                self.assertTrue(fp.rb_chip.isEnabled())
+                self.assertTrue(fp.chk_enable_trunks.isEnabled())
+                self.assertTrue(fp.cmb_sw_topology.isEnabled())
         finally:
             os.chdir(orig_cwd)
 

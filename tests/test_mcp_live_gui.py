@@ -63,6 +63,7 @@ def _rpc(url: str, method: str, params: dict = None, req_id: int = 1, headers: d
 class TestSilisMCPLiveGUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._orig_cwd = os.getcwd()
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
         cls.app = QApplication.instance() or QApplication([])
         cls.tmp_root = tempfile.mkdtemp(prefix="silis_mcp_e2e_")
@@ -92,6 +93,8 @@ class TestSilisMCPLiveGUI(unittest.TestCase):
                 pass
         if getattr(cls, "app", None):
             cls.app.processEvents()
+        if getattr(cls, "_orig_cwd", None) and os.path.isdir(cls._orig_cwd):
+            os.chdir(cls._orig_cwd)
         shutil.rmtree(cls.tmp_root, ignore_errors=True)
 
     def _call(self, tool_name: str, args: dict):
