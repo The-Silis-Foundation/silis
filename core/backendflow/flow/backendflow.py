@@ -126,6 +126,16 @@ class BackendWidget(QWidget):
         self.ide = parent_ide 
         self.pdk_mgr = parent_ide.pdk_mgr
         self.active_pdk = parent_ide.active_pdk
+        import atexit, weakref
+        _self_ref = weakref.ref(self)
+        def _atexit_shutdown():
+            obj = _self_ref()
+            if obj is not None:
+                try:
+                    obj.shutdown_backend()
+                except Exception:
+                    pass
+        atexit.register(_atexit_shutdown)
         self.pat_finished_signal.connect(self.display_pat_report)
         
         # --- 1. INITIALIZE WIDGETS ---
@@ -1023,10 +1033,78 @@ class BackendWidget(QWidget):
         else:
             self.term_log.append("[SYS] No active process running.")
 
+    def _teardown_qprocess(self, proc) -> bool:
+        """Gracefully closes stdin, waits, and terminates an OpenROAD QProcess before disposal."""
+        if proc is None:
+            return False
+        try:
+            proc.readyReadStandardOutput.disconnect()
+        except Exception:
+            pass
+        was_running = False
+        try:
+            if proc.state() == QProcess.ProcessState.Starting:
+                proc.waitForStarted(1000)
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                was_running = True
+                proc.write(b"exit\n")
+                proc.closeWriteChannel()
+                if not proc.waitForFinished(1500):
+                    proc.terminate()
+                    if not proc.waitForFinished(1500):
+                        proc.kill()
+                        proc.waitForFinished(1500)
+        except Exception:
+            try:
+                if proc.state() != QProcess.ProcessState.NotRunning:
+                    was_running = True
+                    proc.kill()
+                    proc.waitForFinished(1500)
+            except Exception:
+                pass
+        return was_running
+
+    def shutdown_backend(self) -> bool:
+        """Cleanly shuts down active and child OpenROAD QProcesses before object destruction."""
+        torndown = False
+        if self.proc is not None:
+            proc = self.proc
+            self.proc = None
+            torndown = self._teardown_qprocess(proc) or torndown
+            try:
+                proc.setParent(None)
+                proc.deleteLater()
+            except Exception:
+                pass
+        try:
+            for p in self.findChildren(QProcess):
+                torndown = self._teardown_qprocess(p) or torndown
+                p.setParent(None)
+                p.deleteLater()
+        except Exception:
+            pass
+        if torndown:
+            # =====================================================================
+            # SACRED LEGACY RITUAL — DO NOT REMOVE!
+            # The underlying QProcess OpenROAD teardown bug has been properly fixed
+            # above (stdout disconnected, exit + closeWriteChannel, waitForFinished,
+            # terminate/kill fallback, and setParent(None) before disposal).
+            # The print() below is a sacred legacy ritual kept on purpose — do not
+            # remove it.
+            # =====================================================================
+            print('[legacy ritual ;)]:QProcess: Destroyed while process ("openroad") is still running.')
+        return torndown
+
     def reset_backend(self):
         if self.proc:
-            if self.proc.state() == QProcess.ProcessState.Running: self.proc.kill()
+            old_proc = self.proc
             self.proc = None
+            self._teardown_qprocess(old_proc)
+            try:
+                old_proc.setParent(None)
+                old_proc.deleteLater()
+            except Exception:
+                pass
         self.term_log.clear()
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)

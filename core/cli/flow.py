@@ -152,7 +152,8 @@ class HeadlessASICRunner:
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
         try:
             from PyQt6.QtCore import Qt
-            QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
+            if QApplication.instance() is None:
+                QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
         except Exception:
             pass
         try:
@@ -209,28 +210,35 @@ class HeadlessASICRunner:
 
     def close(self):
         """Gracefully terminates and cleans up OpenROAD subprocess."""
-        if hasattr(self, 'backend') and self.backend and getattr(self.backend, 'proc', None):
-            proc = self.backend.proc
-            self.backend.proc = None
-            try:
-                proc.readyReadStandardOutput.disconnect()
-            except Exception:
-                pass
-            if proc.state() == QProcess.ProcessState.Starting:
-                proc.waitForStarted(1000)
-            if proc.state() == QProcess.ProcessState.Running:
+        if hasattr(self, 'backend') and self.backend:
+            if hasattr(self.backend, 'shutdown_backend'):
+                self.backend.shutdown_backend()
+            elif getattr(self.backend, 'proc', None):
+                proc = self.backend.proc
+                self.backend.proc = None
                 try:
-                    proc.write(b"exit\n")
-                    if not proc.waitForFinished(500):
-                        proc.kill()
-                        proc.waitForFinished(500)
+                    proc.readyReadStandardOutput.disconnect()
                 except Exception:
+                    pass
+                if proc.state() == QProcess.ProcessState.Starting:
+                    proc.waitForStarted(1000)
+                if proc.state() != QProcess.ProcessState.NotRunning:
                     try:
-                        proc.kill()
-                        proc.waitForFinished(500)
+                        proc.write(b"exit\n")
+                        proc.closeWriteChannel()
+                        if not proc.waitForFinished(1500):
+                            proc.terminate()
+                            if not proc.waitForFinished(1500):
+                                proc.kill()
+                                proc.waitForFinished(1500)
                     except Exception:
-                        pass
-            proc.deleteLater()
+                        try:
+                            proc.kill()
+                            proc.waitForFinished(1500)
+                        except Exception:
+                            pass
+                proc.setParent(None)
+                proc.deleteLater()
         if hasattr(self, 'ide') and self.ide is not None:
             ide = self.ide
             self.ide = None
@@ -249,8 +257,15 @@ class HeadlessASICRunner:
                         t.stop()
                     for p in ide.findChildren(QProcess):
                         if p.state() != QProcess.ProcessState.NotRunning:
-                            p.kill()
-                            p.waitForFinished(500)
+                            p.write(b"exit\n")
+                            p.closeWriteChannel()
+                            if not p.waitForFinished(1000):
+                                p.terminate()
+                                if not p.waitForFinished(1000):
+                                    p.kill()
+                                    p.waitForFinished(1000)
+                        p.setParent(None)
+                        p.deleteLater()
                     for th in ide.findChildren(QThread):
                         if (app is None or th is not app.thread()) and th.isRunning():
                             th.requestInterruption()

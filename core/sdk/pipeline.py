@@ -5732,6 +5732,9 @@ prep -top {self.project.top_module}
     # --------------------------------------------------------------------------
     def close(self) -> None:
         """Gracefully closes child OpenROAD processes and flushes events."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
         if hasattr(self, "runner") and self.runner:
             try:
                 self.runner.close()

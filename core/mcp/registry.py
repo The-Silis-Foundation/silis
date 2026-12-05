@@ -803,7 +803,12 @@ class SilisMCPContext:
 
         gv = self._route_gui(1, "layout", artifact_path=preview_def)
         return self._envelope("floorplan_patch", t0, {
-            "dry_run": False, "simulation": sim_res, "preview_def_path": preview_def,
+            "dry_run": False,
+            "is_preview": True,
+            "stage": "floorplan_preview",
+            "simulation": sim_res,
+            "preview_def_path": preview_def,
+            "next_step": "Preview only (.fps_preview.def). Call flow_run(stage='place') next to run placement and generate results/temp.def.",
             "next_action": "Configure io_configure + pdn_configure, then call flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']).",
         }, gui_view=gv)
 
@@ -1505,7 +1510,7 @@ class SilisMCPContext:
                 "min_w": {"type": "number"}, "min_h": {"type": "number"},
                 "inst_or_master": {"type": "string"}, "inst_a": {}, "inst_b": {}, "min_channel_gap": {"type": "number"},
             }, ["query"]), self._t_spatial_inspect),
-            "floorplan_patch": ("Stage die/margin/macro/region/blockage mutations into FloorplanSpec (`action='inspect'` reads `_spec_fps`, `dry_run=True` checks collisions, `dry_run=False` saves session + preview DEF for `flow_run(['fps'])`).", _obj({
+            "floorplan_patch": ("Stage die/margin/macro/region/blockage mutations into FloorplanSpec. Only generates a floorplan preview (.fps_preview.def) and does NOT run placement (call flow_run to execute fps/place). (`action='inspect'` reads `_spec_fps`, `dry_run=True` checks collisions, `dry_run=False` saves session + preview DEF).", _obj({
                 "action": {"type": "string", "enum": ["patch", "inspect"]},
                 "dry_run": {"type": "boolean"}, "die_width": {"type": "number"}, "die_height": {"type": "number"},
                 "margins": {}, "site": {"type": "string"}, "macro_halo": {"type": "number"},
