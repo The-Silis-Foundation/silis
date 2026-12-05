@@ -2,8 +2,10 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import urllib.request
@@ -12,6 +14,7 @@ from typing import Any, Dict, List, Optional
 
 
 DEFAULT_REMOTE_REPO = "https://raw.githubusercontent.com/The-Silis-Foundation/silis-pdk-configs/main"
+DEFAULT_VOLARE_REPO = "chipfoundry/volare"
 
 
 def get_silis_home() -> Path:
@@ -28,6 +31,240 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+class FetchHelpers:
+    """Contracted stdlib-only helper toolkit passed to PDK fetch.py plugins."""
+
+    def __init__(self, pdk_id: str = ""):
+        self.pdk_id = pdk_id
+
+    @staticmethod
+    def _atomic_promote(staging_root: Path, dest_dir: Path) -> None:
+        dest_dir = Path(dest_dir)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_old = None
+        if dest_dir.exists() or dest_dir.is_symlink():
+            tmp_old = dest_dir.parent / f"._old_{dest_dir.name}_{os.getpid()}"
+            if tmp_old.exists():
+                shutil.rmtree(tmp_old, ignore_errors=True)
+            os.replace(str(dest_dir), str(tmp_old))
+        try:
+            os.replace(str(staging_root), str(dest_dir))
+        except Exception:
+            if tmp_old and tmp_old.exists() and not dest_dir.exists():
+                os.replace(str(tmp_old), str(dest_dir))
+            raise
+        finally:
+            if tmp_old and tmp_old.exists():
+                shutil.rmtree(tmp_old, ignore_errors=True)
+
+    @staticmethod
+    def _download_file(url: str, out_path: Path, expected_sha256: Optional[str] = None) -> None:
+        last_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "silis-pdk-setup"})
+                with urllib.request.urlopen(req, timeout=300) as resp, open(out_path, "wb") as fh:
+                    shutil.copyfileobj(resp, fh)
+                last_err = None
+                break
+            except Exception as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+        if expected_sha256:
+            want = expected_sha256.strip().lower().removeprefix("sha256:")
+            got = _sha256_file(out_path).lower()
+            if got != want:
+                raise ValueError(f"SHA-256 mismatch for {url}: expected {want}, got {got}")
+
+    @staticmethod
+    def _extract_archive(archive_path: Path, stage_dir: Path) -> None:
+        name_low = archive_path.name.lower()
+        if name_low.endswith((".tar.zst", ".tzst")):
+            zstd_bin = shutil.which("zstd") or shutil.which("unzstd")
+            tar_bin = shutil.which("tar")
+            if not tar_bin:
+                raise RuntimeError("Missing 'tar' executable required to extract .tar.zst PDK archives.")
+            if not zstd_bin:
+                raise RuntimeError("Missing 'zstd' / 'unzstd' executable required to decompress Volare .tar.zst archives.")
+            # Prefer `tar --zstd -xf` when GNU tar supports it, else pipe `zstd -dc | tar -xf -`
+            proc = subprocess.run(
+                [tar_bin, "--zstd", "-xf", str(archive_path), "-C", str(stage_dir)],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                p1 = subprocess.Popen([zstd_bin, "-dc", str(archive_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                p2 = subprocess.run([tar_bin, "-xf", "-", "-C", str(stage_dir)], stdin=p1.stdout, capture_output=True, text=True)
+                p1.stdout.close()
+                _, zerr = p1.communicate()
+                if p1.returncode != 0 or p2.returncode != 0:
+                    raise RuntimeError(f"Failed extracting {archive_path.name}: {zerr.decode(errors='ignore')} {p2.stderr}")
+            return
+        with tarfile.open(archive_path, "r:*") as tf:
+            tf.extractall(stage_dir)
+
+    @staticmethod
+    def _find_volare_cmd() -> Optional[List[str]]:
+        v_bin = shutil.which("volare")
+        if v_bin:
+            return [v_bin]
+        import importlib.util as _iu
+        if _iu.find_spec("volare") is not None:
+            import sys
+            return [sys.executable, "-m", "volare"]
+        return None
+
+    def _resolve_volare_assets(self, family: str, variant: str, commit: str, version: dict) -> List[Dict[str, str]]:
+        if version.get("archives"):
+            out = []
+            for item in version["archives"]:
+                if isinstance(item, str):
+                    out.append({"url": item, "sha256": ""})
+                else:
+                    out.append({"url": item["url"], "sha256": str(item.get("sha256", "") or item.get("digest", ""))})
+            return out
+        if version.get("archive_url"):
+            return [{"url": str(version["archive_url"]), "sha256": str(version.get("sha256", ""))}]
+
+        volare_repo = str(version.get("volare_repo") or DEFAULT_VOLARE_REPO)
+        tag = f"{family}-{commit}"
+        api_url = f"https://api.github.com/repos/{volare_repo}/releases/tags/{tag}"
+        req = urllib.request.Request(api_url, headers={"User-Agent": "silis-pdk-setup"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            rel = json.loads(resp.read().decode("utf-8"))
+        assets = rel.get("assets") or []
+        include_libs = set(version.get("volare_assets") or [])
+        selected = []
+        for a in assets:
+            nm = str(a.get("name", ""))
+            if not nm.endswith((".tar.zst", ".tzst", ".tar.xz", ".tar.gz", ".tgz")):
+                continue
+            if include_libs:
+                stem = nm.split(".tar.")[0]
+                if nm not in include_libs and stem not in include_libs:
+                    continue
+            selected.append({
+                "name": nm,
+                "url": str(a["browser_download_url"]),
+                "sha256": str(a.get("digest") or ""),
+            })
+        if not selected:
+            raise RuntimeError(f"No downloadable Volare assets found for {volare_repo} tag '{tag}'.")
+        return selected
+
+    def run_volare(self, dest_dir: Path, version: dict) -> dict:
+        dest_dir = Path(dest_dir)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        commit = str(version.get("commit", "") or "").strip()
+        family = str(version.get("family", "") or "").strip()
+        variant = str(version.get("variant", "") or self.pdk_id or family).strip()
+        has_explicit_url = bool(version.get("archive_url") or version.get("archives"))
+        if not has_explicit_url and not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
+            raise ValueError(
+                f"Invalid Volare commit '{commit}' for PDK '{variant}': expected a 7-40 hex git commit hash or explicit archive_url."
+            )
+        if not family:
+            raise ValueError(f"Missing 'family' in version config for PDK '{variant}'.")
+
+        stage_parent = Path(tempfile.mkdtemp(prefix=f"._volare_stage_{variant}_", dir=str(dest_dir.parent)))
+        try:
+            stage_content = stage_parent / "content"
+            stage_content.mkdir(parents=True, exist_ok=True)
+            v_cmd = self._find_volare_cmd() if not has_explicit_url else None
+            if v_cmd:
+                proc = subprocess.run(
+                    v_cmd + ["enable", "--pdk-root", str(stage_content), "--pdk", family, commit],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"volare enable failed ({proc.returncode}): {proc.stderr or proc.stdout}")
+                cand = stage_content / variant
+                if not cand.is_dir():
+                    cand = stage_content / family
+                promote_src = cand if cand.is_dir() else stage_content
+            else:
+                dl_dir = stage_parent / "downloads"
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                assets = self._resolve_volare_assets(family, variant, commit, version)
+                for idx, item in enumerate(assets):
+                    fname = item.get("name") or Path(item["url"].split("?")[0]).name or f"asset_{idx}.tar.zst"
+                    arc = dl_dir / fname
+                    self._download_file(item["url"], arc, expected_sha256=item.get("sha256") or None)
+                    self._extract_archive(arc, stage_content)
+                cand = stage_content / variant
+                fam_cands = [
+                    d for d in sorted(stage_content.iterdir())
+                    if d.is_dir() and d.name.lower().startswith(family.lower())
+                    and ((d / "libs.ref").is_dir() or (d / "libs.tech").is_dir())
+                ]
+                if cand.is_dir():
+                    promote_src = cand
+                elif (stage_content / "volare" / variant).is_dir():
+                    promote_src = stage_content / "volare" / variant
+                elif fam_cands:
+                    promote_src = fam_cands[0]
+                else:
+                    promote_src = stage_content
+                for extra_dir in fam_cands:
+                    if extra_dir != promote_src:
+                        shutil.copytree(extra_dir, promote_src, dirs_exist_ok=True)
+
+            self._atomic_promote(promote_src, dest_dir)
+            return {"status": "ok", "method": "volare", "dest": str(dest_dir), "commit": commit}
+        finally:
+            shutil.rmtree(stage_parent, ignore_errors=True)
+
+    def download_and_extract(self, dest_dir: Path, version: dict) -> dict:
+        dest_dir = Path(dest_dir)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        url = str(version.get("archive_url") or version.get("url") or "").strip()
+        if not url:
+            raise ValueError("download_and_extract requires 'archive_url' or 'url' in version metadata.")
+        stage_parent = Path(tempfile.mkdtemp(prefix="._dl_stage_", dir=str(dest_dir.parent)))
+        try:
+            stage_content = stage_parent / "content"
+            stage_content.mkdir(parents=True, exist_ok=True)
+            arc = stage_parent / (Path(url.split("?")[0]).name or "archive.tar.gz")
+            self._download_file(url, arc, expected_sha256=version.get("sha256") or None)
+            self._extract_archive(arc, stage_content)
+            entries = [p for p in stage_content.iterdir()]
+            promote_src = entries[0] if len(entries) == 1 and entries[0].is_dir() and not (stage_content / "libs.ref").exists() else stage_content
+            self._atomic_promote(promote_src, dest_dir)
+            return {"status": "ok", "method": "archive", "dest": str(dest_dir)}
+        finally:
+            shutil.rmtree(stage_parent, ignore_errors=True)
+
+    def run_git_sparse(self, dest_dir: Path, version: dict) -> dict:
+        dest_dir = Path(dest_dir)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        repo = str(version.get("repo") or "").strip()
+        commit = str(version.get("commit") or version.get("ref") or "HEAD").strip()
+        if not repo:
+            raise ValueError("run_git_sparse requires 'repo' in version metadata.")
+        stage_parent = Path(tempfile.mkdtemp(prefix="._git_stage_", dir=str(dest_dir.parent)))
+        try:
+            checkout_dir = stage_parent / "repo"
+            paths = [str(p) for p in (version.get("paths") or [])]
+            cmd = ["git", "clone", "--depth", "1", "--filter=blob:none"]
+            if paths:
+                cmd.append("--sparse")
+            cmd.extend([repo, str(checkout_dir)])
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            if commit and commit != "HEAD":
+                subprocess.run(["git", "-C", str(checkout_dir), "fetch", "--depth", "1", "origin", commit], check=True, capture_output=True, text=True)
+                subprocess.run(["git", "-C", str(checkout_dir), "checkout", commit], check=True, capture_output=True, text=True)
+            if paths:
+                subprocess.run(["git", "-C", str(checkout_dir), "sparse-checkout", "set"] + paths, check=True, capture_output=True, text=True)
+            self._atomic_promote(checkout_dir, dest_dir)
+            return {"status": "ok", "method": "git_sparse", "dest": str(dest_dir), "commit": commit}
+        finally:
+            shutil.rmtree(stage_parent, ignore_errors=True)
 
 
 class PDKSetupAgent:
@@ -168,7 +405,8 @@ class PDKSetupAgent:
         spec.loader.exec_module(mod)
         dest = self.pdks_dir / "_downloads" / pdk_id / (ver_name or "default")
         dest.mkdir(parents=True, exist_ok=True)
-        mod.fetch(dest, ver_dict, None)
+        helpers = FetchHelpers(pdk_id=pdk_id)
+        mod.fetch(dest, ver_dict, helpers)
         return self.install_from_path(pdk_id, str(dest), version_hash=ver_name or None, set_default=set_default)
 
     def install_from_path(self, pdk_id: str, src_path: str, version_hash: Optional[str] = None, set_default: bool = False) -> Dict[str, Any]:

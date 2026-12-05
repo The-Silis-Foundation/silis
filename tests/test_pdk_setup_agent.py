@@ -248,6 +248,84 @@ class TestPDKSetupAgent(unittest.TestCase):
                 if old_repo is not None:
                     os.environ["SILIS_PDK_CONFIG_REPO"] = old_repo
 
+    def test_13_install_passes_fetch_helpers_and_volare_rejects_placeholder(self):
+        from pdkmanagers.pdk.setup_agent import FetchHelpers
+        with tempfile.TemporaryDirectory() as tmpd:
+            home = Path(tmpd) / "silis_home"
+            ag = PDKSetupAgent(silis_home=str(home))
+            ag.ensure_layout()
+            pdk_ssa = ag.ssa_dir / "pdks" / "mock_vol_pdk"
+            pdk_ssa.mkdir(parents=True, exist_ok=True)
+            cfg = {
+                "id": "mock_vol_pdk",
+                "default_version": "gf180mcuD_local",
+                "versions": {
+                    "gf180mcuD_local": {
+                        "method": "volare",
+                        "family": "gf180mcu",
+                        "variant": "gf180mcuD",
+                        "commit": "gf180mcuD_local",
+                    }
+                },
+            }
+            (pdk_ssa / "config.json").write_text(json.dumps(cfg))
+            (pdk_ssa / "fetch.py").write_text(
+                "def fetch(dest, ver_dict, helpers):\n"
+                "    assert helpers is not None, 'helpers must not be None'\n"
+                "    assert hasattr(helpers, 'run_volare')\n"
+                "    return helpers.run_volare(dest, ver_dict)\n"
+            )
+            with self.assertRaises(ValueError):
+                ag.install("mock_vol_pdk")
+
+            fh = FetchHelpers(pdk_id="gf180mcuD")
+            with self.assertRaises(ValueError):
+                fh.run_volare(Path(tmpd) / "out", {"family": "gf180mcu", "variant": "gf180mcuD", "commit": "gf180mcuD_local"})
+
+    def test_14_fetch_helpers_volare_fallback_extracts_and_verifies_sha256(self):
+        import hashlib
+        from unittest import mock
+        from pdkmanagers.pdk.setup_agent import FetchHelpers
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            root = Path(tmpd)
+            src_tree = root / "src_tree" / "gf180mcuD" / "libs.ref" / "gf180mcu_fd_sc_mcu7t5v0" / "lef"
+            src_tree.mkdir(parents=True, exist_ok=True)
+            (src_tree / "sc.lef").write_text("VERSION 5.8 ;\nEND LIBRARY\n")
+
+            arc = root / "gf180mcu_mock.tar.zst"
+            subprocess.run(["tar", "--zstd", "-cf", str(arc), "-C", str(root / "src_tree"), "gf180mcuD"], check=True)
+            arc_sha = hashlib.sha256(arc.read_bytes()).hexdigest()
+
+            fh = FetchHelpers(pdk_id="gf180mcuD")
+            dest_ok = root / "dest_ok"
+            with mock.patch.object(FetchHelpers, "_find_volare_cmd", return_value=None):
+                res = fh.run_volare(
+                    dest_ok,
+                    {
+                        "family": "gf180mcu",
+                        "variant": "gf180mcuD",
+                        "commit": "c6d73a35f524070e85faff4a6a9eef49553ebc2b",
+                        "archives": [{"url": arc.as_uri(), "sha256": arc_sha}],
+                    },
+                )
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue((dest_ok / "libs.ref" / "gf180mcu_fd_sc_mcu7t5v0" / "lef" / "sc.lef").is_file())
+
+            dest_bad = root / "dest_bad"
+            with mock.patch.object(FetchHelpers, "_find_volare_cmd", return_value=None):
+                with self.assertRaises(ValueError):
+                    fh.run_volare(
+                        dest_bad,
+                        {
+                            "family": "gf180mcu",
+                            "variant": "gf180mcuD",
+                            "commit": "c6d73a35f524070e85faff4a6a9eef49553ebc2b",
+                            "archives": [{"url": arc.as_uri(), "sha256": "0" * 64}],
+                        },
+                    )
+            self.assertFalse(dest_bad.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
