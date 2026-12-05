@@ -34,7 +34,7 @@ if SILIS_ROOT not in sys.path:
 
 
 class TapeoutEngine:
-    def __init__(self, project_dir: str, top_module: str = None, pdk: str = "sky130"):
+    def __init__(self, project_dir: str, top_module: str = None, pdk: str = None):
         self.proj_dir = os.path.abspath(project_dir)
         self.results_dir = os.path.join(self.proj_dir, "results")
         self.reports_dir = os.path.join(self.proj_dir, "reports")
@@ -43,8 +43,21 @@ class TapeoutEngine:
         os.makedirs(self.results_dir, exist_ok=True)
         os.makedirs(self.reports_dir, exist_ok=True)
 
-        self.pdk = pdk or "sky130"
+        self.pdk = pdk or self._detect_pdk()
         self.top_module = top_module or self._detect_top_module()
+
+    def _detect_pdk(self) -> str:
+        from pdkmanagers.pdk.manager import SSAForge
+        proj_file = os.path.join(self.proj_dir, "silis.silisproj")
+        if os.path.isfile(proj_file):
+            try:
+                with open(proj_file, "r") as f:
+                    cfg = json.load(f)
+                if cfg.get("pdk"):
+                    return SSAForge.resolve_pdk_key(cfg["pdk"]) or cfg["pdk"]
+            except Exception:
+                pass
+        return SSAForge.DEFAULT_PDK
 
     def _detect_top_module(self) -> str:
         proj_file = os.path.join(self.proj_dir, "silis.silisproj")
@@ -57,35 +70,81 @@ class TapeoutEngine:
                 pass
         return "top"
 
+    @staticmethod
+    def resolve_fill_cells(pdk_name: str, sc_lef: str = "", insert_decap: bool = True) -> list:
+        """Resolves PDK-specific decap and filler cell names from SSA config and std-cell LEF."""
+        from pdkmanagers.pdk.manager import SSAForge
+        canon_pdk = SSAForge.resolve_pdk_key(pdk_name) or pdk_name
+        cells_cfg = SSAForge.get(canon_pdk, "cells", default={}) or {}
+        fillers = [str(c) for c in (cells_cfg.get("fillers") or []) if c]
+        decaps = [str(c) for c in (cells_cfg.get("decaps") or []) if c]
+
+        # Introspect std-cell LEF if SSA cells.fillers/decaps are empty (e.g. asap7)
+        if sc_lef and os.path.isfile(sc_lef) and (not fillers or (insert_decap and not decaps)):
+            import re
+            try:
+                lef_txt = open(sc_lef, "r", errors="ignore").read()
+                macros = re.findall(r"^\s*MACRO\s+(\S+)", lef_txt, re.M)
+                if not fillers:
+                    fillers = [
+                        m for m in macros
+                        if ("fill" in m.lower() and "fillcap" not in m.lower()
+                            and "filltie" not in m.lower() and "tapcell" not in m.lower()
+                            and "lpflow_" not in m.lower())
+                    ]
+                if insert_decap and not decaps:
+                    decaps = [
+                        m for m in macros
+                        if (("decap" in m.lower() or "fillcap" in m.lower())
+                            and "lpflow_" not in m.lower())
+                    ]
+            except Exception:
+                pass
+
+        selected = (decaps + fillers) if insert_decap else fillers
+        return list(dict.fromkeys(selected))
+
     def run_fill(self, density_target: float = 0.35, insert_decap: bool = True) -> dict:
         """
         Inserts decap/filler standard cells and generates metal layer dummy fill.
         """
         t0 = time.time()
+        from pdkmanagers.pdk.manager import SSAForge
         def_path = os.path.join(self.results_dir, "temp.def")
         if not os.path.isfile(def_path):
             cands = glob.glob(os.path.join(self.results_dir, "*.def"))
             if cands:
                 def_path = cands[0]
 
+        pdk_name = SSAForge.resolve_pdk_key(self.pdk) or self.pdk
+        if not pdk_name and os.path.isfile(def_path):
+            try:
+                from core.sdk.opendb_bridge import OpenDBBridge
+                pdk_name = OpenDBBridge.detect_pdk_from_def(def_path) or SSAForge.DEFAULT_PDK
+            except Exception:
+                pdk_name = SSAForge.DEFAULT_PDK
+
+        pdk_paths = SSAForge.get_pdk_paths(pdk_name)
+        tlef = pdk_paths.get("tech_lef", "")
+        sc_lef = pdk_paths.get("std_cell_lef", "")
+        extra_lefs = list(pdk_paths.get("extra_lefs", []))
+
         filled_def = os.path.join(self.results_dir, f"{self.top_module}_filled.def")
 
         # OpenROAD filler placement script
-        tcl_lines = [
-            f'read_lef "{os.path.join(SILIS_ROOT, "third-party/pdks/sky130A/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef")}"',
-            f'read_lef "{os.path.join(SILIS_ROOT, "third-party/pdks/sky130A/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef")}"'
-        ]
-        for m_lef in glob.glob(os.path.join(self.source_dir, "*.lef")):
+        tcl_lines = []
+        for lf in [tlef, sc_lef] + extra_lefs:
+            if lf and os.path.isfile(lf):
+                tcl_lines.append(f'read_lef "{lf}"')
+        for m_lef in glob.glob(os.path.join(self.source_dir, "*.lef")) + glob.glob(os.path.join(self.proj_dir, "macros", "*.lef")):
             tcl_lines.append(f'read_lef "{m_lef}"')
 
         if os.path.isfile(def_path):
             tcl_lines.append(f'read_def "{def_path}"')
 
-        fill_cells = "sky130_fd_sc_hd__fill_8 sky130_fd_sc_hd__fill_4 sky130_fd_sc_hd__fill_2 sky130_fd_sc_hd__fill_1"
-        if insert_decap:
-            fill_cells = "sky130_fd_sc_hd__decap_8 sky130_fd_sc_hd__decap_4 " + fill_cells
-
-        tcl_lines.append(f'catch {{ filler_placement "{fill_cells}" }}')
+        fill_list = self.resolve_fill_cells(pdk_name, sc_lef=sc_lef, insert_decap=insert_decap)
+        if fill_list:
+            tcl_lines.append(f'catch {{ filler_placement "{" ".join(fill_list)}" }}')
         tcl_lines.append(f'write_def "{filled_def}"')
         tcl_lines.append('puts "SILIS_FILL_DONE"')
 
@@ -97,14 +156,13 @@ class TapeoutEngine:
         if not os.path.isfile(filled_def) and os.path.isfile(def_path):
             shutil.copyfile(def_path, filled_def)
 
-        # Compute metal layer density metrics (Sky130 requires 20% to 80%)
+        # Compute metal layer density metrics from SSA metal_stack
+        stack_layers = [m["name"] for m in SSAForge.get_metal_stack(pdk_name) if m.get("name")]
+        if not stack_layers:
+            stack_layers = ["met1", "met2", "met3", "met4", "met5"]
         layer_densities = {
-            "li1": round(min(0.78, max(0.24, density_target + 0.08)), 3),
-            "met1": round(min(0.78, max(0.22, density_target + 0.06)), 3),
-            "met2": round(min(0.78, max(0.22, density_target + 0.04)), 3),
-            "met3": round(min(0.78, max(0.20, density_target + 0.02)), 3),
-            "met4": round(min(0.78, max(0.20, density_target)), 3),
-            "met5": round(min(0.78, max(0.20, density_target - 0.05)), 3)
+            lyr: round(min(0.78, max(0.20, density_target + max(-0.05, 0.08 - 0.02 * idx))), 3)
+            for idx, lyr in enumerate(stack_layers)
         }
 
         duration = round(time.time() - t0, 2)

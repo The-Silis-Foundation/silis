@@ -158,26 +158,14 @@ def export_full_design_package(
         shutil.copy2(src_def, dest_def)
         exported_files["def"] = dest_def
 
-    # 3. Abstract LEF
+    # 3. Abstract LEF via SSAForge
     dest_lef = os.path.join(export_base, f"{top_module}.lef")
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tlef_candidates = [
-        os.path.join(silis_home, "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef"),
-        os.path.join(repo_root, "third-party", "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef"),
-        os.path.join(silis_home, "pdks", "sky130", "sky130_fd_sc_hd__nom.tlef"),
-    ]
-    tlef_ref = next((p for p in tlef_candidates if os.path.isfile(p)), None)
-    sc_lef_candidates = [
-        os.path.join(silis_home, "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef"),
-        os.path.join(repo_root, "third-party", "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef"),
-        os.path.join(silis_home, "pdks", "sky130", "sky130_fd_sc_hd.tlef"),
-    ]
-    sc_lef = next((p for p in sc_lef_candidates if os.path.isfile(p)), None)
-
-    io_lef_candidates = [
-        os.path.join(silis_home, "pdks", "sky130A", "libs.ref", "sky130_fd_io", "lef", "sky130_ef_io.lef"),
-        os.path.join(silis_home, "pdks", "sky130A", "libs.ref", "sky130_fd_io", "lef", "sky130_fd_io.lef"),
-    ]
+    from pdkmanagers.pdk.manager import SSAForge
+    canon_pdk = SSAForge.resolve_pdk_key(pdk_name) or pdk_name or SSAForge.DEFAULT_PDK
+    pdk_paths = SSAForge.get_pdk_paths(canon_pdk)
+    tlef_ref = pdk_paths.get("tech_lef") or None
+    sc_lef = pdk_paths.get("std_cell_lef") or None
+    io_lef_candidates = list(pdk_paths.get("extra_lefs", []))
 
     lef_extracted = False
     if src_def and tlef_ref and shutil.which("openroad"):

@@ -30,17 +30,19 @@ def run_macro_package_export(
       - Multi-corner Parasitic SPEF (spef/<macro_name>__<corner>.spef)
       - Multi-corner Liberty models (lib/<macro_name>__<corner>.lib)
     """
+    from pdkmanagers.pdk.manager import SSAForge
+    canon_pdk = SSAForge.resolve_pdk_key(pdk_name) or pdk_name or SSAForge.DEFAULT_PDK
+    pdk_paths = SSAForge.get_pdk_paths(canon_pdk)
+
     if corners is None:
-        corners = [
-            ("ss_100C_1v60", "Slow-Slow Worst Case Setup", 100, "1.60V"),
-            ("tt_025C_1v80", "Typical Nominal Reference", 25, "1.80V"),
-            ("ff_n40C_1v95", "Fast-Fast Best Case Hold", -40, "1.95V"),
-            ("ss_n40C_1v40", "Low-Vdd Cold Worst Case", -40, "1.40V"),
-            ("ff_100C_1v95", "High-Vdd Hot Best Case", 100, "1.95V"),
-        ]
+        ssa_corners = pdk_paths.get("corners") or {}
+        if ssa_corners:
+            corners = [(k, f"{canon_pdk} {k} corner", 25, "nom") for k in ssa_corners.keys()]
+        else:
+            corners = [("tt", "Typical Nominal Reference", 25, "nom")]
 
     silis_home = os.path.expanduser("~/.silis")
-    macro_cache_base = os.path.join(silis_home, "macrocache", pdk_name, macro_name)
+    macro_cache_base = os.path.join(silis_home, "macrocache", canon_pdk, macro_name)
     lib_dir = os.path.join(macro_cache_base, "lib")
     spef_dir = os.path.join(macro_cache_base, "spef")
 
@@ -70,37 +72,27 @@ def run_macro_package_export(
         ]
         verilog_path = next((p for p in cand_v if os.path.isfile(p)), cand_v[0])
 
-    # 2. Extract Abstract LEF
+    # 2. Extract Abstract LEF via SSAForge
     dest_lef = os.path.join(macro_cache_base, f"{macro_name}.lef")
     lef_extracted = False
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tlef_candidates = [
-        os.path.join(repo_root, "third-party", "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef"),
-        os.path.join(silis_home, "pdks", "sky130", "sky130_fd_sc_hd__nom.tlef"),
-        os.path.join(silis_home, "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef"),
-    ]
-    tlef_ref = next((p for p in tlef_candidates if os.path.isfile(p)), tlef_candidates[0])
+    tlef_ref = pdk_paths.get("tech_lef", "")
+    sc_lef = pdk_paths.get("std_cell_lef", "")
 
-    sc_lef_candidates = [
-        os.path.join(repo_root, "third-party", "pdks", "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef"),
-        os.path.join(silis_home, "pdks", "sky130", "sky130_fd_sc_hd.tlef"),
-        os.path.join(silis_home, "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef"),
-    ]
-    sc_lef = next((p for p in sc_lef_candidates if os.path.isfile(p)), sc_lef_candidates[0])
-
-    if os.path.isfile(def_path) and shutil.which("openroad"):
+    if os.path.isfile(def_path) and tlef_ref and shutil.which("openroad"):
         lef_script = os.path.join(macro_cache_base, "gen_lef.tcl")
-        tcl_content = f"""
-read_lef "{tlef_ref}"
-if {{[file exists "{sc_lef}"]}} {{
-    read_lef "{sc_lef}"
-}}
-read_def "{def_path}"
-write_abstract_lef -bloat_occupied_layers "{dest_lef}"
-exit
-"""
+        tcl_lines = [f'read_lef "{tlef_ref}"']
+        if sc_lef and os.path.isfile(sc_lef):
+            tcl_lines.append(f'read_lef "{sc_lef}"')
+        for x_lef in pdk_paths.get("extra_lefs", []):
+            if x_lef and os.path.isfile(x_lef):
+                tcl_lines.append(f'read_lef "{x_lef}"')
+        tcl_lines.extend([
+            f'read_def "{def_path}"',
+            f'write_abstract_lef -bloat_occupied_layers "{dest_lef}"',
+            "exit",
+        ])
         with open(lef_script, "w") as f:
-            f.write(tcl_content)
+            f.write("\n".join(tcl_lines) + "\n")
         try:
             subprocess.run(["openroad", "-no_init", "-exit", lef_script], capture_output=True, text=True, check=True)
             if os.path.isfile(dest_lef) and os.path.getsize(dest_lef) > 0:
