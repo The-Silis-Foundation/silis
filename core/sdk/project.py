@@ -553,12 +553,10 @@ class Project:
         pds = self.get_power_domains()
         has_switches = any(getattr(p, "gated", False) or getattr(p, "power_switch_master", None) is not None for p in pds)
         if has_switches:
-            pdk_info = self.get_pdk_info()
-            if pdk_info and "lef" in pdk_info:
-                pdk_root = pdk_info["lef"].split("libs.ref")[0]
-                sw_cand = os.path.join(pdk_root, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef")
-                if os.path.isfile(sw_cand) and sw_cand not in macro_lefs:
-                    macro_lefs.append(sw_cand)
+            from pdkmanagers.pdk.manager import SSAForge
+            sw_cand = SSAForge.get_pdk_lef_paths(self.pdk).get("power_switch_lef", "")
+            if sw_cand and os.path.isfile(sw_cand) and sw_cand not in macro_lefs:
+                macro_lefs.append(sw_cand)
 
         return macro_lefs, macro_libs
 
@@ -633,8 +631,6 @@ class Project:
             return candidates_with_gds[0]
         elif candidates:
             return candidates[0]
-        elif pdk_name in ("sky130a", "sky130b", "default", "") and pdk_mgr.configs:
-            return pdk_mgr.configs[0]
         return None
 
     # --------------------------------------------------------------------------
@@ -1068,7 +1064,14 @@ class Project:
             import re
             ports_str = ""
             v_cand = None
-            for _cand_dir in [os.path.dirname(lef) if lef else "", os.path.expanduser(f"~/.silis/macrocache/sky130/{macro_name}")]:
+            _mc_dirs = [
+                os.path.dirname(lef) if lef else "",
+                os.path.expanduser(f"~/.silis/macrocache/{self.pdk}/openram/{macro_name}"),
+                os.path.expanduser(f"~/.silis/macrocache/{self.pdk}/{macro_name}"),
+            ]
+            if str(self.pdk).lower().startswith("sky130"):
+                _mc_dirs.append(os.path.expanduser(f"~/.silis/macrocache/sky130/{macro_name}"))
+            for _cand_dir in _mc_dirs:
                 if _cand_dir and os.path.isfile(os.path.join(_cand_dir, f"{macro_name}.v")):
                     v_cand = os.path.join(_cand_dir, f"{macro_name}.v")
                     break

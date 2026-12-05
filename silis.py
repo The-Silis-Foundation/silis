@@ -680,22 +680,11 @@ class SettingsDialog(QDialog):
 
 class SynthesisConfirmDialog(QDialog):
     """Native Qt6 2-Tab Confirmation Dialog: Yosys RTL Synthesis Script & DFT Architecture."""
-    def __init__(self, parent=None, ys_script="", init_dft=False, theme_name="Catppuccin Mocha", available_macros=None):
+    def __init__(self, parent=None, ys_script="", init_dft=False, theme_name=None, available_macros=None):
         super().__init__(parent)
         self.setWindowTitle("Confirm Synthesis Script & Flow Configuration")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.WindowStaysOnTopHint)
         self.resize(840, 580)
-
-        theme = THEMES.get(theme_name, THEMES.get("Catppuccin Mocha", {}))
-        bg = theme.get("bg", "#1e1e2e")
-        fg = theme.get("fg", "#cdd6f4")
-        self.setStyleSheet(
-            f"QDialog {{ background-color: {bg}; color: {fg}; }} "
-            f"QLabel {{ color: {fg}; }} "
-            f"QGroupBox {{ font-weight: bold; border: 1px solid #444; border-radius: 4px; margin-top: 8px; padding-top: 10px; }} "
-            f"QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; }} "
-            f"QTabWidget::pane {{ border: 1px solid #333; }} "
-        )
 
         dlg_layout = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
@@ -1037,7 +1026,7 @@ class SilisIDE(QMainWindow):
                 self.project_config = json.load(f)
             import project_registry
             project_registry.register_project(proj_path)
-            pdk_name = self.project_config.get("pdk", "sky130")
+            pdk_name = self.project_config.get("pdk")
             self.resolve_and_set_pdk(pdk_name)
             proj_name = self.project_config.get("project_name", "Unknown")
             self.setWindowTitle(f"Silis — Silicon Scaffold v2.1 - [{proj_name}]")
@@ -1051,7 +1040,7 @@ class SilisIDE(QMainWindow):
                     self.project_config = json.load(f)
                 import project_registry
                 project_registry.register_project(self.cwd)
-                pdk_name = self.project_config.get("pdk", "sky130")
+                pdk_name = self.project_config.get("pdk")
                 self.resolve_and_set_pdk(pdk_name)
                 proj_name = self.project_config.get("project_name", "Unknown")
                 self.setWindowTitle(f"Silis — Silicon Scaffold v2.1 - [{proj_name}]")
@@ -1066,7 +1055,7 @@ class SilisIDE(QMainWindow):
                     self.project_config = launcher.selected_project_config
                     import project_registry
                     project_registry.register_project(self.cwd)
-                    pdk_name = self.project_config.get("pdk", "sky130")
+                    pdk_name = self.project_config.get("pdk")
                     self.resolve_and_set_pdk(pdk_name)
                     proj_name = self.project_config.get("project_name", "Unknown")
                     self.setWindowTitle(f"Silis — Silicon Scaffold v2.1 - [{proj_name}]")
@@ -2143,9 +2132,11 @@ class SilisIDE(QMainWindow):
                     m = re.search(r'\bmodule\s+([a-zA-Z0-9_]+)', content)
                     if m:
                         mod_name = m.group(1)
-                        model_cands = glob.glob(os.path.join(pdk_root, "*", "libs.ref", "*", "verilog", f"{mod_name}.v"))
+                        _pdk_n = (self.active_pdk.get("name") if isinstance(self.active_pdk, dict) else None) or SSAForge.DEFAULT_PDK
+                        _ssa_vm = list(SSAForge.get_pdk_paths(_pdk_n).get("verilog_models", []))
+                        model_cands = [v for v in _ssa_vm if os.path.basename(v) == f"{mod_name}.v" and os.path.isfile(v)]
                         if not model_cands:
-                            model_cands = glob.glob(os.path.join(pdk_root, "libs.ref", "*", "verilog", f"{mod_name}.v"))
+                            model_cands = glob.glob(os.path.join(pdk_root, "**", f"{mod_name}.v"), recursive=True)
                         if model_cands and os.path.isfile(model_cands[0]):
                             src_v[idx] = model_cands[0]
                             self.log_system(f"Auto-resolved PDK behavioral simulation model for {mod_name}: {os.path.basename(model_cands[0])}")
@@ -2880,7 +2871,7 @@ class SilisIDE(QMainWindow):
                     self.tab_synth.list_err.clear()
                 if hasattr(self.tab_synth, 'card_status'):
                     self.tab_synth.card_status.setText("READY")
-                    self.tab_synth.card_status.setStyleSheet("font-size:14px; font-weight:bold; padding:10px; border-radius:6px; border: 1px solid gray;")
+                    self.tab_synth.card_status.setStyleSheet("")
                 if hasattr(self.tab_synth, 'val_wns'):
                     self.tab_synth.val_wns.setText("--")
                 if hasattr(self.tab_synth, 'val_area'):

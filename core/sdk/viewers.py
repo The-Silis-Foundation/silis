@@ -255,7 +255,6 @@ def view_layout(
     tb = QToolBar("Layout Controls", win)
     tb.setIconSize(QSize(18, 18))
     tb.setMovable(False)
-    tb.setStyleSheet("background: #252526; color: #f0f0f0; border-bottom: 1px solid #3c3c3c;")
 
     act_zoom_in = QAction("Zoom In", win)
     act_zoom_out = QAction("Zoom Out", win)
@@ -297,13 +296,11 @@ def view_layout(
 
     # Search Box in Toolbar
     search_lbl = QLabel("  Find: ", win)
-    search_lbl.setStyleSheet("color: #ccc; font-size: 11px;")
     tb.addWidget(search_lbl)
 
     search_input = QLineEdit(win)
     search_input.setPlaceholderText("Instance / Macro...")
     search_input.setFixedWidth(160)
-    search_input.setStyleSheet("background: #1e1e1e; color: #fff; border: 1px solid #555; padding: 2px 6px; border-radius: 3px;")
 
     def on_search():
         txt = search_input.text().strip()
@@ -314,18 +311,15 @@ def view_layout(
     tb.addWidget(search_input)
 
     btn_search = QPushButton("Search", win)
-    btn_search.setStyleSheet("background: #388bfd; color: white; padding: 2px 8px; border-radius: 3px; font-size: 11px;")
     btn_search.clicked.connect(on_search)
     tb.addWidget(btn_search)
     tb.addSeparator()
 
     # Heatmap Selector in Toolbar
     hm_lbl = QLabel(" Heatmap: ", win)
-    hm_lbl.setStyleSheet("color: #ccc; font-size: 11px;")
     tb.addWidget(hm_lbl)
 
     hm_combo = QComboBox(win)
-    hm_combo.setStyleSheet("background: #1e1e1e; color: #fff; border: 1px solid #555; padding: 2px 6px; border-radius: 3px; font-size: 11px;")
     hm_items = [
         ("None", "none"),
         ("Static IR Drop (::psm)", "ir_drop"),
@@ -623,8 +617,7 @@ def view_schematic(
 
     # Top Toolbar
     tb = QToolBar("Schematic Controls", win)
-    tb.setStyleSheet("background: #252526; color: #fff; border-bottom: 1px solid #333;")
-    act_fit = QAction("↔ Fit In View", win)
+    act_fit = QAction("Fit In View", win)
     act_fit.triggered.connect(lambda: schem.fitInView())
     tb.addAction(act_fit)
     win.addToolBar(tb)
@@ -802,15 +795,10 @@ def view_magic(gds_path: str, tech_path: Optional[str] = None, launch: bool = Tr
         silis_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         parent_root = os.path.dirname(silis_root)
         cands = []
-        for base in [silis_root, parent_root]:
-            cands.extend([
-                os.path.join(base, "third-party", "pdks", "sky130A", "libs.tech", "magic", "sky130A.tech"),
-                os.path.join(base, "third-party", "pdks", "sky130A", "libs.tech", "magic", "sky130A.magicrc"),
-            ])
-        for c in cands:
-            if os.path.isfile(c):
-                tech_file = c
-                break
+        from pdkmanagers.pdk.manager import SSAForge
+        _pp = SSAForge.get_pdk_paths(SSAForge.DEFAULT_PDK)
+        if _pp.get("magic_tech") and os.path.isfile(_pp["magic_tech"]):
+            tech_file = _pp["magic_tech"]
 
     silis_pkg_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     bundled_magic = os.path.join(silis_pkg_root, "third-party", "bin", "magic")
@@ -873,41 +861,19 @@ def view_openroad_gui(def_or_odb_path: str, launch: bool = True) -> Optional[sub
     if abs_file.endswith(".odb"):
         cmd = ["openroad", "-gui", "-db", abs_file]
     else:
-        silis_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        parent_root = os.path.dirname(silis_root)
-        cands_tlef = []
-        cands_sc = []
-        for base in [silis_root, parent_root]:
-            cands_tlef.extend([
-                os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "stdcell_lib", "techlef", "stdcell_nom.tlef"),
-            ])
-            cands_sc.extend([
-                os.path.join(base, "third-party", "pdks", "sky130A", "libs.ref", "stdcell_lib", "lef", "stdcell_lib.lef"),
-            ])
-        tlef = next((c for c in cands_tlef if os.path.isfile(c)), "")
-        sc_lef = next((c for c in cands_sc if os.path.isfile(c)), "")
-        
-        # Look for IO LEFs and Macro LEFs
-        io_lefs = []
-        if sc_lef:
-            libs_ref = os.path.abspath(os.path.join(os.path.dirname(sc_lef), "..", ".."))
-            io_dir = os.path.join(libs_ref, "pdk_io", "lef")
-            if os.path.isdir(io_dir):
-                for ef in ["pdk_io.lef", "pdk_io.lef"]:
-                    fp = os.path.join(io_dir, ef)
-                    if os.path.isfile(fp):
-                        io_lefs.append(fp)
-            sram_dir = os.path.join(libs_ref, "sram_macro_macros", "lef")
-            if os.path.isdir(sram_dir):
-                for sf in os.listdir(sram_dir):
-                    if sf.endswith(".lef"):
-                        io_lefs.append(os.path.join(sram_dir, sf))
-            for pf in [
-                os.path.join(libs_ref, "sky130_power_switch", "lef", "power_switch.lef"),
-                os.path.join(libs_ref, "stdcell_lib", "lef", "sky130_power_switch.lef")
-            ]:
-                if os.path.isfile(pf):
-                    io_lefs.append(pf)
+        from pdkmanagers.pdk.manager import SSAForge
+        from core.sdk.opendb_bridge import OpenDBBridge
+        _det_pdk = OpenDBBridge.detect_pdk_from_def(abs_file) or SSAForge.DEFAULT_PDK
+        _pp = SSAForge.get_pdk_paths(_det_pdk)
+        tlef = _pp.get("tech_lef", "")
+        sc_lef = _pp.get("std_cell_lef", "")
+        io_lefs = list(_pp.get("extra_lefs", []))
+        _proj_dir = os.path.dirname(os.path.dirname(abs_file))
+        for _sdir in (os.path.join(_proj_dir, "macros"), os.path.join(_proj_dir, "rtl"), os.path.join(_proj_dir, "source")):
+            if os.path.isdir(_sdir):
+                for _sf in sorted(os.listdir(_sdir)):
+                    if _sf.endswith(".lef"):
+                        io_lefs.append(os.path.join(_sdir, _sf))
         
         loader_script = os.path.join(os.path.dirname(abs_file), "_openroad_gui_loader.tcl")
         lines = []

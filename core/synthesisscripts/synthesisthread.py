@@ -334,24 +334,15 @@ class SynthesisTab(QWidget):
         left_col = QWidget()
         l_lay = QVBoxLayout(left_col); l_lay.setContentsMargins(0,0,0,0)
 
-        ctrl = QFrame(); ctrl.setStyleSheet("border-radius: 4px; padding: 5px; border: 1px solid gray;")
+        ctrl = QFrame()
         cl = QHBoxLayout(ctrl); cl.setContentsMargins(5,5,5,5)
-        self.lbl_pdk = QLabel("Active PDK: Sky130A"); self.lbl_pdk.setStyleSheet("font-weight:bold;")
+        self.lbl_pdk = QLabel("Active PDK: None")
+        _f_bold = self.lbl_pdk.font(); _f_bold.setBold(True); self.lbl_pdk.setFont(_f_bold)
 
-        btn_style = (
-            "QPushButton { border: 1px solid gray; padding: 5px 15px; border-radius: 3px; } "
-            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.1); border-color: #58a6ff; } "
-            "QPushButton:pressed { background-color: rgba(255, 255, 255, 0.2); }"
-        )
-        run_style = (
-            "QPushButton { border: 1px solid gray; padding: 5px 15px; border-radius: 3px; font-weight: bold; } "
-            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.1); border-color: #58a6ff; } "
-            "QPushButton:pressed { background-color: rgba(255, 255, 255, 0.2); }"
-        )
-
-        btn_sel = QPushButton("Select PDK"); btn_sel.setStyleSheet(btn_style)
+        btn_sel = QPushButton("Select PDK")
         btn_sel.clicked.connect(self.ide.open_pdk_selector)
-        self.btn_run = QPushButton("Run Flow"); self.btn_run.setStyleSheet(run_style)
+        self.btn_run = QPushButton("Run Flow")
+        self.btn_run.setFont(_f_bold)
         self.btn_run.clicked.connect(self.ide.run_synthesis_flow)
 
         cl.addWidget(self.lbl_pdk); cl.addStretch(); cl.addWidget(btn_sel); cl.addWidget(self.btn_run)
@@ -359,11 +350,10 @@ class SynthesisTab(QWidget):
 
         # --- DFT Configuration Panel ---
         self.dft_panel = QFrame()
-        self.dft_panel.setStyleSheet("border-radius: 4px; padding: 3px 6px; border: 1px solid #444;")
         dft_l = QHBoxLayout(self.dft_panel); dft_l.setContentsMargins(6, 3, 6, 3); dft_l.setSpacing(8)
         
         self.chk_dft = QCheckBox("Enable Scan Insertion (DFT)")
-        self.chk_dft.setStyleSheet("font-weight: bold; color: #2da44e;")
+        self.chk_dft.setFont(_f_bold)
         
         self.in_scan_in = QLineEdit("scan_in"); self.in_scan_in.setPlaceholderText("Scan In"); self.in_scan_in.setFixedWidth(75)
         self.in_scan_out = QLineEdit("scan_out"); self.in_scan_out.setPlaceholderText("Scan Out"); self.in_scan_out.setFixedWidth(75)
@@ -381,14 +371,11 @@ class SynthesisTab(QWidget):
         l_lay.addWidget(self.dft_panel)
 
         self.log_tabs = QTabWidget()
-        self.log_tabs.setStyleSheet("")
 
         self.log_main = QTextEdit(); self.log_main.setReadOnly(True)
-        self.log_main.setStyleSheet("font-family:Consolas; border:none;")
         self.log_tabs.addTab(self.log_main, "Build Output")
 
         self.list_err = QListWidget()
-        self.list_err.setStyleSheet("color:#cf222e; font-family:Consolas; border:1px solid gray; padding: 5px;")
         self.log_tabs.addTab(self.list_err, "Issues / Errors")
 
         l_lay.addWidget(self.log_tabs)
@@ -396,44 +383,32 @@ class SynthesisTab(QWidget):
 
         # === RIGHT COLUMN (DASHBOARD) ===
         right_col = QFrame()
-        right_col.setStyleSheet("border-left: 1px solid gray;")
         right_col.setFixedWidth(360)
         r_lay = QVBoxLayout(right_col)
 
         self.card_status = QLabel("READY")
         self.card_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.card_status.setStyleSheet("font-size:14px; font-weight:bold; padding:10px; border-radius:6px; border: 1px solid gray;")
+        self.card_status.setFont(_f_bold)
         r_lay.addWidget(self.card_status)
 
         grid_w = QWidget(); grid = QGridLayout(grid_w)
-        v_style = "font-weight:bold; font-size:12px;"
-        grid.addWidget(QLabel("WNS (Slack):"), 0, 0); lbl = QLabel("--"); lbl.setStyleSheet(v_style); self.val_wns = lbl; grid.addWidget(lbl, 0, 1)
-        grid.addWidget(QLabel("Chip Area:"), 1, 0); lbl2 = QLabel("--"); lbl2.setStyleSheet(v_style); self.val_area = lbl2; grid.addWidget(lbl2, 1, 1)
-        grid.addWidget(QLabel("Gate Count:"), 2, 0); lbl3 = QLabel("--"); lbl3.setStyleSheet(v_style); self.val_gates = lbl3; grid.addWidget(lbl3, 2, 1)
+        grid.addWidget(QLabel("WNS (Slack):"), 0, 0); lbl = QLabel("--"); lbl.setFont(_f_bold); self.val_wns = lbl; grid.addWidget(lbl, 0, 1)
+        grid.addWidget(QLabel("Chip Area:"), 1, 0); lbl2 = QLabel("--"); lbl2.setFont(_f_bold); self.val_area = lbl2; grid.addWidget(lbl2, 1, 1)
+        grid.addWidget(QLabel("Gate Count:"), 2, 0); lbl3 = QLabel("--"); lbl3.setFont(_f_bold); self.val_gates = lbl3; grid.addWidget(lbl3, 2, 1)
         r_lay.addWidget(grid_w)
 
-        r_lay.addWidget(QLabel("<b style='color:#58a6ff'>Report Preview:</b>"))
+        r_lay.addWidget(QLabel("<b>Report Preview:</b>"))
         self.preview = QTextEdit(); self.preview.setReadOnly(True)
         self.preview.setMaximumHeight(250)
-        self.preview.setStyleSheet("font-family:Consolas; font-size:8pt; border:1px solid gray;")
         self.preview.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
         r_lay.addWidget(self.preview)
 
         btn_save = QPushButton("Save Report...")
-        btn_save.setStyleSheet(
-            "QPushButton { border:1px solid gray; padding:5px; border-radius: 3px; } "
-            "QPushButton:hover { background-color: rgba(255, 255, 255, 0.1); border-color: #58a6ff; } "
-            "QPushButton:pressed { background-color: rgba(255, 255, 255, 0.2); }"
-        )
         btn_save.clicked.connect(self.save_report)
         r_lay.addWidget(btn_save)
 
         btn_view_md = QPushButton("Open synthesis_report.md")
-        btn_view_md.setStyleSheet(
-            "QPushButton { border:1px solid #58a6ff; color:#58a6ff; font-weight:bold; padding:5px; border-radius: 3px; } "
-            "QPushButton:hover { background-color: rgba(88, 166, 255, 0.15); } "
-            "QPushButton:pressed { background-color: rgba(88, 166, 255, 0.3); }"
-        )
+        btn_view_md.setFont(_f_bold)
         btn_view_md.clicked.connect(self.open_markdown_report)
         r_lay.addWidget(btn_view_md)
         r_lay.addStretch()
@@ -469,10 +444,10 @@ class SynthesisTab(QWidget):
 
         if m["status"] == "MET":
             self.card_status.setText("TIMING MET")
-            self.card_status.setStyleSheet("background:#2da44e; color:white; font-weight:bold; padding:10px; border-radius:6px;")
+            self.card_status.setStyleSheet("")
         elif m["status"] == "VIOLATED":
             self.card_status.setText("TIMING FAIL")
-            self.card_status.setStyleSheet("background:#cf222e; color:white; font-weight:bold; padding:10px; border-radius:6px;")
+            self.card_status.setStyleSheet("")
 
         self.val_wns.setText(f"{m['wns']} ns")
         self.val_area.setText(f"{m['area']} um^2")

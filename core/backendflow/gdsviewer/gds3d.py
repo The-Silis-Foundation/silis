@@ -365,29 +365,35 @@ import odb
 
 db = ord.get_db()
 pdk_base = {json.dumps(pdk_base)}
-pdk_var = "sky130B" if os.path.isdir(os.path.join(pdk_base, "sky130B")) else "sky130A"
-tlef = os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef")
-sc_lef = os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_fd_sc_hd.lef")
+tlef = ""
+sc_lef = ""
+extra_lefs = []
+try:
+    from pdkmanagers.pdk.manager import SSAForge
+    from core.sdk.opendb_bridge import OpenDBBridge
+    _det_pdk = OpenDBBridge.detect_pdk_from_def(os.path.join({json.dumps(proj_dir)}, "results", "temp.def")) if os.path.isfile(os.path.join({json.dumps(proj_dir)}, "results", "temp.def")) else SSAForge.DEFAULT_PDK
+    _pp = SSAForge.get_pdk_paths(_det_pdk)
+    tlef = _pp.get("tech_lef", "")
+    sc_lef = _pp.get("std_cell_lef", "")
+    extra_lefs = list(_pp.get("extra_lefs", []))
+except Exception:
+    pass
 
 try:
-    if os.path.isfile(tlef):
+    if tlef and os.path.isfile(tlef):
         odb.read_lef(db, tlef)
-    if os.path.isfile(sc_lef):
+    if sc_lef and os.path.isfile(sc_lef):
         lib = odb.read_lef(db, sc_lef)
         try:
-            s1 = odb.dbSite_create(lib, "IO_SITE"); s1.setWidth(1000); s1.setHeight(200000)
-            s2 = odb.dbSite_create(lib, "IO_CSITE"); s2.setWidth(200000); s2.setHeight(204000)
+            _pad_cfg = SSAForge.get_padring_config(_det_pdk)
+            _dbu_f = int(SSAForge.get_grid_config(_det_pdk)["dbu_per_micron"])
+            if _pad_cfg:
+                s1 = odb.dbSite_create(lib, _pad_cfg["site_name"]); s1.setWidth(int(round(float(_pad_cfg["site_w"]) * _dbu_f))); s1.setHeight(int(round(float(_pad_cfg["site_h"]) * _dbu_f)))
+                s2 = odb.dbSite_create(lib, _pad_cfg["corner_site_name"]); s2.setWidth(int(round(float(_pad_cfg["corner_w"]) * _dbu_f))); s2.setHeight(int(round(float(_pad_cfg["corner_h"]) * _dbu_f)))
         except Exception:
             pass
 except Exception:
     pass
-
-extra_lefs = [
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_io", "lef", "sky130_fd_io.lef"),
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_io", "lef", "sky130_ef_io.lef"),
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef"),
-    os.path.join(pdk_base, pdk_var, "libs.ref", "sky130_fd_sc_hd", "lef", "sky130_power_switch.lef"),
-] + glob.glob(os.path.join(pdk_base, "**", "sky130_sram_macros", "lef", "*.lef"), recursive=True)
 
 proj_dir = {json.dumps(proj_dir)}
 for sdir in [os.path.join(proj_dir, "source"), os.path.join(proj_dir, "rtl"), os.path.join(proj_dir, "constr"), proj_dir]:

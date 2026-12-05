@@ -46,41 +46,14 @@ class SignoffReportViewer(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Silis Post-Route PAT Sign-Off Inspector")
         self.resize(860, 600)
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #0d1117;
-                color: #f0f6fc;
-            }
-            QLabel {
-                color: #f0f6fc;
-            }
-            QPushButton {
-                background-color: #21262d;
-                color: #f0f6fc;
-                border: 1px solid #30363d;
-                border-radius: 6px;
-                padding: 6px 14px;
-                font-weight: bold;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: #30363d;
-                border: 1px solid #58a6ff;
-            }
-        """)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
 
         hdr_layout = QHBoxLayout()
         title_lbl = QLabel("<b>Post-Route Power, Area & Timing Sign-Off Report</b>")
-        title_lbl.setStyleSheet("font-size: 15px; font-weight: bold; color: #58a6ff;")
         
         status_chip = QLabel("TIMING MET" if not timing_failed else "TIMING VIOLATED")
-        status_chip.setStyleSheet(
-            "padding: 5px 14px; border-radius: 6px; font-weight: bold; font-size: 12px; "
-            + ("background: #238636; color: white; border: 1px solid #2ea043;" if not timing_failed else "background: #da3633; color: white; border: 1px solid #f85149;")
-        )
         hdr_layout.addWidget(title_lbl)
         hdr_layout.addStretch()
         hdr_layout.addWidget(status_chip)
@@ -89,17 +62,6 @@ class SignoffReportViewer(QDialog):
         self.txt = QTextEdit()
         self.txt.setReadOnly(True)
         self.txt.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
-        self.txt.setStyleSheet("""
-            QTextEdit {
-                background: #090d13;
-                color: #f0f6fc;
-                font-family: Consolas, 'Courier New', monospace;
-                font-size: 11px;
-                border: 1px solid #30363d;
-                border-radius: 6px;
-                padding: 10px;
-            }
-        """)
         try:
             with open(rpt_path, 'r') as f:
                 self.txt.setPlainText(f.read())
@@ -181,7 +143,6 @@ class BackendWidget(QWidget):
         orc_layout.setSpacing(4)
 
         lbl_orc_hdr = QLabel("<b>Physical Layers</b>")
-        lbl_orc_hdr.setStyleSheet("color: #58a6ff; font-size: 11px;")
         orc_layout.addWidget(lbl_orc_hdr)
 
         # Batch All / None row
@@ -375,35 +336,30 @@ class BackendWidget(QWidget):
 
             ct_toolbar = QFrame()
             ct_toolbar.setFixedHeight(34)
-            ct_toolbar.setStyleSheet("background-color: #161b22; border-bottom: 1px solid #30363d;")
             tb_lay = QHBoxLayout(ct_toolbar)
             tb_lay.setContentsMargins(10, 2, 10, 2)
             tb_lay.setSpacing(8)
 
             lbl_ct_hdr = QLabel("<b>CLOCK TOPOLOGY VIEWER</b>")
-            lbl_ct_hdr.setStyleSheet("color: #58a6ff; font-size: 11px;")
             tb_lay.addWidget(lbl_ct_hdr)
 
             btn_ct_in = QPushButton("Zoom In")
-            btn_ct_in.setStyleSheet("background: #21262d; color: #f0f6fc; border: 1px solid #30363d; border-radius: 4px; padding: 3px 8px; font-size: 10px; font-weight: bold;")
             btn_ct_in.clicked.connect(self.clock_engine.zoom_in)
             tb_lay.addWidget(btn_ct_in)
 
             btn_ct_out = QPushButton("Zoom Out")
-            btn_ct_out.setStyleSheet("background: #21262d; color: #f0f6fc; border: 1px solid #30363d; border-radius: 4px; padding: 3px 8px; font-size: 10px; font-weight: bold;")
             btn_ct_out.clicked.connect(self.clock_engine.zoom_out)
             tb_lay.addWidget(btn_ct_out)
 
             btn_ct_fit = QPushButton("Fit View")
-            btn_ct_fit.setStyleSheet("background: #21262d; color: #f0f6fc; border: 1px solid #30363d; border-radius: 4px; padding: 3px 8px; font-size: 10px; font-weight: bold;")
             btn_ct_fit.clicked.connect(self.clock_engine.fit_view)
             tb_lay.addWidget(btn_ct_fit)
 
             tb_lay.addStretch()
 
-            lg_port = QLabel("● Root Port"); lg_port.setStyleSheet("color: #00e5ff; font-size: 10px; font-weight: bold;")
-            lg_buf = QLabel("● Buffer / Inv"); lg_buf.setStyleSheet("color: #58a6ff; font-size: 10px; font-weight: bold;")
-            lg_sink = QLabel("● Sink / Flop"); lg_sink.setStyleSheet("color: #34d399; font-size: 10px; font-weight: bold;")
+            lg_port = QLabel("Root Port")
+            lg_buf = QLabel("Buffer / Inv")
+            lg_sink = QLabel("Sink / Flop")
             tb_lay.addWidget(lg_port); tb_lay.addWidget(lg_buf); tb_lay.addWidget(lg_sink)
 
             ct_lay.addWidget(ct_toolbar)
@@ -430,7 +386,6 @@ class BackendWidget(QWidget):
         tb_lay.addStretch()
 
         self.btn_kill_proc = QPushButton("Terminate")
-        self.btn_kill_proc.setStyleSheet("background-color: #cf222e; color: white; font-weight: bold; padding: 2px 8px; font-size: 10px; border-radius: 3px;")
         self.btn_kill_proc.clicked.connect(self.kill_active_backend_process)
         tb_lay.addWidget(self.btn_kill_proc)
 
