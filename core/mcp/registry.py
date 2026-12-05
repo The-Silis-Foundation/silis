@@ -630,6 +630,11 @@ class SilisMCPContext:
     def _t_rtl_synth(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
         proj, pipe = self._require_project()
+        if not getattr(proj, "rtl_files", None):
+            raise ValueError(
+                "No RTL files registered on project. Call sources_manage(action='add', kind='rtl', "
+                "filename='<name>.v', content=...) or paths=[...] before running synthesis (rtl_synth or flow_run(steps=['synth']))."
+            )
         wait_s = float(args.get("wait_seconds", 30.0))
 
         def _run(prog, cancel):
@@ -808,7 +813,7 @@ class SilisMCPContext:
             "stage": "floorplan_preview",
             "simulation": sim_res,
             "preview_def_path": preview_def,
-            "next_step": "Preview only (.fps_preview.def). Call flow_run(stage='place') next to run placement and generate results/temp.def.",
+            "next_step": "Preview only (.fps_preview.def). Configure I/O and PDN (io_configure, pdn_configure) if not yet set, then call flow_run(steps=['fps', 'place']) (or ['fps'] then ['place']) to generate placed results/temp.def.",
             "next_action": "Configure io_configure + pdn_configure, then call flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']).",
         }, gui_view=gv)
 
@@ -1065,6 +1070,11 @@ class SilisMCPContext:
             steps = [steps]
         if not steps:
             raise ValueError("steps must be a non-empty list of flow stage names")
+        if any(str(s).lower() in ("synth", "synthesis") for s in steps) and not getattr(proj, "rtl_files", None):
+            raise ValueError(
+                "No RTL files registered on project. Call sources_manage(action='add', kind='rtl', "
+                "filename='<name>.v', content=...) or paths=[...] before running flow_run(steps=['synth'])."
+            )
         wait_s = float(args.get("wait_seconds", 15.0))
 
         def _run(prog, cancel):
@@ -1493,7 +1503,7 @@ class SilisMCPContext:
             "rtl_simulate": ("Simulate RTL/TB to FST/VCD and load waveforms in SignalPeeker.", _obj({
                 "trace_format": {"type": "string"}, "coverage": {"type": "boolean"}, "timeout_sec": {"type": "number"},
             }), self._t_rtl_simulate),
-            "rtl_synth": ("Run Yosys synthesis silently (no modal) and update frontend Log/Schematic.", _obj({
+            "rtl_synth": ("Run Yosys synthesis silently (no modal) on RTL files already added via sources_manage(action='add', kind='rtl', ...), and update frontend Log/Schematic. Equivalent to flow_run(steps=['synth']).", _obj({
                 "corner": {"type": "string"}, "mcmm": {"type": "array", "items": {"type": "string"}},
                 "dft": {"type": "boolean"}, "flatten": {"type": "boolean"}, "wait_seconds": {"type": "number"},
             }), self._t_rtl_synth),
@@ -1510,7 +1520,7 @@ class SilisMCPContext:
                 "min_w": {"type": "number"}, "min_h": {"type": "number"},
                 "inst_or_master": {"type": "string"}, "inst_a": {}, "inst_b": {}, "min_channel_gap": {"type": "number"},
             }, ["query"]), self._t_spatial_inspect),
-            "floorplan_patch": ("Stage die/margin/macro/region/blockage mutations into FloorplanSpec. Only generates a floorplan preview (.fps_preview.def) and does NOT run placement (call flow_run to execute fps/place). (`action='inspect'` reads `_spec_fps`, `dry_run=True` checks collisions, `dry_run=False` saves session + preview DEF).", _obj({
+            "floorplan_patch": ("Stage die/margin/macro/region/blockage mutations into FloorplanSpec. Only generates a floorplan preview (.fps_preview.def) and does NOT run placement (call flow_run(steps=['fps', 'place']) to execute fps/place). (`action='inspect'` reads `_spec_fps`, `dry_run=True` checks collisions, `dry_run=False` saves session + preview DEF).", _obj({
                 "action": {"type": "string", "enum": ["patch", "inspect"]},
                 "dry_run": {"type": "boolean"}, "die_width": {"type": "number"}, "die_height": {"type": "number"},
                 "margins": {}, "site": {"type": "string"}, "macro_halo": {"type": "number"},
