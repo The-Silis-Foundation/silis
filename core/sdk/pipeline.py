@@ -4387,8 +4387,15 @@ puts "SILIS_FILL_DONE"
             self.process_events()
             return self.project.get_signoff_report()
         elif clean_step == "drc":
-            self.runner.run_step("drc", tcl_arg=tcl)
+            ok = self.runner.run_step("drc", tcl_arg=tcl)
             self.process_events()
+            if not ok:
+                return DRCReport(
+                    file_path=None,
+                    violations_count=-1,
+                    violations=["DRC step skipped or failed (missing GDS or Magic tech file for active PDK)."],
+                    tool="Magic DRC (SKIPPED)",
+                )
             return self.project.get_drc_report()
         elif clean_step == "antenna":
             self.runner.run_step("antenna", tcl_arg=tcl)

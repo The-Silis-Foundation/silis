@@ -2025,6 +2025,9 @@ foreach net [$blk getNets] {
 
 
     def trigger_magic_drc(self, root, gds_path):
+        if not gds_path or not os.path.isfile(gds_path):
+            self.ide.queue.put(("[BACKEND]", f"[ERR] Missing GDS file ({gds_path}) for Magic DRC."))
+            return
         magic_bin, magic_env = self._resolve_magic_bin()
         if not magic_bin:
             self.ide.queue.put(("[BACKEND]", "[ERR] 'magic' not found."))

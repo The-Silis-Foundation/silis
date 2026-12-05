@@ -278,7 +278,8 @@ class LVSEngine:
             inst_name = m.group(2).replace("\\", "").replace("/", "_")
             port_map_str = m.group(3)
 
-            if not any(cell_type.lower().startswith(p.lower()) for p in valid_prefixes):
+            cl = cell_type.lower()
+            if not any(cl.startswith(p.lower()) for p in valid_prefixes) and "_asap7_" not in cl:
                 continue
 
             # Parse pin connections (collapse multiline/spaced brace vectors e.g. {.DM({_NC1, _NC2})})
