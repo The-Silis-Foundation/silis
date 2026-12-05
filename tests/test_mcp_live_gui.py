@@ -79,19 +79,74 @@ class TestSilisMCPLiveGUI(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        import gc
+        from PyQt6.QtCore import QProcess, QTimer
         if getattr(cls, "server", None):
-            cls.server.stop()
-        if getattr(cls, "ctx", None) and getattr(cls.ctx, "_pipeline", None):
             try:
-                cls.ctx._pipeline.close()
+                cls.server.stop()
             except Exception:
                 pass
+            cls.server = None
+        if getattr(cls, "ctx", None):
+            if getattr(cls.ctx, "_pipeline", None):
+                try:
+                    cls.ctx._pipeline.close()
+                except Exception:
+                    pass
+                cls.ctx._pipeline = None
+            cls.ctx = None
         if getattr(cls, "ide", None):
             try:
-                cls.ide.close()
+                from PyQt6.QtWebEngineCore import QWebEnginePage
+                from PyQt6.QtWebEngineWidgets import QWebEngineView
+                for w in cls.ide.findChildren(QWebEngineView):
+                    p = w.page()
+                    w.setPage(None)
+                    if p is not None:
+                        p.deleteLater()
+                    w.close()
+                    w.deleteLater()
+                for p in cls.ide.findChildren(QWebEnginePage):
+                    p.deleteLater()
             except Exception:
                 pass
+            try:
+                for t in cls.ide.findChildren(QTimer):
+                    t.stop()
+            except Exception:
+                pass
+            try:
+                from PyQt6.QtCore import QThread
+                for p in cls.ide.findChildren(QProcess):
+                    if p.state() != QProcess.ProcessState.NotRunning:
+                        p.kill()
+                        p.waitForFinished(1000)
+                for th in cls.ide.findChildren(QThread):
+                    if (cls.app is None or th is not cls.app.thread()) and th.isRunning():
+                        th.requestInterruption()
+                        th.quit()
+                        if not th.wait(5000):
+                            th.terminate()
+                            th.wait(1000)
+            except Exception:
+                pass
+            try:
+                if getattr(cls, "app", None):
+                    cls.app.removeEventFilter(cls.ide)
+                cls.ide.close()
+                cls.ide.deleteLater()
+            except Exception:
+                pass
+            cls.ide = None
         if getattr(cls, "app", None):
+            from PyQt6.QtCore import QEvent
+            for _ in range(5):
+                cls.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                cls.app.processEvents()
+        gc.collect()
+        if getattr(cls, "app", None):
+            from PyQt6.QtCore import QEvent
+            cls.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
             cls.app.processEvents()
         if getattr(cls, "_orig_cwd", None) and os.path.isdir(cls._orig_cwd):
             os.chdir(cls._orig_cwd)
@@ -725,6 +780,9 @@ class TestSilisMCPLiveGUI(unittest.TestCase):
         names = {m.inst_name for m in macros}
         self.assertEqual(names, {"u_ram0", "u_ram1"})
         self.assertNotEqual((macros[0].pos().x(), macros[0].pos().y()), (macros[1].pos().x(), macros[1].pos().y()))
+        fp.close()
+        fp.deleteLater()
+        app.processEvents()
 
     def test_24_block_mode_macro_placement_no_phantom_corners(self):
         from silis.core.backendflow.floorplanner.solvers import compute_peripheral_macro_placement

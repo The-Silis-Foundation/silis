@@ -171,10 +171,13 @@ class TestSSAContract(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 _, pipe = self._make_pipeline(tmp, "asap7")
-                with self.assertRaises(PDKCapabilityError):
-                    pipe.spec_iopins(mode="chip")
-                with self.assertRaises(PDKCapabilityError):
-                    pipe._build_padring_lines({"mode": "chip"}, 100.0, 100.0)
+                try:
+                    with self.assertRaises(PDKCapabilityError):
+                        pipe.spec_iopins(mode="chip")
+                    with self.assertRaises(PDKCapabilityError):
+                        pipe._build_padring_lines({"mode": "chip"}, 100.0, 100.0)
+                finally:
+                    pipe.close()
         finally:
             os.chdir(orig_cwd)
 
@@ -185,10 +188,13 @@ class TestSSAContract(unittest.TestCase):
             try:
                 with tempfile.TemporaryDirectory() as tmp:
                     _, pipe = self._make_pipeline(tmp, pdk)
-                    with self.assertRaises(PDKCapabilityError):
-                        pipe.spec_power_switches()
-                    with self.assertRaises(PDKCapabilityError):
-                        pipe.spec_level_shifters()
+                    try:
+                        with self.assertRaises(PDKCapabilityError):
+                            pipe.spec_power_switches()
+                        with self.assertRaises(PDKCapabilityError):
+                            pipe.spec_level_shifters()
+                    finally:
+                        pipe.close()
             finally:
                 os.chdir(orig_cwd)
 
@@ -198,13 +204,16 @@ class TestSSAContract(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 _, pipe = self._make_pipeline(tmp, "gf180mcuD")
-                pipe.spec_floorplan(die_area=[0.0, 0.0, 1200.0, 1200.0], core_margin=400.0)
-                pipe.spec_iopins(mode="chip")
-                pipe.spec_pdn()
-                tcl = pipe.render_fps_tcl()
-                self.assertIn("$_dbu", tcl)
-                for forbidden in ("/ 1000.0", "/ 2000.0", "2.72", "5.44", "0.46", "unithd", "POWER_SWITCH"):
-                    self.assertNotIn(forbidden, tcl)
+                try:
+                    pipe.spec_floorplan(die_area=[0.0, 0.0, 1200.0, 1200.0], core_margin=400.0)
+                    pipe.spec_iopins(mode="chip")
+                    pipe.spec_pdn()
+                    tcl = pipe.render_fps_tcl()
+                    self.assertIn("$_dbu", tcl)
+                    for forbidden in ("/ 1000.0", "/ 2000.0", "2.72", "5.44", "0.46", "unithd", "POWER_SWITCH"):
+                        self.assertNotIn(forbidden, tcl)
+                finally:
+                    pipe.close()
         finally:
             os.chdir(orig_cwd)
 
@@ -214,30 +223,33 @@ class TestSSAContract(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 _, pipe = self._make_pipeline(tmp, "sky130A")
-                pipe.spec_floorplan(die_area=[0.0, 0.0, 1000.0, 1000.0], core_margin=240.0)
-                pipe.spec_iopins(mode="chip")
-                pipe.spec_power_switches()
-                pipe.spec_pdn()
-                tcl = pipe.render_fps_tcl()
-                self.assertIn("make_fake_io_site -name IO_SITE -width 1 -height 200", tcl)
-                self.assertIn("make_fake_io_site -name IO_CSITE -width 200 -height 204", tcl)
-                self.assertIn("$_dbu", tcl)
+                try:
+                    pipe.spec_floorplan(die_area=[0.0, 0.0, 1000.0, 1000.0], core_margin=240.0)
+                    pipe.spec_iopins(mode="chip")
+                    pipe.spec_power_switches()
+                    pipe.spec_pdn()
+                    tcl = pipe.render_fps_tcl()
+                    self.assertIn("make_fake_io_site -name IO_SITE -width 1 -height 200", tcl)
+                    self.assertIn("make_fake_io_site -name IO_CSITE -width 200 -height 204", tcl)
+                    self.assertIn("$_dbu", tcl)
 
-                resolved = {
-                    "pdk_name": "sky130A",
-                    "active_pds": [{
-                        "name": "PD_DISP",
-                        "box": [250.0, 250.0, 750.0, 750.0],
-                        "enable_physical_switch": True,
-                        "primary_power_net": "VDD_PD_DISP",
-                        "sleep_en": "sleep_disp",
-                    }],
-                    "psw_spec": {"cell_master": "POWER_SWITCH", "columns": 2, "pitch_um": 40.0, "domains": ["PD_DISP"]},
-                }
-                sw_tcl = "\n".join(pipe._build_power_switch_tcl(resolved))
-                self.assertIn('findMaster "POWER_SWITCH"', sw_tcl)
-                self.assertIn('findSite "unithddbl"', sw_tcl)
-                self.assertIn("$_dbu", sw_tcl)
+                    resolved = {
+                        "pdk_name": "sky130A",
+                        "active_pds": [{
+                            "name": "PD_DISP",
+                            "box": [250.0, 250.0, 750.0, 750.0],
+                            "enable_physical_switch": True,
+                            "primary_power_net": "VDD_PD_DISP",
+                            "sleep_en": "sleep_disp",
+                        }],
+                        "psw_spec": {"cell_master": "POWER_SWITCH", "columns": 2, "pitch_um": 40.0, "domains": ["PD_DISP"]},
+                    }
+                    sw_tcl = "\n".join(pipe._build_power_switch_tcl(resolved))
+                    self.assertIn('findMaster "POWER_SWITCH"', sw_tcl)
+                    self.assertIn('findSite "unithddbl"', sw_tcl)
+                    self.assertIn("$_dbu", sw_tcl)
+                finally:
+                    pipe.close()
         finally:
             os.chdir(orig_cwd)
 

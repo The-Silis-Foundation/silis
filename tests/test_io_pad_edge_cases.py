@@ -49,7 +49,24 @@ class TestIOPadEdgeCases(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        import gc
         cls.pipe.close()
+        cls.pipe = None
+        try:
+            from PyQt6.QtCore import QEvent, QTimer
+            from PyQt6.QtWidgets import QApplication
+            app = QApplication.instance()
+            if app is not None:
+                for w in list(app.topLevelWidgets()):
+                    for t in w.findChildren(QTimer):
+                        t.stop()
+                    w.close()
+                    w.deleteLater()
+                app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                app.processEvents()
+        except Exception:
+            pass
+        gc.collect()
 
     def setUp(self):
         self.failures_detected = []

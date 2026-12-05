@@ -231,6 +231,58 @@ class HeadlessASICRunner:
                     except Exception:
                         pass
             proc.deleteLater()
+        if hasattr(self, 'ide') and self.ide is not None:
+            ide = self.ide
+            self.ide = None
+            try:
+                from PyQt6.QtCore import QEvent, QMetaObject, Qt, QThread, QTimer
+                from PyQt6.QtWidgets import QApplication
+                app = QApplication.instance()
+                on_main = app is None or QThread.currentThread() == app.thread()
+                if on_main:
+                    if app is not None:
+                        try:
+                            app.removeEventFilter(ide)
+                        except Exception:
+                            pass
+                    for t in ide.findChildren(QTimer):
+                        t.stop()
+                    for p in ide.findChildren(QProcess):
+                        if p.state() != QProcess.ProcessState.NotRunning:
+                            p.kill()
+                            p.waitForFinished(500)
+                    for th in ide.findChildren(QThread):
+                        if (app is None or th is not app.thread()) and th.isRunning():
+                            th.requestInterruption()
+                            th.quit()
+                            if not th.wait(5000):
+                                th.terminate()
+                                th.wait(1000)
+                    try:
+                        from PyQt6.QtWebEngineCore import QWebEnginePage
+                        from PyQt6.QtWebEngineWidgets import QWebEngineView
+                        for w in ide.findChildren(QWebEngineView):
+                            pg = w.page()
+                            w.setPage(None)
+                            if pg is not None:
+                                pg.deleteLater()
+                            w.close()
+                            w.deleteLater()
+                        for pg in ide.findChildren(QWebEnginePage):
+                            pg.deleteLater()
+                    except Exception:
+                        pass
+                    ide.close()
+                    ide.deleteLater()
+                    if app is not None:
+                        app.sendPostedEvents(ide, QEvent.Type.DeferredDelete)
+                        app.processEvents()
+                else:
+                    # Never call QTimer.stop() or QWidget.close() from a non-GUI thread
+                    QMetaObject.invokeMethod(ide, "close", Qt.ConnectionType.QueuedConnection)
+                    ide.deleteLater()
+            except Exception:
+                pass
 
 
     def __del__(self):

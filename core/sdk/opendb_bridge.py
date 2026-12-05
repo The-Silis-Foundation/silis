@@ -97,12 +97,12 @@ home_dir = os.path.expanduser("~")
 pdk_base = os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
 if not tlef:
     from pdkmanagers.pdk.manager import SSAForge
-    _pdk_paths = SSAForge.get_pdk_lef_paths(getattr(proj, "pdk", None), pdk_root=pdk_base)
+    _pdk_paths = SSAForge.get_pdk_lef_paths({repr(getattr(proj, "pdk", None))}, pdk_root=pdk_base)
     tlef = _pdk_paths.get("tlef") or _pdk_paths.get("tech_lef", "")
     sc_lef = _pdk_paths.get("lef") or _pdk_paths.get("stdcell_lef", "")
 else:
     from pdkmanagers.pdk.manager import SSAForge
-    _pdk_paths = SSAForge.get_pdk_lef_paths(getattr(proj, "pdk", None), pdk_root=pdk_base)
+    _pdk_paths = SSAForge.get_pdk_lef_paths({repr(getattr(proj, "pdk", None))}, pdk_root=pdk_base)
     sc_lef = _pdk_paths.get("lef") or _pdk_paths.get("stdcell_lef", "")
 
 try:
@@ -111,8 +111,8 @@ try:
     # create default fake IO sites from SSAForge so custom pad rows don't abort reader
     try:
         from pdkmanagers.pdk.manager import SSAForge as _SsaF
-        _pad_cfg = _SsaF.get_padring_config(getattr(proj, "pdk", None))
-        _dbu_f = int(_SsaF.get_grid_config(getattr(proj, "pdk", None))["dbu_per_micron"])
+        _pad_cfg = _SsaF.get_padring_config({repr(getattr(proj, "pdk", None))})
+        _dbu_f = int(_SsaF.get_grid_config({repr(getattr(proj, "pdk", None))})["dbu_per_micron"])
         if _pad_cfg:
             s1 = odb.dbSite_create(lib, _pad_cfg["site_name"])
             s1.setWidth(int(round(float(_pad_cfg["site_w"]) * _dbu_f))); s1.setHeight(int(round(float(_pad_cfg["site_h"]) * _dbu_f)))

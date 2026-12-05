@@ -1074,8 +1074,11 @@ class SilisIDE(QMainWindow):
 
     # === UX: SMART SHORTCUTS ===
     def eventFilter(self, source, event):
-        if event.type() != QEvent.Type.KeyPress:
-            return super().eventFilter(source, event)
+        try:
+            if event.type() != QEvent.Type.KeyPress:
+                return super().eventFilter(source, event)
+        except RuntimeError:
+            return False
 
         key = event.key()
         modifiers = event.modifiers()
@@ -1231,6 +1234,12 @@ class SilisIDE(QMainWindow):
         """
         Intercepts the window close event to save the OpenROAD state.
         """
+        try:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+        except Exception:
+            pass
         # Only ask if the backend is actually running/dirty
         if self.backend_widget.proc and self.backend_widget.proc.state() == QProcess.ProcessState.Running:
             if getattr(self, "headless", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":

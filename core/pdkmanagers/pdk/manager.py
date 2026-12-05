@@ -1106,10 +1106,18 @@ class PDKManager:
                 corners[bn] = l
 
         default_lib = ""
-        for k in ["tt_025C_1v80", "tt_025C_5v00", "tt_100C_1v80", "tt_100C_5v00", "asap7sc7p5t_RVT_TT_merged"]:
+        tt_cands = []
+        SSAForge._ensure_initialized()
+        for cfg in SSAForge._CONFIGS.values():
+            for cname, cinfo in (cfg.get("corners") or {}).items():
+                if isinstance(cinfo, dict) and cinfo.get("role") == "tt" and cname not in tt_cands:
+                    tt_cands.append(cname)
+        for k in tt_cands:
             if k in corners:
                 default_lib = corners[k]
                 break
+        if not default_lib:
+            default_lib = next((v for k, v in corners.items() if "tt_" in k.lower() or "_tt" in k.lower()), "")
         if not default_lib and libs:
             default_lib = libs[0]
 
