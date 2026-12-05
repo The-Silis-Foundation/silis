@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import datetime
 import os
 import sys
 
@@ -110,11 +111,10 @@ try:
         to_sc,
         _SC_AVAILABLE,
     )
+    # Direct alias for clean SDK usage: silis.load()
+    load = load_project
 except Exception:
-    pass
-
-# Direct alias for clean SDK usage: silis.load()
-load = load_project
+    load = None
 
 class SilisExplorer(QTreeView):
     fileOpened = pyqtSignal(str)
@@ -665,15 +665,17 @@ class SettingsDialog(QDialog):
         if hasattr(self.ide.tab_compile, 'terminal'):
             self.ide.tab_compile.terminal.update_appearance(font_family, font_size, THEMES[theme_name])
             
-        # Update Silicon Peeker
-        if hasattr(self.ide.tab_compile, 'peeker'):
-            if hasattr(self.ide.tab_compile.peeker, 'core') and self.ide.tab_compile.peeker.core:
+        # Update Silicon Peeker (FastSiliconPeeker on backend_widget)
+        peeker = getattr(getattr(self.ide, 'backend_widget', None), 'fast_peeker', None)
+        if peeker is not None:
+            if hasattr(peeker, 'core') and peeker.core:
                 std_lod = USER_SETTINGS["lod_std_cells"] if USER_SETTINGS["lod_enabled"] else 0.0
                 net_lod = USER_SETTINGS["lod_nets"] if USER_SETTINGS["lod_enabled"] else 0.0
-                self.ide.tab_compile.peeker.core.set_lod(std_lod, net_lod)
-            self.ide.tab_compile.peeker.update_appearance()
-            if hasattr(self.ide.tab_compile.peeker, 'native_widget'):
-                self.ide.tab_compile.peeker.native_widget.update()
+                peeker.core.set_lod(std_lod, net_lod)
+            if hasattr(peeker, 'redraw'):
+                peeker.redraw()
+            if hasattr(peeker, 'native_widget') and peeker.native_widget:
+                peeker.native_widget.update()
             
         self.accept()
 
@@ -1125,9 +1127,8 @@ class SilisIDE(QMainWindow):
             self.set_active_pdk(self.active_pdk)
 
         if self.cwd:
-            if hasattr(self.tab_compile, 'file_system_model') and hasattr(self.tab_compile, 'tree_view'):
-                self.tab_compile.file_system_model.setRootPath(self.cwd)
-                self.tab_compile.tree_view.setRootIndex(self.tab_compile.file_system_model.index(self.cwd))
+            if hasattr(self.tab_compile, 'explorer') and hasattr(self.tab_compile.explorer, 'set_cwd'):
+                self.tab_compile.explorer.set_cwd(self.cwd)
             top_mod = self.project_config.get("top_module") if self.project_config else None
             if top_mod:
                 target_file = None
@@ -1364,8 +1365,11 @@ class SilisIDE(QMainWindow):
         if self.backend_widget.proc and self.backend_widget.proc.state() == QProcess.ProcessState.Running:
             if getattr(self, "headless", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
                 try:
-                    self.backend_widget.proc.terminate()
-                    self.backend_widget.proc.waitForFinished(500)
+                    if hasattr(self.backend_widget, "shutdown_backend"):
+                        self.backend_widget.shutdown_backend()
+                    else:
+                        self.backend_widget.proc.terminate()
+                        self.backend_widget.proc.waitForFinished(500)
                 except Exception:
                     pass
                 event.accept()
@@ -2491,52 +2495,14 @@ class SilisIDE(QMainWindow):
                         self.queue.put(("OPEN_REPORT", rep_path))
                 except Exception as ex_rep:
                     self.queue.put(("[SYS]", f"[REPORT] Verification Report notice: {ex_rep}"))
-                else:
-                    if not wave_candidates:
-                        self.queue.put(("[SYS]", "[WARN] Simulation finished, but no waveform was generated. Ensure testbench calls $dumpfile and $dumpvars."))
+                if not wave_candidates:
+                    self.queue.put(("[SYS]", "[WARN] Simulation finished, but no waveform was generated. Ensure testbench calls $dumpfile and $dumpvars."))
                 self.queue.put(("STOP_SIM_SPINNER", "[OK] Simulation finished."))
             except Exception as e:
                 self.queue.put(("[SYS]", f"[ERR] Simulation Error: {e}"))
                 self.queue.put(("STOP_SIM_SPINNER", "[ERR] Simulation encountered an error."))
 
         threading.Thread(target=task, daemon=True).start()
-
-    def run_verilator_lint(self):
-        """Runs fast static linting across project RTL using bundled Verilator."""
-        proj_root, base = self.get_context()
-        root = self.get_proj_root(base)
-        rtl_dir = os.path.join(root, "rtl") if os.path.isdir(os.path.join(root, "rtl")) else os.path.join(root, "source")
-        
-        rtl_sources = glob.glob(os.path.join(rtl_dir, "*.v")) + glob.glob(os.path.join(rtl_dir, "*.sv"))
-        if not rtl_sources:
-            self.log_system("No RTL files found to lint.", "WARN")
-            return
-
-        verilator_bin = os.path.abspath(os.path.join(REPO_ROOT, "third-party", "bin", "verilator"))
-        if not os.path.isfile(verilator_bin):
-            verilator_bin = shutil.which("verilator")
-        if not verilator_bin:
-            self.log_system("Verilator binary not available.", "ERR")
-            return
-
-        # Switch to terminal view
-        if hasattr(self.tab_compile, 'bottom_tabs'):
-            self.tab_compile.bottom_tabs.setCurrentIndex(0)
-
-        cmd = [verilator_bin, "--lint-only", "-sv", "-Wall", "-Wno-fatal", f"-I{rtl_dir}"] + rtl_sources
-
-        def lint_task():
-            self.queue.put(("[SYS]", f"[LINT] Running Verilator RTL Lint on {len(rtl_sources)} files..."))
-            res = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-            output = res.stderr or res.stdout or ""
-            if not output.strip():
-                self.queue.put(("[SYS]", "[LINT] [OK] RTL Lint Clean: No warnings or errors found."))
-            else:
-                for line in output.splitlines():
-                    self.queue.put(("[SYS]", f"[LINT] {line}"))
-                self.queue.put(("[SYS]", "[LINT] Lint completed with diagnostics."))
-
-        threading.Thread(target=lint_task, daemon=True).start()
 
     # --- HELPERS (Copied & Cleaned) ---
     def setup_toolbar(self):
@@ -2859,7 +2825,6 @@ class SilisIDE(QMainWindow):
             except Exception as _lock_err:
                 self.pdk_lock_status = {"ok": True, "status": "UNPINNED", "message": str(_lock_err)}
             if hasattr(self, 'backend_widget') and self.backend_widget:
-                self.backend_widget.active_pdk = self.active_pdk
                 if hasattr(self.backend_widget, 'reset_backend'):
                     self.backend_widget.reset_backend()
 
@@ -3725,7 +3690,13 @@ class SilisIDE(QMainWindow):
                 self.queue_timer.setInterval(200)
 
     def check_dependencies(self):
-        if not shutil.which("sta"): self.log_system("OpenSTA not found!", "ERR")
+        sta_cands = [
+            os.path.join(REPO_ROOT, "third-party", "bin", "sta"),
+            os.path.join(REPO_ROOT, "third-party", "OpenSTA", "build", "sta"),
+            os.path.join(REPO_ROOT, "core", "synthengine", "build", "OpenSTA_build", "sta"),
+        ]
+        if not any(os.path.isfile(c) and os.access(c, os.X_OK) for c in sta_cands) and not shutil.which("sta"):
+            self.log_system("OpenSTA not found!", "ERR")
 
 if __name__ == "__main__":
     import sys
