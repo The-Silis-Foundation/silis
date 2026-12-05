@@ -186,6 +186,31 @@ class TestPDKSetupAgent(unittest.TestCase):
             SSAForge._INITIALIZED = False
             SSAForge._CONFIGS.clear()
 
+    def test_11_zero_qt_cli_lspdk_without_pyqt6(self):
+        silis_py = Path(__file__).resolve().parents[1] / "silis.py"
+        code = (
+            "import runpy, sys\n"
+            "class _BlockQt:\n"
+            "    def find_spec(self, fullname, path=None, target=None):\n"
+            "        if fullname == 'PyQt6' or fullname.startswith('PyQt6.'):\n"
+            "            raise ModuleNotFoundError(f'Blocked {fullname}')\n"
+            "sys.meta_path.insert(0, _BlockQt())\n"
+            f"sys.argv = [{str(silis_py)!r}, 'lspdk']\n"
+            "try:\n"
+            f"    runpy.run_path({str(silis_py)!r}, run_name='__main__')\n"
+            "except SystemExit as e:\n"
+            "    sys.exit(0 if e.code in (None, 0) else e.code)\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, msg=f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}")
+        self.assertNotIn("ModuleNotFoundError", res.stderr)
+        self.assertIn("sky130A", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

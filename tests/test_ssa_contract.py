@@ -334,6 +334,11 @@ class TestSSAContract(unittest.TestCase):
                 self.assertTrue(fp.rb_chip.isEnabled())
                 self.assertTrue(fp.chk_enable_trunks.isEnabled())
                 self.assertTrue(fp.cmb_sw_topology.isEnabled())
+                from PyQt6.QtCore import QEvent
+                fp.close()
+                fp.deleteLater()
+                app.sendPostedEvents(fp, QEvent.Type.DeferredDelete)
+                app.processEvents()
         finally:
             os.chdir(orig_cwd)
 

@@ -11,6 +11,11 @@ for _p in [_REPO_ROOT, _CORE_DIR, _CLI_DIR]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] in ("lspdk", "pdk", "-pdk", "-h", "--help"):
+    from cli.main import handle_cli
+    if handle_cli(sys.argv[1:]):
+        sys.exit(0)
+
 # Enable package hierarchy and SDK symbol re-export
 __path__ = [_REPO_ROOT, _CORE_DIR]
 try:

@@ -10,7 +10,6 @@ import sys
 import argparse
 
 from . import project as cli_project
-from . import flow as cli_flow
 
 
 def parse_macro_flag(macro_strings):
@@ -427,6 +426,7 @@ def handle_cli(args_list):
         return False
 
     # Locate project file
+    from . import flow as cli_flow
     proj_file = cli_flow.find_project_file(target_project)
     if not proj_file:
         print(f"[ERR] No 'silis.silisproj' found for project '{target_project or '.'}'.")
