@@ -211,6 +211,43 @@ class TestPDKSetupAgent(unittest.TestCase):
         self.assertNotIn("ModuleNotFoundError", res.stderr)
         self.assertIn("sky130A", res.stdout)
 
+    def test_12_install_resolves_synced_ssa_fetch_without_repo_env(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            home = Path(tmpd) / "silis_home"
+            ag = PDKSetupAgent(silis_home=str(home))
+            ag.ensure_layout()
+            pdk_ssa = ag.ssa_dir / "pdks" / "mock_synced_pdk"
+            pdk_ssa.mkdir(parents=True, exist_ok=True)
+            cfg = {
+                "id": "mock_synced_pdk",
+                "default_version": "v1",
+                "versions": {"v1": {"url": "unused"}},
+                "ssa": {
+                    "site_config": {"name": "CORE_SITE", "width": 0.5, "height": 2.0, "dbu": 1000},
+                    "grid": {"dbu_per_micron": 1000, "manufacturing_grid_um": 0.005},
+                    "metal_stack": [{"name": "M1", "direction": "H", "pitch_um": 0.5, "min_width_um": 0.2}],
+                    "interconnect": {"rail_layer": "M1", "v_stripe_layer": "M1", "h_stripe_layer": "M1"},
+                    "pdn_defaults": {"rail_layer": "M1", "ring_v_layer": "M1", "ring_h_layer": "M1", "v_layer": "M1", "h_layer": "M1"},
+                    "cells": {"tapcells": {"default": "TAP_1"}, "fillers": ["FILL_1"]},
+                    "capabilities": {"padring": False, "pad_trunks": False, "power_switches": False, "level_shifters": False},
+                },
+            }
+            (pdk_ssa / "config.json").write_text(json.dumps(cfg))
+            (pdk_ssa / "fetch.py").write_text(
+                "from pathlib import Path\n"
+                "def fetch(dest, ver_dict, progress_cb=None):\n"
+                "    (Path(dest) / 'lef').mkdir(parents=True, exist_ok=True)\n"
+                "    (Path(dest) / 'lef' / 'std.lef').write_text('VERSION 5.8 ;\\nEND LIBRARY\\n')\n"
+            )
+            old_repo = os.environ.pop("SILIS_PDK_CONFIG_REPO", None)
+            try:
+                res = ag.install("mock_synced_pdk", set_default=True)
+                self.assertEqual(res["active_version"], "v1")
+                self.assertTrue(Path(res["versions"]["v1"]["root"], "lef", "std.lef").is_file())
+            finally:
+                if old_repo is not None:
+                    os.environ["SILIS_PDK_CONFIG_REPO"] = old_repo
+
 
 if __name__ == "__main__":
     unittest.main()

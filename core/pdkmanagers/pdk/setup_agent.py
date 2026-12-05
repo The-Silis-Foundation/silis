@@ -130,18 +130,39 @@ class PDKSetupAgent:
         return json.loads(cpath.read_text())
 
     def install(self, pdk_id: str, version: Optional[str] = None, set_default: bool = False) -> Dict[str, Any]:
-        """Install a PDK using its contracted fetch.py from silis-pdk-configs."""
+        """Install a PDK using its contracted fetch.py from SILIS_PDK_CONFIG_REPO, synced ssa_dir, or legacy ~/pdk-configs."""
         import importlib.util
-        import tempfile
-        cfg = self._load_pdk_config(pdk_id)
+        env_repo = os.environ.get("SILIS_PDK_CONFIG_REPO", "").strip()
+        cand_dirs: List[Path] = []
+        if env_repo:
+            cand_dirs.append(Path(env_repo) / "pdks" / pdk_id)
+            if pdk_id.lower() != pdk_id:
+                cand_dirs.append(Path(env_repo) / "pdks" / pdk_id.lower())
+        cand_dirs.append(self.ssa_dir / "pdks" / pdk_id)
+        if pdk_id.lower() != pdk_id:
+            cand_dirs.append(self.ssa_dir / "pdks" / pdk_id.lower())
+        cand_dirs.append(self.home / "pdk-configs" / "pdks" / pdk_id)
+        if pdk_id.lower() != pdk_id:
+            cand_dirs.append(self.home / "pdk-configs" / "pdks" / pdk_id.lower())
+
+        fetch_py: Optional[Path] = None
+        checked_paths: List[str] = []
+        for cdir in cand_dirs:
+            fp_cand = cdir / "fetch.py"
+            checked_paths.append(str(fp_cand))
+            if fp_cand.is_file():
+                fetch_py = fp_cand
+                break
+        if fetch_py is None:
+            raise FileNotFoundError(
+                f"Missing fetch.py for {pdk_id}. Checked: {', '.join(checked_paths)}. "
+                f"Run 'silis pdk sync' first."
+            )
+
+        cfg_cand = fetch_py.parent / "config.json"
+        cfg = json.loads(cfg_cand.read_text()) if cfg_cand.is_file() else self._load_pdk_config(pdk_id)
         ver_name = version or cfg.get("default_version", "")
         ver_dict = cfg.get("versions", {}).get(ver_name, {})
-        repo = Path(os.environ.get("SILIS_PDK_CONFIG_REPO", "") or (self.home / "pdk-configs"))
-        fetch_py = repo / "pdks" / pdk_id.lower() / "fetch.py"
-        if not fetch_py.is_file():
-            fetch_py = repo / "pdks" / pdk_id / "fetch.py"
-        if not fetch_py.is_file():
-            raise FileNotFoundError(f"Missing fetch.py for {pdk_id} at {fetch_py}")
         spec = importlib.util.spec_from_file_location(f"silis_fetch_{pdk_id}", str(fetch_py))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
