@@ -211,9 +211,15 @@ class FetchHelpers:
                     promote_src = fam_cands[0]
                 else:
                     promote_src = stage_content
-                for extra_dir in fam_cands:
-                    if extra_dir != promote_src:
-                        shutil.copytree(extra_dir, promote_src, dirs_exist_ok=True)
+                other_cands = [d for d in fam_cands if d != promote_src]
+                if other_cands:
+                    merged_dir = stage_content.parent / "merged"
+                    merged_dir.mkdir(parents=True, exist_ok=True)
+                    for extra_dir in other_cands:
+                        shutil.copytree(extra_dir, merged_dir, dirs_exist_ok=True)
+                    # Copy target variant last so sibling trees (e.g. gf180mcuC) cannot overwrite variant-specific files.
+                    shutil.copytree(promote_src, merged_dir, dirs_exist_ok=True)
+                    promote_src = merged_dir
 
             self._atomic_promote(promote_src, dest_dir)
             return {"status": "ok", "method": "volare", "dest": str(dest_dir), "commit": commit}

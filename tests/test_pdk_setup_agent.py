@@ -326,6 +326,48 @@ class TestPDKSetupAgent(unittest.TestCase):
                     )
             self.assertFalse(dest_bad.exists())
 
+    def test_15_volare_sibling_merge_prefers_target_variant_last(self):
+        import hashlib
+        from unittest import mock
+        from pdkmanagers.pdk.setup_agent import FetchHelpers
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            root = Path(tmpd)
+            c_pr = root / "src_c" / "gf180mcuC" / "libs.ref" / "gf180mcu_fd_pr" / "lef"
+            c_pr.mkdir(parents=True, exist_ok=True)
+            (c_pr / "pr.lef").write_text("PR_FROM_C\n")
+            c_tech = root / "src_c" / "gf180mcuC" / "libs.tech" / "openlane"
+            c_tech.mkdir(parents=True, exist_ok=True)
+            (c_tech / "config.tcl").write_text("FROM_C\n")
+
+            d_tech = root / "src_d" / "gf180mcuD" / "libs.tech" / "openlane"
+            d_tech.mkdir(parents=True, exist_ok=True)
+            (d_tech / "config.tcl").write_text("FROM_D\n")
+
+            arc_c = root / "gf180mcu_fd_pr.tar.zst"
+            arc_d = root / "gf180mcu_d.tar.zst"
+            subprocess.run(["tar", "--zstd", "-cf", str(arc_c), "-C", str(root / "src_c"), "gf180mcuC"], check=True)
+            subprocess.run(["tar", "--zstd", "-cf", str(arc_d), "-C", str(root / "src_d"), "gf180mcuD"], check=True)
+
+            fh = FetchHelpers(pdk_id="gf180mcuD")
+            dest = root / "dest_merged"
+            with mock.patch.object(FetchHelpers, "_find_volare_cmd", return_value=None):
+                res = fh.run_volare(
+                    dest,
+                    {
+                        "family": "gf180mcu",
+                        "variant": "gf180mcuD",
+                        "commit": "c6d73a35f524070e85faff4a6a9eef49553ebc2b",
+                        "archives": [
+                            {"url": arc_c.as_uri(), "sha256": hashlib.sha256(arc_c.read_bytes()).hexdigest()},
+                            {"url": arc_d.as_uri(), "sha256": hashlib.sha256(arc_d.read_bytes()).hexdigest()},
+                        ],
+                    },
+                )
+            self.assertEqual(res["status"], "ok")
+            self.assertTrue((dest / "libs.ref" / "gf180mcu_fd_pr" / "lef" / "pr.lef").is_file())
+            self.assertEqual((dest / "libs.tech" / "openlane" / "config.tcl").read_text().strip(), "FROM_D")
+
 
 if __name__ == "__main__":
     unittest.main()
