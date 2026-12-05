@@ -97,6 +97,8 @@ class Test4SurfaceParity(unittest.TestCase):
                     tcl_gui = fp.generate_floorplan_tcl(apply=False)
 
                     pipe_sdk = Pipeline(proj)
+                    if not SSAForge.has_capability("padring", pdk):
+                        pipe_sdk.spec_iopins(mode="block")
                     pipe_sdk.spec_pdn()
                     tcl_sdk = pipe_sdk.render_fps_tcl()
 
@@ -104,6 +106,8 @@ class Test4SurfaceParity(unittest.TestCase):
                     reg = SilisMCPContext()
                     reg._project = proj
                     reg._pipeline = Pipeline(proj)
+                    if not SSAForge.has_capability("padring", pdk):
+                        reg._pipeline.spec_iopins(mode="block")
                     res_pdn = reg._t_pdn_configure({})
                     self.assertTrue(res_pdn.get("ok"))
                     tcl_mcp = reg._pipeline.render_fps_tcl()

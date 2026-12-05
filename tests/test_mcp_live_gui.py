@@ -701,10 +701,18 @@ class TestSilisMCPLiveGUI(unittest.TestCase):
         app = QApplication.instance() or QApplication([])
         proj_dir = os.path.join(self.tmp_root, "multi_macro_proj")
         os.makedirs(os.path.join(proj_dir, "rtl"), exist_ok=True)
+        with open(os.path.join(proj_dir, "silis.silisproj"), "w") as f:
+            f.write('{"name": "multi_macro_proj", "top_module": "top", "pdk": "sky130A"}\n')
         rtl_p = os.path.join(proj_dir, "rtl", "top.v")
         with open(rtl_p, "w") as f:
             f.write("module top(input clk);\n  sram_64x32_1rw1r u_ram0 (.clk0(clk));\n  sram_64x32_1rw1r u_ram1 (.clk0(clk));\nendmodule\n")
-        fp = InteractiveFloorplannerWidget()
+        fp = InteractiveFloorplannerWidget(
+            project_config={
+                "project_file": os.path.join(proj_dir, "silis.silisproj"),
+                "pdk": "sky130A",
+                "top_module": "top",
+            }
+        )
         fp._get_project_context = lambda: (proj_dir, "top")
         fp.sp_die_w.setValue(800.0); fp.sp_die_h.setValue(800.0)
         fp.init_floorplan()

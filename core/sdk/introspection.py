@@ -429,11 +429,20 @@ except Exception:
                     macro_body_area += mw * mh
                     macro_halo_area += (mw + 2.0 * halo_um) * (mh + 2.0 * halo_um) - (mw * mh)
 
+        from pdkmanagers.pdk.manager import SSAForge
+        _pdk_n = getattr(self.project, "pdk", None)
+        _site_cfg = SSAForge.get_site_config(_pdk_n)
+        _sw_cfg = SSAForge.get_power_switch_config(_pdk_n)
+        _sw_master = _sw_cfg["master"] if _sw_cfg else ""
+        _sw_area = float(_sw_cfg["width_um"]) * float(_sw_cfg["height_um"]) if _sw_cfg else (float(_site_cfg["width"]) * 10.0 * float(_site_cfg["height"]) * 2.0)
+        _site_w = float(_site_cfg["width"])
+        _row_h = float(_site_cfg["height"])
+
         switch_overhead = 0.0
         if fp and getattr(fp, "extra_components", None):
             for cname, comp in fp.extra_components.items():
-                if "psw" in cname or "pwr_sw" in cname or "POWER_SWITCH" in comp.get("master", ""):
-                    switch_overhead += 24.84 * 5.44  # double-height switch keepout footprint
+                if "psw" in cname or "pwr_sw" in cname or (_sw_master and _sw_master in comp.get("master", "")):
+                    switch_overhead += _sw_area
 
         avail_row_area = max(0.0, core_total - macro_body_area - macro_halo_area - switch_overhead)
         eff_std_util = round(std_cell_area / avail_row_area, 4) if avail_row_area > 0.0 else (999.0 if std_cell_area > 0 else 0.0)
@@ -442,8 +451,8 @@ except Exception:
         req_row_area = (std_cell_area / target_std_util) if std_cell_area > 0 else 0.0
         rec_core_area = max(1000.0, macro_body_area + macro_halo_area + switch_overhead + req_row_area)
         rec_side = math.sqrt(rec_core_area)
-        rec_cw = self._snap(math.ceil(rec_side / 0.460) * 0.460)
-        rec_ch = self._snap(math.ceil(rec_side / 2.720) * 2.720)
+        rec_cw = self._snap(math.ceil(rec_side / _site_w) * _site_w)
+        rec_ch = self._snap(math.ceil(rec_side / _row_h) * _row_h)
 
         regime = "unallocated"
         if core_total > 0.0:
@@ -518,12 +527,16 @@ except Exception:
                 if elem_area > eff_fence:
                     legal = False
 
+            from pdkmanagers.pdk.manager import SSAForge
+            _sc_d = SSAForge.get_site_config(getattr(self.project, "pdk", None))
+            _sw_d = float(_sc_d["width"])
+            _rh_d = float(_sc_d["height"])
             req_area = (elem_area / target_density) + sw_area
             side = math.sqrt(max(100.0, req_area))
-            sug_w = self._snap(math.ceil(side / 0.460) * 0.460)
-            sug_h = self._snap(math.ceil(side / 2.720) * 2.720)
+            sug_w = self._snap(math.ceil(side / _sw_d) * _sw_d)
+            sug_h = self._snap(math.ceil(side / _rh_d) * _rh_d)
             ox = self._snap(float(f_box[0])) if f_box and len(f_box) == 4 else 50.0
-            oy = self._snap(round(float(f_box[1]) / 2.720) * 2.720) if f_box and len(f_box) == 4 else 54.40
+            oy = self._snap(round(float(f_box[1]) / _rh_d) * _rh_d) if f_box and len(f_box) == 4 else round(20.0 * _rh_d, 3)
 
             out_domains.append({
                 "domain": dom.name,
@@ -583,13 +596,18 @@ except Exception:
         perimeter_um = 0.0
         util = None
 
+        from pdkmanagers.pdk.manager import SSAForge
+        _sc_r = SSAForge.get_site_config(getattr(self.project, "pdk", None))
+        _sw_r = float(_sc_r["width"])
+        _rh_r = float(_sc_r["height"])
+
         if box:
             x1, y1, x2, y2 = box
             w = max(0.0, x2 - x1)
             h = max(0.0, y2 - y1)
             box_area = round(w * h, 3)
             perimeter_um = round(2.0 * (w + h), 3)
-            site_capacity = int(h // 2.720) * int(w // 0.460)
+            site_capacity = int(h // _rh_r) * int(w // _sw_r)
             if fp:
                 for m in fp.get_macros():
                     hx1, hy1, hx2, hy2 = m.get_halo_bbox()
@@ -602,10 +620,10 @@ except Exception:
 
         req_area = max(100.0, (cell_area / max(0.05, target_density)) + macro_overlap_area)
         side = math.sqrt(req_area)
-        sug_w = self._snap(math.ceil(side / 0.460) * 0.460)
-        sug_h = self._snap(math.ceil(side / 2.720) * 2.720)
+        sug_w = self._snap(math.ceil(side / _sw_r) * _sw_r)
+        sug_h = self._snap(math.ceil(side / _rh_r) * _rh_r)
         ox = self._snap(box[0]) if box else 20.0
-        oy = self._snap(round(box[1] / 2.720) * 2.720) if box else 21.76
+        oy = self._snap(round(box[1] / _rh_r) * _rh_r) if box else round(8.0 * _rh_r, 3)
 
         return {
             "name": reg_name or "custom_box",

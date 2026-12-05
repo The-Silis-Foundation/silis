@@ -6,10 +6,12 @@ from pathlib import Path
 
 SILIS_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = SILIS_ROOT.parent
-if str(SILIS_ROOT) not in sys.path:
-    sys.path.insert(0, str(SILIS_ROOT))
+CORE_ROOT = SILIS_ROOT / "core"
+for _p in (str(SILIS_ROOT), str(CORE_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-from core.pdkmanagers.pdk.manager import (  # noqa: E402
+from pdkmanagers.pdk.manager import (  # noqa: E402
     PDKCapabilityError,
     PDKConfigError,
     SSAForge,
@@ -143,6 +145,95 @@ class TestSSAContract(unittest.TestCase):
         self.assertIsNone(SSAForge.get_padring_config("asap7"))
         self.assertIsNone(SSAForge.get_power_switch_config("gf180mcuD"))
         self.assertIsNone(SSAForge.get_level_shifter_config("gf180mcuD"))
+
+    def _make_pipeline(self, tmp, pdk_name):
+        import json
+        from core.sdk.pipeline import Pipeline
+        from core.sdk.project import Project
+
+        proj_file = os.path.join(tmp, "silis.silisproj")
+        with open(proj_file, "w") as f:
+            json.dump({"name": f"ssa_{pdk_name}", "top_module": "counter8", "pdk": pdk_name}, f)
+        proj = Project(tmp)
+        proj.pdk = pdk_name
+        proj.top_module = "counter8"
+        return proj, Pipeline(proj)
+
+    def test_07_asap7_padring_mode_raises_pdk_capability_error(self):
+        import tempfile
+        orig_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                _, pipe = self._make_pipeline(tmp, "asap7")
+                with self.assertRaises(PDKCapabilityError):
+                    pipe.spec_iopins(mode="chip")
+                with self.assertRaises(PDKCapabilityError):
+                    pipe._build_padring_lines({"mode": "chip"}, 100.0, 100.0)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_08_gf180_and_asap7_power_switches_and_shifters_raise_capability_error(self):
+        import tempfile
+        orig_cwd = os.getcwd()
+        for pdk in ("gf180mcuD", "asap7"):
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    _, pipe = self._make_pipeline(tmp, pdk)
+                    with self.assertRaises(PDKCapabilityError):
+                        pipe.spec_power_switches()
+                    with self.assertRaises(PDKCapabilityError):
+                        pipe.spec_level_shifters()
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_09_gf180_tcl_uses_dynamic_dbu_and_zero_sky130_literals(self):
+        import tempfile
+        orig_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                _, pipe = self._make_pipeline(tmp, "gf180mcuD")
+                pipe.spec_floorplan(die_area=[0.0, 0.0, 1200.0, 1200.0], core_margin=400.0)
+                pipe.spec_iopins(mode="chip")
+                pipe.spec_pdn()
+                tcl = pipe.render_fps_tcl()
+                self.assertIn("$_dbu", tcl)
+                for forbidden in ("/ 1000.0", "/ 2000.0", "2.72", "5.44", "0.46", "unithd", "POWER_SWITCH"):
+                    self.assertNotIn(forbidden, tcl)
+        finally:
+            os.chdir(orig_cwd)
+
+    def test_10_sky130_padring_and_switch_tcl_preserve_exact_contracts(self):
+        import tempfile
+        orig_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                _, pipe = self._make_pipeline(tmp, "sky130A")
+                pipe.spec_floorplan(die_area=[0.0, 0.0, 1000.0, 1000.0], core_margin=240.0)
+                pipe.spec_iopins(mode="chip")
+                pipe.spec_power_switches()
+                pipe.spec_pdn()
+                tcl = pipe.render_fps_tcl()
+                self.assertIn("make_fake_io_site -name IO_SITE -width 1 -height 200", tcl)
+                self.assertIn("make_fake_io_site -name IO_CSITE -width 200 -height 204", tcl)
+                self.assertIn("$_dbu", tcl)
+
+                resolved = {
+                    "pdk_name": "sky130A",
+                    "active_pds": [{
+                        "name": "PD_DISP",
+                        "box": [250.0, 250.0, 750.0, 750.0],
+                        "enable_physical_switch": True,
+                        "primary_power_net": "VDD_PD_DISP",
+                        "sleep_en": "sleep_disp",
+                    }],
+                    "psw_spec": {"cell_master": "POWER_SWITCH", "columns": 2, "pitch_um": 40.0, "domains": ["PD_DISP"]},
+                }
+                sw_tcl = "\n".join(pipe._build_power_switch_tcl(resolved))
+                self.assertIn('findMaster "POWER_SWITCH"', sw_tcl)
+                self.assertIn('findSite "unithddbl"', sw_tcl)
+                self.assertIn("$_dbu", sw_tcl)
+        finally:
+            os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

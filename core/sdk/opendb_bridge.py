@@ -108,12 +108,16 @@ else:
 try:
     odb.read_lef(db, tlef)
     lib = odb.read_lef(db, sc_lef)
-    # create default fake IO sites so custom pad rows don't abort reader
+    # create default fake IO sites from SSAForge so custom pad rows don't abort reader
     try:
-        s1 = odb.dbSite_create(lib, "IO_SITE")
-        s1.setWidth(1000); s1.setHeight(200000)
-        s2 = odb.dbSite_create(lib, "IO_CSITE")
-        s2.setWidth(200000); s2.setHeight(204000)
+        from pdkmanagers.pdk.manager import SSAForge as _SsaF
+        _pad_cfg = _SsaF.get_padring_config(getattr(proj, "pdk", None))
+        _dbu_f = int(_SsaF.get_grid_config(getattr(proj, "pdk", None))["dbu_per_micron"])
+        if _pad_cfg:
+            s1 = odb.dbSite_create(lib, _pad_cfg["site_name"])
+            s1.setWidth(int(round(float(_pad_cfg["site_w"]) * _dbu_f))); s1.setHeight(int(round(float(_pad_cfg["site_h"]) * _dbu_f)))
+            s2 = odb.dbSite_create(lib, _pad_cfg["corner_site_name"])
+            s2.setWidth(int(round(float(_pad_cfg["corner_w"]) * _dbu_f))); s2.setHeight(int(round(float(_pad_cfg["corner_h"]) * _dbu_f)))
     except Exception:
         pass
 except Exception as e:
@@ -428,10 +432,14 @@ sc_lef = {repr(sc_lef)}
 odb.read_lef(db, tlef)
 lib = odb.read_lef(db, sc_lef)
 try:
-    s1 = odb.dbSite_create(lib, "IO_SITE")
-    s1.setWidth(1000); s1.setHeight(200000)
-    s2 = odb.dbSite_create(lib, "IO_CSITE")
-    s2.setWidth(200000); s2.setHeight(204000)
+    from pdkmanagers.pdk.manager import SSAForge as _SsaF
+    _pad_cfg = _SsaF.get_padring_config({repr(pdk_name)})
+    _dbu_f = int(_SsaF.get_grid_config({repr(pdk_name)})["dbu_per_micron"])
+    if _pad_cfg:
+        s1 = odb.dbSite_create(lib, _pad_cfg["site_name"])
+        s1.setWidth(int(round(float(_pad_cfg["site_w"]) * _dbu_f))); s1.setHeight(int(round(float(_pad_cfg["site_h"]) * _dbu_f)))
+        s2 = odb.dbSite_create(lib, _pad_cfg["corner_site_name"])
+        s2.setWidth(int(round(float(_pad_cfg["corner_w"]) * _dbu_f))); s2.setHeight(int(round(float(_pad_cfg["corner_h"]) * _dbu_f)))
 except Exception:
     pass
 

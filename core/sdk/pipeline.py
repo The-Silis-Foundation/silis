@@ -656,8 +656,15 @@ class Pipeline:
         if step_name.lower() in ["fps", "iopins"] and iopins_mode in (
             "chip", "ring", "io_ring", "padring", "pad_ring", "pads", "padded", "full_chip"
         ):
-            has_corner = ("corner_pad" in content) or ("fd_io__cor" in content)
-            has_iopad = ("gpiov2_pad" in content) or ("fd_io__in" in content) or ("fd_io__vccd" in content) or ("fd_io__dvdd" in content)
+            pad_cfg = SSAForge.get_padring_config(getattr(self.project, "pdk", None)) or {}
+            masters_cfg = pad_cfg.get("masters") or {}
+            corner_m = masters_cfg.get("corner", "")
+            io_masters = [
+                v for k, v in masters_cfg.items()
+                if (k.startswith("sig_") or k.startswith("pwr_") or k.startswith("gnd_")) and isinstance(v, str) and v
+            ]
+            has_corner = bool(corner_m and corner_m in content)
+            has_iopad = any(m in content for m in io_masters)
             if not (has_corner and has_iopad):
                 raise DRCViolationError(
                     step_name,
@@ -878,6 +885,8 @@ class Pipeline:
         """
         Declaratively specifies IO pad ring or peripheral pin placement.
         """
+        if self._normalize_iopins_mode(mode) == "chip":
+            SSAForge.require_capability("padring", getattr(self.project, "pdk", None))
         if not hasattr(self, "_spec_fps"):
             self._spec_fps = {}
 
@@ -1069,24 +1078,31 @@ class Pipeline:
 
     def spec_power_switches(
         self,
-        cell_master: str = "POWER_SWITCH",
+        cell_master: Optional[str] = None,
         columns: int = 4,
         pitch_um: float = 40.0,
         domains: Optional[List[str]] = None,
         adaptive_placement: bool = False,
         shrink_wrap: bool = True,
-        tile_size_um: Tuple[float, float] = (24.840, 21.760),
+        tile_size_um: Optional[Tuple[float, float]] = None,
     ) -> "Pipeline":
         """
         Declaratively specifies physical power switch column synthesis in gated domains.
-        - cell_master: Header switch cell macro.
+        - cell_master: Header switch cell macro (resolved from SSAForge when None).
         - columns: Number of vertical header switch columns.
         - pitch_um: Horizontal column pitch.
         - domains: Target gated power domain names.
         - adaptive_placement: When True, enables coarse-placement guided logic shrink-wrapping.
         - shrink_wrap: When True, uses site-aligned 2D rectilinear tile occupancy bins + 1-hop dilation.
-        - tile_size_um: (W_tile, H_tile) aligned to site pitch (24.840 um = 54 sites x 0.460 um, 21.760 um = 8 rows x 2.720 um).
+        - tile_size_um: (W_tile, H_tile) aligned to site pitch (resolved from SSAForge site_config when None).
         """
+        pdk_name = getattr(self.project, "pdk", None)
+        sw_cfg = SSAForge.require_capability("power_switches", pdk_name)
+        if not cell_master:
+            cell_master = sw_cfg["master"]
+        if tile_size_um is None:
+            site_cfg = SSAForge.get_site_config(pdk_name)
+            tile_size_um = (round(54.0 * float(site_cfg["width"]), 3), round(8.0 * float(site_cfg["height"]), 3))
         if not hasattr(self, "_spec_fps"):
             self._spec_fps = {}
 
@@ -1109,6 +1125,7 @@ class Pipeline:
         """
         Declaratively specifies level shifter cell synthesis on domain boundary cuts.
         """
+        SSAForge.require_capability("level_shifters", getattr(self.project, "pdk", None))
         if not hasattr(self, "_spec_fps"):
             self._spec_fps = {}
 
@@ -1217,6 +1234,7 @@ class Pipeline:
                     ls_rules.append({"source": d["name"], "sink": "PD_TOP"})
 
         return {
+            "pdk_name": getattr(self.project, "pdk", None),
             "regions": regions,
             "active_pds": active_pds,
             "psw_spec": psw_spec,
@@ -1244,29 +1262,54 @@ class Pipeline:
                 return json.load(f)
         return self._resolve_power_and_shifter_config()
 
-    def _build_sky130_padring_lines(
+    def _build_padring_lines(
         self,
         io_spec: Dict[str, Any],
         die_w: float,
         die_h: float,
         include_io_lefs: bool = False,
     ) -> List[str]:
-        """Unified zero-collision Sky130 IO pad ring generator shared by run_fps() and iopins()."""
+        """Unified zero-collision IO pad ring generator driven 100% by SSAForge."""
         edge_assignments = io_spec.get("edge_assignments")
         upf_aware = io_spec.get("upf_aware", True)
         pin_target = io_spec.get("pin_target", "pad_inner")
         pdk_name = getattr(self.project, "pdk", None)
-        io_cfg = SSAForge.get_io_pad_config(pdk_name)
+        pad_cfg = SSAForge.require_capability("padring", pdk_name)
+        grid_cfg = SSAForge.get_grid_config(pdk_name)
         ic_cfg = SSAForge.get_interconnect(pdk_name)
-        _io_corner = io_cfg.get("corner", "")
-        _io_gpio = io_cfg.get("gpio", "")
-        _io_vdd_c = io_cfg.get("vdd_core", "")
-        _io_vss_c = io_cfg.get("vss_core", "")
-        _io_vdd_i = io_cfg.get("vdd_io", "")
-        _io_vss_i = io_cfg.get("vss_io", "")
-        _io_fills = " ".join(io_cfg.get("fillers", []))
-        _pad_pin_h = ic_cfg.get("pad_pin_hor_layer", "M2")
-        _pad_pin_v = ic_cfg.get("pad_pin_ver_layer", "M3")
+
+        _site_name = pad_cfg["site_name"]
+        _site_w = float(pad_cfg["site_w"])
+        _site_h = float(pad_cfg["site_h"])
+        _csite_name = pad_cfg["corner_site_name"]
+        _corner_w = float(pad_cfg["corner_w"])
+        _corner_h = float(pad_cfg["corner_h"])
+        _corner_off = float(pad_cfg["corner_offset"])
+        _pad_w = float(pad_cfg["pad_width"])
+        _pad_pitch = float(pad_cfg["pad_pitch"])
+        _mfg_grid = float(grid_cfg["manufacturing_grid_um"])
+        _pin_ctr_off = float(pad_cfg["pin_center_offset"])
+        _pin_in_off = float(pad_cfg["pin_inner_offset"])
+        _dual_thresh = float(pad_cfg["edge_dual_pwr_threshold"])
+        _rots = pad_cfg["rotations"]
+        _rot_h = _rots["horizontal"]
+        _rot_v = _rots["vertical"]
+        _rot_c = _rots["corner"]
+        _masters = pad_cfg["masters"]
+        _io_corner = _masters["corner"]
+        _io_gpio = _masters.get("sig_bi") or _masters["sig_in"]
+        _io_vdd_c = _masters["pwr_core"]
+        _io_vss_c = _masters["gnd_core"]
+        _io_vdd_i = _masters["pwr_io"]
+        _io_vss_i = _masters["gnd_io"]
+        _io_fills = " ".join(_masters.get("fillers", []))
+        _pins_cfg = pad_cfg["pins"]
+        _sig_in_pin = _pins_cfg["sig_in_pin"]
+        _sig_out_pin = _pins_cfg["sig_out_pin"]
+        _pad_pin_h = ic_cfg.get("pad_pin_hor_layer") or ic_cfg["pin_hor_layer"]
+        _pad_pin_v = ic_cfg.get("pad_pin_ver_layer") or ic_cfg["pin_ver_layer"]
+        _min_sig_step = max(1.0, _pad_w - 1.0)
+        _sig_end_pad = _pad_w - 2.0 if _pad_w > 2.0 else _pad_w
         lines = [
             "# === FULL-CHIP I/O PAD RING GENERATION ===",
             self._make_tracks_cmd(),
@@ -1293,21 +1336,18 @@ class Pipeline:
         lines.extend([
             "set _db [::ord::get_db]",
             "set _has_site 0",
-            'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_SITE"] != "NULL"} { set _has_site 1; break } }',
-            'if {!$_has_site} { make_fake_io_site -name IO_SITE -width 1 -height 200 }',
+            f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_site_name}"] != "NULL"}} {{ set _has_site 1; break }} }}',
+            f'if {{!$_has_site}} {{ make_fake_io_site -name {_site_name} -width {_site_w:g} -height {_site_h:g} }}',
             "set _has_csite 0",
-            'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_CSITE"] != "NULL"} { set _has_csite 1; break } }',
-            'if {!$_has_csite} { make_fake_io_site -name IO_CSITE -width 200 -height 204 }',
-            "make_io_sites -horizontal_site IO_SITE -vertical_site IO_SITE -corner_site IO_CSITE -offset 0 -rotation_horizontal R180 -rotation_vertical R180 -rotation_corner R180",
+            f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_csite_name}"] != "NULL"}} {{ set _has_csite 1; break }} }}',
+            f'if {{!$_has_csite}} {{ make_fake_io_site -name {_csite_name} -width {_corner_w:g} -height {_corner_h:g} }}',
+            f"make_io_sites -horizontal_site {_site_name} -vertical_site {_site_name} -corner_site {_csite_name} -offset 0 -rotation_horizontal {_rot_h} -rotation_vertical {_rot_v} -rotation_corner {_rot_c}",
             f"place_corners {_io_corner}",
             "",
         ])
 
-        # Determine supply pad allocation per edge so pads never overlap corners or signal pads
-        # Supply pad width = 75 um; step = 82 um; corner keepout = 210 um each end.
-        # Full ring (vccd, vssd, vddio, vssio) needs 4*82 = 328 um; use on edges >= 1200 um, else 2/edge alternating.
         supply_pairs = io_spec.get("supply_pairs_per_edge")
-        sp_cond = "0" if supply_pairs == 0 else ("1" if supply_pairs == 1 else ("2" if supply_pairs == 2 else "($_elen >= 1200.0 ? 2 : 1)"))
+        sp_cond = "0" if supply_pairs == 0 else ("1" if supply_pairs == 1 else ("2" if supply_pairs == 2 else f"($_elen >= {_dual_thresh:.1f} ? 2 : 1)"))
         lines.extend([
             "set _block [ord::get_db_block]",
             "set _dbu [[::ord::get_db_tech] getDbUnitsPerMicron]",
@@ -1323,22 +1363,22 @@ class Pipeline:
             "array set _sig_end {}",
             "foreach _row {IO_NORTH IO_SOUTH IO_WEST IO_EAST} {",
             '    set _elen [expr {($_row eq "IO_NORTH" || $_row eq "IO_SOUTH") ? $_die_w : $_die_h}]',
-            "    set _cur 216.0",
+            f"    set _cur {_corner_off:.3f}",
             f"    set _sp_mode [expr {{{sp_cond}}}]",
             "    if {$_sp_mode == 2} {",
-            f"        place_pad -master {_io_vdd_c}  -row $_row -location $_cur pad_vccd_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
-            f"        place_pad -master {_io_vss_c}  -row $_row -location $_cur pad_vssd_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
-            f"        place_pad -master {_io_vdd_i} -row $_row -location $_cur pad_vddio_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
-            f"        place_pad -master {_io_vss_i} -row $_row -location $_cur pad_vssio_${{_row}}; set _cur [expr {{$_cur + 84.0}}]",
+            f"        place_pad -master {_io_vdd_c}  -row $_row -location $_cur pad_vccd_${{_row}}; set _cur [expr {{$_cur + {_pad_w:.3f}}}]",
+            f"        place_pad -master {_io_vss_c}  -row $_row -location $_cur pad_vssd_${{_row}}; set _cur [expr {{$_cur + {_pad_w:.3f}}}]",
+            f"        place_pad -master {_io_vdd_i} -row $_row -location $_cur pad_vddio_${{_row}}; set _cur [expr {{$_cur + {_pad_w:.3f}}}]",
+            f"        place_pad -master {_io_vss_i} -row $_row -location $_cur pad_vssio_${{_row}}; set _cur [expr {{$_cur + {_pad_pitch:.3f}}}]",
             '    } elseif {$_sp_mode == 1 && ($_row eq "IO_NORTH" || $_row eq "IO_SOUTH")} {',
-            f"        place_pad -master {_io_vdd_c}  -row $_row -location $_cur pad_vccd_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
-            f"        place_pad -master {_io_vss_c}  -row $_row -location $_cur pad_vssd_${{_row}}; set _cur [expr {{$_cur + 84.0}}]",
+            f"        place_pad -master {_io_vdd_c}  -row $_row -location $_cur pad_vccd_${{_row}}; set _cur [expr {{$_cur + {_pad_w:.3f}}}]",
+            f"        place_pad -master {_io_vss_c}  -row $_row -location $_cur pad_vssd_${{_row}}; set _cur [expr {{$_cur + {_pad_pitch:.3f}}}]",
             "    } elseif {$_sp_mode == 1} {",
-            f"        place_pad -master {_io_vdd_i} -row $_row -location $_cur pad_vddio_${{_row}}; set _cur [expr {{$_cur + 82.0}}]",
-            f"        place_pad -master {_io_vss_i} -row $_row -location $_cur pad_vssio_${{_row}}; set _cur [expr {{$_cur + 84.0}}]",
+            f"        place_pad -master {_io_vdd_i} -row $_row -location $_cur pad_vddio_${{_row}}; set _cur [expr {{$_cur + {_pad_w:.3f}}}]",
+            f"        place_pad -master {_io_vss_i} -row $_row -location $_cur pad_vssio_${{_row}}; set _cur [expr {{$_cur + {_pad_pitch:.3f}}}]",
             "    }",
             "    set _sig_start($_row) $_cur",
-            "    set _sig_end($_row) [expr {$_elen - 216.0 - 80.0}]",
+            f"    set _sig_end($_row) [expr {{$_elen - {_corner_off:.3f} - {_sig_end_pad:.3f}}}]",
             "}",
             "",
         ])
@@ -1365,9 +1405,9 @@ class Pipeline:
                     lines.extend([
                         f"# Dedicated UPF Island Supply Pads for {d_name} ({closest_edge} edge)",
                         f"place_pad -master {_io_vdd_c} -row {row_name} -location $_sig_start({row_name}) pad_vdd_{d_clean}",
-                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 82.0}}]",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + {_pad_w:.3f}}}]",
                         f"place_pad -master {_io_vss_c} -row {row_name} -location $_sig_start({row_name}) pad_vss_{d_clean}",
-                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 84.0}}]",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + {_pad_pitch:.3f}}}]",
                     ])
             else:
                 domains = self.project.get_power_domains()
@@ -1387,9 +1427,9 @@ class Pipeline:
                     lines.extend([
                         f"# Dedicated UPF Island Supply Pads for {d.name} ({closest_edge} edge)",
                         f"place_pad -master {_io_vdd_c} -row {row_name} -location $_sig_start({row_name}) pad_vdd_{d_clean}",
-                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 82.0}}]",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + {_pad_w:.3f}}}]",
                         f"place_pad -master {_io_vss_c} -row {row_name} -location $_sig_start({row_name}) pad_vss_{d_clean}",
-                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + 84.0}}]",
+                        f"set _sig_start({row_name}) [expr {{$_sig_start({row_name}) + {_pad_pitch:.3f}}}]",
                     ])
 
         lines.extend([
@@ -1407,28 +1447,27 @@ class Pipeline:
             "    set _bname [$_bterm getName]",
             '    set _safe_name [regsub -all {[^A-Za-z0-9_]} $_bname "_"]',
             '    set _pad_inst "pad_${_safe_name}"',
-            "    set _loc [expr {round($_loc / 0.005) * 0.005}]",
+            f"    set _loc [expr {{round($_loc / {_mfg_grid:g}) * {_mfg_grid:g}}}]",
             f"    place_pad -master {_io_gpio} -row $_row -location $_loc $_pad_inst",
             "    set _pnet [$_bterm getNet]",
             "    set _dir [$_bterm getIoType]",
-            "    set _pc [expr {round(($_loc + 40.0) / 0.005) * 0.005}]",
+            f"    set _pc [expr {{round(($_loc + {_pin_ctr_off:.3f}) / {_mfg_grid:g}) * {_mfg_grid:g}}}]",
             '    if {$_row eq "IO_SOUTH"} {',
-            '        set _py [expr {$_pin_target eq "core_boundary" ? $_core_y1 : 210.0}]',
+            f'        set _py [expr {{$_pin_target eq "core_boundary" ? $_core_y1 : {_pin_in_off:.3f}}}]',
             f'        place_pin -pin_name "$_bname" -layer {_pad_pin_h} -location "$_pc $_py"',
             '    } elseif {$_row eq "IO_NORTH"} {',
-            '        set _py [expr {$_pin_target eq "core_boundary" ? $_core_y2 : ($_die_h - 210.0)}]',
+            f'        set _py [expr {{$_pin_target eq "core_boundary" ? $_core_y2 : ($_die_h - {_pin_in_off:.3f})}}]',
             f'        place_pin -pin_name "$_bname" -layer {_pad_pin_h} -location "$_pc $_py"',
             '    } elseif {$_row eq "IO_WEST"} {',
-            '        set _px [expr {$_pin_target eq "core_boundary" ? $_core_x1 : 210.0}]',
+            f'        set _px [expr {{$_pin_target eq "core_boundary" ? $_core_x1 : {_pin_in_off:.3f}}}]',
             f'        place_pin -pin_name "$_bname" -layer {_pad_pin_v} -location "$_px $_pc"',
             "    } else {",
-            '        set _px [expr {$_pin_target eq "core_boundary" ? $_core_x2 : ($_die_w - 210.0)}]',
+            f'        set _px [expr {{$_pin_target eq "core_boundary" ? $_core_x2 : ($_die_w - {_pin_in_off:.3f})}}]',
             f'        place_pin -pin_name "$_bname" -layer {_pad_pin_v} -location "$_px $_pc"',
             "    }",
             "    set _pad_obj [$_block findInst $_pad_inst]",
             '    if {$_pad_obj ne "NULL" && $_pnet ne "NULL"} {',
-            '        # Connect internal core pin IN/OUT only (PAD is external package bondpad; routing to it causes DRT-0073)',
-            '        set _sig_pin [expr {$_dir eq "OUTPUT" ? "OUT" : "IN"}]',
+            f'        set _sig_pin [expr {{$_dir eq "OUTPUT" ? "{_sig_out_pin}" : "{_sig_in_pin}"}}]',
             '        set _iterm_sig [$_pad_obj findITerm $_sig_pin]',
             '        if {$_iterm_sig ne "NULL" && [$_iterm_sig getNet] eq "NULL"} { $_iterm_sig connect $_pnet }',
             "    }",
@@ -1461,7 +1500,7 @@ class Pipeline:
                     "if {$_nm > 0} {",
                     f"    set _s0 $_sig_start({row_name}); set _s1 $_sig_end({row_name})",
                     "    set _span [expr {$_s1 - $_s0}]",
-                    "    if {$_nm > 1 && ($_span / double($_nm - 1)) < 81.0} {",
+                    f"    if {{$_nm > 1 && ($_span / double($_nm - 1)) < {_min_sig_step:.3f}}} {{",
                     f'        return -code error "SILIS_PADRING_OVERFLOW: Edge {row_name} span ($_span um) cannot fit $_nm pads without overlap."',
                     "    }",
                     "    set _step [expr {$_nm > 1 ? ($_span / double($_nm - 1)) : 0.0}]",
@@ -1482,7 +1521,7 @@ class Pipeline:
                 "set _tot_cap 0",
                 "foreach _r {IO_SOUTH IO_EAST IO_NORTH IO_WEST} {",
                 "    set _sp [expr {$_sig_end($_r) - $_sig_start($_r)}]",
-                "    set _c [expr {$_sp >= 0 ? int(floor($_sp / 82.0)) + 1 : 0}]",
+                f"    set _c [expr {{$_sp >= 0 ? int(floor($_sp / {_pad_w:.3f})) + 1 : 0}}]",
                 "    set _cap($_r) $_c",
                 "    incr _tot_cap $_c",
                 "}",
@@ -1537,16 +1576,22 @@ class Pipeline:
         return lines
 
     @staticmethod
-    def _tcl_site_snap_helpers() -> List[str]:
-        """Site-grid row snapping helpers aligned strictly to actual OpenDB row origins."""
+    def _tcl_site_snap_helpers(pdk_name: Optional[str] = None) -> List[str]:
+        """Site-grid row snapping helpers aligned strictly to actual OpenDB row origins and SSAForge site_config."""
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        _sw = float(site_cfg["width"])
+        _sh = float(site_cfg["height"])
+        _dh = float(site_cfg.get("double_height") or (_sh * 2.0))
         return [
+            "set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
             "proc _silis_get_core_grid {_blk} {",
+            "    set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
             "    set _rows [$_blk getRows]",
             "    set _x0 \"\"; set _y0 \"\"; set _y0_r0 \"\"",
             "    foreach _r $_rows {",
             "        set _o [$_r getOrigin]",
-            "        set _ox [expr {[lindex $_o 0] / 1000.0}]",
-            "        set _oy [expr {[lindex $_o 1] / 1000.0}]",
+            "        set _ox [expr {[lindex $_o 0] / $_dbu}]",
+            "        set _oy [expr {[lindex $_o 1] / $_dbu}]",
             '        if {$_x0 eq "" || $_ox < $_x0} { set _x0 $_ox }',
             '        if {$_y0 eq "" || $_oy < $_y0} { set _y0 $_oy }',
             '        if {[$_r getOrient] eq "R0" && ($_y0_r0 eq "" || $_oy < $_y0_r0)} { set _y0_r0 $_oy }',
@@ -1561,15 +1606,16 @@ class Pipeline:
             "    set _grid [_silis_get_core_grid $_blk]",
             "    set _x0 [lindex $_grid 0]",
             "    set _y_base [expr {$_dbl_row ? [lindex $_grid 2] : [lindex $_grid 1]}]",
-            "    set _rpitch [expr {$_dbl_row ? 5.440 : 2.720}]",
-            "    set _sx [expr {$_x0 + round(($_tx - $_x0) / 0.460) * 0.460}]",
+            f"    set _rpitch [expr {{$_dbl_row ? {_dh:.6g} : {_sh:.6g}}}]",
+            f"    set _sx [expr {{$_x0 + round(($_tx - $_x0) / {_sw:.6g}) * {_sw:.6g}}}]",
             "    set _sy [expr {$_y_base + round(($_ty - $_y_base) / $_rpitch) * $_rpitch}]",
             "    return [list [format \"%.3f\" $_sx] [format \"%.3f\" $_sy]]",
             "}",
             "proc _silis_slot_valid {_blk _x _y _w _h {_req_r0 0}} {",
-            "    set _xd [expr {int(round($_x * 1000.0))}]",
-            "    set _yd [expr {int(round($_y * 1000.0))}]",
-            "    set _xd2 [expr {int(round(($_x + $_w) * 1000.0))}]",
+            "    set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
+            "    set _xd [expr {int(round($_x * $_dbu))}]",
+            "    set _yd [expr {int(round($_y * $_dbu))}]",
+            "    set _xd2 [expr {int(round(($_x + $_w) * $_dbu))}]",
             "    set _has_r 0",
             "    foreach _r [$_blk getRows] {",
             "        set _rb [$_r getBBox]",
@@ -1578,7 +1624,7 @@ class Pipeline:
             "        }",
             "    }",
             "    if {!$_has_r} { return 0 }",
-            "    set _yd2 [expr {int(round(($_y + $_h) * 1000.0))}]",
+            "    set _yd2 [expr {int(round(($_y + $_h) * $_dbu))}]",
             "    foreach _inst [$_blk getInsts] {",
             '        set _iname [$_inst getName]',
             '        set _st [$_inst getPlacementStatus]',
@@ -1597,31 +1643,50 @@ class Pipeline:
 
     @staticmethod
     def _build_power_switch_tcl(resolved: Dict[str, Any], replace_existing: bool = False) -> List[str]:
-        """Builds site-aligned physical POWER_SWITCH placement + full VDDG/VPWR/VGND/SLEEP net wiring."""
+        """Builds site-aligned physical header power switch placement and net wiring from SSAForge."""
         active_pds = resolved.get("active_pds", [])
         psw_spec = resolved.get("psw_spec", {})
         if not active_pds or not psw_spec:
             return []
+        configured_domains = psw_spec.get("domains", [])
+        switched_pds = [
+            spd for spd in active_pds
+            if spd.get("enable_physical_switch") and (spd.get("enable_physical_switch") or spd["name"] in configured_domains)
+        ]
+        if not switched_pds:
+            return []
 
-        sw_cell_master = psw_spec.get("cell_master", "POWER_SWITCH")
+        pdk_name = resolved.get("pdk_name")
+        sw_cfg = SSAForge.require_capability("power_switches", pdk_name)
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        sw_cell_master = psw_spec.get("cell_master") or sw_cfg["master"]
+        sw_site = sw_cfg["site_name"]
+        sw_w = float(sw_cfg["width_um"])
+        sw_h = float(sw_cfg["height_um"])
+        sw_sites = int(sw_cfg["site_count"])
+        sw_pins = sw_cfg["pins"]
+        pin_aon = sw_pins["always_on"]
+        pin_sw = sw_pins["switched"]
+        pin_gnd = sw_pins["ground"]
+        pin_slp = sw_pins["sleep"]
+        _site_w = float(site_cfg["width"])
+        _row_h = float(site_cfg["height"])
+        _step_y = float(site_cfg.get("double_height") or (_row_h * 2.0)) * 2.0
         sw_cols = int(psw_spec.get("columns", 4))
         sw_pitch = float(psw_spec.get("pitch_um", 40.0))
-        configured_domains = psw_spec.get("domains", [])
 
         lines = [
             "set _db [::ord::get_db]",
             "set _blk [::ord::get_db_block]",
+            "set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
+            "set _site_w_dbu [expr {int(round(" + f"{_site_w:.6g}" + " * $_dbu))}]",
             f'set _sw_master [$_db findMaster "{sw_cell_master}"]',
             'set _dbl_site "NULL"',
-            'foreach _lib [$_db getLibs] { set _s [$_lib findSite "unithddbl"]; if {$_s ne "NULL"} { set _dbl_site $_s; break } }',
+            f'foreach _lib [$_db getLibs] {{ set _s [$_lib findSite "{sw_site}"]; if {{$_s ne "NULL"}} {{ set _dbl_site $_s; break }} }}',
         ]
 
-        for spd in active_pds:
-            if not spd.get("enable_physical_switch"):
-                continue
+        for spd in switched_pds:
             spd_name = spd["name"]
-            if not (spd.get("enable_physical_switch") or spd_name in configured_domains):
-                continue
             rx1, ry1, rx2, ry2 = [float(v) for v in spd["box"]]
             is_adaptive = bool(spd.get("adaptive_placement") or psw_spec.get("adaptive_placement"))
             d_pwr = spd.get("primary_power_net") or f"VDD_{spd_name}"
@@ -1662,8 +1727,8 @@ class Pipeline:
                     '        set _st [$_i getPlacementStatus]',
                     '        if {[$_m getType] eq "CORE" && ($_st eq "PLACED" || $_st eq "FIRM") && ![string match "*tap*" [$_m getName]] && ![string match "*lsbuf*" [$_m getName]]} {',
                     "            set _bb [$_i getBBox]",
-                    "            set _cx [expr {([$_bb xMin] + [$_bb xMax]) / 2000.0}]",
-                    "            set _cy [expr {([$_bb yMin] + [$_bb yMax]) / 2000.0}]",
+                    "            set _cx [expr {([$_bb xMin] + [$_bb xMax]) / (2.0 * $_dbu)}]",
+                    "            set _cy [expr {([$_bb yMin] + [$_bb yMax]) / (2.0 * $_dbu)}]",
                     "            if {$_cx >= $_rx1 && $_cx <= $_rx2 && $_cy >= $_ry1 && $_cy <= $_ry2} {",
                     "                set _total_x [expr {$_total_x + $_cx}]",
                     "                incr _cell_cnt",
@@ -1694,23 +1759,23 @@ class Pipeline:
                 "    for {set _c 0} {$_c < $_cols} {incr _c} {",
                 "        set _raw_x [expr {$_start_x + $_c * $_pitch}]",
                 "        if {$_raw_x > [expr {$_rx2 - 5.0}]} { break }",
-                "        for {set _raw_y [expr {$_ry1 + 2.72}]} {$_raw_y < [expr {$_ry2 - 6.0}]} {set _raw_y [expr {$_raw_y + 10.88}]} {",
-                "            set _snapped [_silis_snap_row_xy $_blk $_raw_x $_raw_y 4.600 1]",
+                f"        for {{set _raw_y [expr {{$_ry1 + {_row_h:.6g}}}]}} {{$_raw_y < [expr {{$_ry2 - 6.0}}]}} {{set _raw_y [expr {{$_raw_y + {_step_y:.6g}}}]}} {{",
+                f"            set _snapped [_silis_snap_row_xy $_blk $_raw_x $_raw_y {sw_w:.3f} 1]",
                 "            set _sx [lindex $_snapped 0]; set _sy [lindex $_snapped 1]",
-                "            if {$_sx < $_rx1 || ($_sx + 4.60) > $_rx2 || $_sy < $_ry1 || ($_sy + 5.44) > $_ry2} continue",
+                f"            if {{$_sx < $_rx1 || ($_sx + {sw_w:.3f}) > $_rx2 || $_sy < $_ry1 || ($_sy + {sw_h:.3f}) > $_ry2}} continue",
                 f'            set _sw_name "sw_{spd_name}_c${{_c}}_r${{_sw_idx}}"',
                 '            set _inst [odb::dbInst_create $_blk $_sw_master $_sw_name]',
                 '            if {$_inst ne "NULL"} {',
-                "                set _sx_d [expr {int(round($_sx * 1000))}]",
-                "                set _sy_d [expr {int(round($_sy * 1000))}]",
+                "                set _sx_d [expr {int(round($_sx * $_dbu))}]",
+                "                set _sy_d [expr {int(round($_sy * $_dbu))}]",
                 "                $_inst setOrigin $_sx_d $_sy_d",
                 '                $_inst setOrient "R0"',
                 '                $_inst setPlacementStatus "FIRM"',
-                f'                if {{$_dbl_site ne "NULL"}} {{ odb::dbRow_create $_blk "ROW_SW_{spd_name}_${{_sw_idx}}" $_dbl_site $_sx_d $_sy_d "R0" "HORIZONTAL" 10 460 }}',
-                '                if {$_n_vdd ne "NULL"} { set _it [$_inst findITerm "VDDG"]; if {$_it ne "NULL"} { $_it connect $_n_vdd } }',
-                '                if {$_n_dpwr ne "NULL"} { set _it [$_inst findITerm "VPWR"]; if {$_it ne "NULL"} { $_it connect $_n_dpwr } }',
-                '                if {$_n_vss ne "NULL"} { set _it [$_inst findITerm "VGND"]; if {$_it ne "NULL"} { $_it connect $_n_vss } }',
-                '                if {$_n_slp ne "NULL"} { set _it [$_inst findITerm "SLEEP"]; if {$_it ne "NULL"} { $_it connect $_n_slp } }',
+                f'                if {{$_dbl_site ne "NULL"}} {{ odb::dbRow_create $_blk "ROW_SW_{spd_name}_${{_sw_idx}}" $_dbl_site $_sx_d $_sy_d "R0" "HORIZONTAL" {sw_sites} $_site_w_dbu }}',
+                f'                if {{$_n_vdd ne "NULL"}} {{ set _it [$_inst findITerm "{pin_aon}"]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vdd }} }}',
+                f'                if {{$_n_dpwr ne "NULL"}} {{ set _it [$_inst findITerm "{pin_sw}"]; if {{$_it ne "NULL"}} {{ $_it connect $_n_dpwr }} }}',
+                f'                if {{$_n_vss ne "NULL"}} {{ set _it [$_inst findITerm "{pin_gnd}"]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vss }} }}',
+                f'                if {{$_n_slp ne "NULL"}} {{ set _it [$_inst findITerm "{pin_slp}"]; if {{$_it ne "NULL"}} {{ $_it connect $_n_slp }} }}',
                 "                set _sb [$_inst getBBox]",
                 "                lappend _sw_boxes [list [$_sb xMin] [$_sb yMin] [$_sb xMax] [$_sb yMax]]",
                 "                incr _sw_idx",
@@ -1734,22 +1799,34 @@ class Pipeline:
         return lines
 
     @staticmethod
-    def _build_power_switch_pdn_feeders_tcl(resolved: Dict[str, Any], pdk_name: str = SSAForge.DEFAULT_PDK) -> List[str]:
-        """Straps every POWER_SWITCH.VDDG pin physically onto an always-on vertical trunk tied to the core VDD mesh."""
+    def _build_power_switch_pdn_feeders_tcl(resolved: Dict[str, Any], pdk_name: Optional[str] = None) -> List[str]:
+        """Straps every header switch always-on pin physically onto a vertical trunk tied to core VDD."""
         active_pds = resolved.get("active_pds", [])
         psw_spec = resolved.get("psw_spec", {})
         if not active_pds or not psw_spec:
             return []
+        switched_pds = [spd for spd in active_pds if spd.get("enable_physical_switch")]
+        if not switched_pds:
+            return []
 
-        ic = SSAForge.get_interconnect(pdk_name)
-        rail_layer = ic.get("rail_layer", "M1")
-        trunk_layer = ic.get("trunk_layer", "M4")
-        top_layer = ic.get("top_mesh_layer", "M5")
+        pdk_key = pdk_name or resolved.get("pdk_name") or SSAForge.DEFAULT_PDK
+        sw_cfg = SSAForge.require_capability("power_switches", pdk_key)
+        ic = SSAForge.get_interconnect(pdk_key)
+        rail_layer = ic["rail_layer"]
+        trunk_layer = ic["trunk_layer"]
+        top_layer = ic["top_mesh_layer"]
+        pin_aon = sw_cfg["pins"]["always_on"]
+        _f_hw = float(sw_cfg["feeder_half_width_um"])
+        _f_clr = float(sw_cfg["feeder_clearance_um"])
 
         lines = [
-            f"\n# === PHYSICAL VDD -> POWER_SWITCH.VDDG TRUNKS & STACKED VIAS ({trunk_layer} -> {rail_layer}) ===",
+            f"\n# === PHYSICAL VDD -> SWITCH TRUNKS & STACKED VIAS ({trunk_layer} -> {rail_layer}) ===",
             "set _blk_pf [::ord::get_db_block]",
             "set _tech_pf [::ord::get_db_tech]",
+            "set _dbu_pf [expr {double([$_tech_pf getDbUnitsPerMicron])}]",
+            f"set _hw_pf [expr {{int(round({_f_hw:.6g} * $_dbu_pf))}}]",
+            f"set _clr_pf [expr {{int(round({_f_clr:.6g} * $_dbu_pf))}}]",
+            "set _step_pf [expr {max(1, int(round(0.1 * $_dbu_pf)))}]",
             'set _n_vdd_pf [$_blk_pf findNet "VDD"]',
             f'set _l_bot_pf [$_tech_pf findLayer "{rail_layer}"]',
             f'set _l_trk_pf [$_tech_pf findLayer "{trunk_layer}"]',
@@ -1764,7 +1841,7 @@ class Pipeline:
             '    return "NULL"',
             '}',
         ]
-        _lr = SSAForge.get_layer_range(pdk_name, rail_layer, top_layer)
+        _lr = SSAForge.get_layer_range(pdk_key, rail_layer, top_layer)
         _l0 = _lr[0] if len(_lr) > 0 else rail_layer
         _l1 = _lr[1] if len(_lr) > 1 else _l0
         _l2 = _lr[2] if len(_lr) > 2 else _l1
@@ -1780,24 +1857,23 @@ class Pipeline:
             '    set _vdd_sw [expr {[llength $_vdd_swires] > 0 ? [lindex $_vdd_swires 0] : [odb::dbSWire_create $_n_vdd_pf "ROUTED"]}]',
         ])
 
-        for spd in active_pds:
-            if not spd.get("enable_physical_switch"):
-                continue
+        for spd in switched_pds:
             spd_name = spd["name"]
             box = spd.get("box", [])
             if len(box) != 4:
                 continue
             sx1, sy1, sx2, sy2 = [float(v) for v in box]
             lines.extend([
-                f'    set _fx1 [expr {{int(round({sx1:.3f} * 1000))}}]; set _fy1 [expr {{int(round({sy1:.3f} * 1000))}}]',
-                f'    set _fx2 [expr {{int(round({sx2:.3f} * 1000))}}]; set _fy2 [expr {{int(round({sy2:.3f} * 1000))}}]',
+                f'    set _fx1 [expr {{int(round({sx1:.3f} * $_dbu_pf))}}]; set _fy1 [expr {{int(round({sy1:.3f} * $_dbu_pf))}}]',
+                f'    set _fx2 [expr {{int(round({sx2:.3f} * $_dbu_pf))}}]; set _fy2 [expr {{int(round({sy2:.3f} * $_dbu_pf))}}]',
+                '    set _pad_pf [expr {int(round(15.0 * $_dbu_pf))}]',
                 '    # Purge any stale VDD switch-column feeder sboxes inside this fence so adaptive re-runs stay idempotent',
                 '    foreach _vsw_old [$_n_vdd_pf getSWires] {',
                 '        foreach _vbx_old [$_vsw_old getWires] {',
                 '            set _vx_mid [expr {([$_vbx_old xMin] + [$_vbx_old xMax]) / 2}]',
                 '            set _vy_mid [expr {([$_vbx_old yMin] + [$_vbx_old yMax]) / 2}]',
                 '            if {[$_vbx_old isVia]} {',
-                '                if {$_vx_mid >= $_fx1 && $_vx_mid <= $_fx2 && $_vy_mid >= ($_fy1 - 15000) && $_vy_mid <= ($_fy2 + 15000)} {',
+                '                if {$_vx_mid >= $_fx1 && $_vx_mid <= $_fx2 && $_vy_mid >= ($_fy1 - $_pad_pf) && $_vy_mid <= ($_fy2 + $_pad_pf)} {',
                 '                    odb::dbSBox_destroy $_vbx_old',
                 '                }',
                 '            } elseif {[[$_vbx_old getTechLayer] getName] eq "' + trunk_layer + '"} {',
@@ -1807,7 +1883,7 @@ class Pipeline:
                 '            }',
                 '        }',
                 '    }',
-                '    # Collect non-VDD trunk-layer stripes inside fence to guarantee clean >=0.9 um clearance',
+                '    # Collect non-VDD trunk-layer stripes inside fence to guarantee clean clearance',
                 '    set _other_trk {}',
                 '    foreach _onet [$_blk_pf getNets] {',
                 '        if {[$_onet getName] eq "VDD"} continue',
@@ -1845,19 +1921,19 @@ class Pipeline:
                 '        set _sw_x1 [$_fbb xMin]; set _sw_x2 [$_fbb xMax]',
                 '        set _x_feed [expr {($_sw_x1 + $_sw_x2) / 2}]',
                 '        set _found_feed 0',
-                '        for {set _xc [expr {$_sw_x1 + 450}]} {$_xc <= [expr {$_sw_x2 - 450}]} {incr _xc 100} {',
+                '        for {set _xc [expr {$_sw_x1 + $_hw_pf}]} {$_xc <= [expr {$_sw_x2 - $_hw_pf}]} {incr _xc $_step_pf} {',
                 '            set _ok 1',
                 '            foreach _ot $_other_trk {',
-                '                if {($_xc - 450) < ([lindex $_ot 1] + 900) && ($_xc + 450) > ([lindex $_ot 0] - 900)} { set _ok 0; break }',
+                '                if {($_xc - $_hw_pf) < ([lindex $_ot 1] + $_clr_pf) && ($_xc + $_hw_pf) > ([lindex $_ot 0] - $_clr_pf)} { set _ok 0; break }',
                 '            }',
                 '            if {$_ok} { set _x_feed $_xc; set _found_feed 1; break }',
                 '        }',
                 '        if {!$_found_feed} {',
-                '            for {set _d 500} {$_d <= 8000} {incr _d 200} {',
+                '            for {set _d [expr {int(round(0.5 * $_dbu_pf))}]} {$_d <= [expr {int(round(8.0 * $_dbu_pf))}]} {incr _d [expr {max(1, int(round(0.2 * $_dbu_pf)))}]} {',
                 '                foreach _xc [list [expr {$_sw_x1 - $_d}] [expr {$_sw_x2 + $_d}]] {',
                 '                    set _ok 1',
                 '                    foreach _ot $_other_trk {',
-                '                        if {($_xc - 450) < ([lindex $_ot 1] + 900) && ($_xc + 450) > ([lindex $_ot 0] - 900)} { set _ok 0; break }',
+                '                        if {($_xc - $_hw_pf) < ([lindex $_ot 1] + $_clr_pf) && ($_xc + $_hw_pf) > ([lindex $_ot 0] - $_clr_pf)} { set _ok 0; break }',
                 '                    }',
                 '                    if {$_ok} { set _x_feed $_xc; set _found_feed 1; break }',
                 '                }',
@@ -1881,11 +1957,11 @@ class Pipeline:
                 '        }',
                 '        set _trk_y1 [expr {$_ym_bot ne "" ? $_ym_bot : $_min_sw_y}]',
                 '        set _trk_y2 [expr {$_ym_top ne "" ? $_ym_top : $_max_sw_y}]',
-                '        odb::dbSBox_create $_vdd_sw $_l_trk_pf [expr {$_x_feed - 450}] $_trk_y1 [expr {$_x_feed + 450}] $_trk_y2 "STRIPE"',
+                '        odb::dbSBox_create $_vdd_sw $_l_trk_pf [expr {$_x_feed - $_hw_pf}] $_trk_y1 [expr {$_x_feed + $_hw_pf}] $_trk_y2 "STRIPE"',
                 '        if {$_v45_pf ne "NULL" && $_ym_bot ne ""} { odb::dbSBox_create $_vdd_sw $_v45_pf $_x_feed $_ym_bot "STRIPE" }',
                 '        if {$_v45_pf ne "NULL" && $_ym_top ne ""} { odb::dbSBox_create $_vdd_sw $_v45_pf $_x_feed $_ym_top "STRIPE" }',
                 '        foreach _swi $_col_insts {',
-                '            set _it_g [$_swi findITerm "VDDG"]',
+                f'            set _it_g [$_swi findITerm "{pin_aon}"]',
                 '            if {$_it_g eq "NULL"} continue',
                 '            set _xf [$_swi getTransform]',
                 '            set _mt [$_it_g getMTerm]',
@@ -1912,7 +1988,7 @@ class Pipeline:
                 '            }',
                 '        }',
                 '    }',
-                f'    puts "SILIS: Strapped $_pf_contacts physical VDD -> POWER_SWITCH.VDDG stacked via contacts for {spd_name}"',
+                f'    puts "SILIS: Strapped $_pf_contacts physical VDD -> switch stacked via contacts for {spd_name}"',
             ])
         lines.append('}')
         return lines
@@ -1926,23 +2002,43 @@ class Pipeline:
         if not ls_rules or not active_pds:
             return []
 
-        _ls_default = SSAForge.get_power_cell_config(resolved.get("pdk_name")).get("level_shifters", {}).get("default", "")
+        pdk_name = resolved.get("pdk_name")
+        ls_cfg = SSAForge.require_capability("level_shifters", pdk_name)
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        _sw = float(site_cfg["width"])
+        _sh = float(site_cfg["height"])
+        _dh = float(site_cfg.get("double_height") or (_sh * 2.0))
+        _pc_ls = SSAForge.get_power_cell_config(pdk_name).get("level_shifters", {})
+        _ls_default = _pc_ls.get("default") or ls_cfg.get("masters", {}).get("lh", "")
+        _ls_fallbacks = [m for m in (_pc_ls.get("fallbacks") or []) if m]
         req_master = ls_spec.get("cell_master") or _ls_default
         if req_master and (req_master.endswith("_tap_1") or req_master.endswith("_lsbuf_1")) and _ls_default:
             req_master = _ls_default
+        _ls_pins = ls_cfg.get("pins", {})
+        _ls_in = _ls_pins.get("in_pin", "A")
+        _ls_out = _ls_pins.get("out_pin", "X")
+        _ls_pwr = _ls_pins.get("pwr_pin", "VPWR")
+        _ls_lpwr = _ls_pins.get("low_pwr_pin", "LVPWR|LOWHVPWR").split("|")[0]
+        _ls_gnd = _ls_pins.get("gnd_pin", "VGND")
+        _pp = SSAForge.get_power_pin_rules(pdk_name)
+        _well_pwr = _pp["well_power_regex"].strip("^$").split("|")[0]
+        _well_gnd = _pp["well_ground_regex"].strip("^$").split("|")[0]
 
         lines = [
             "\n# === PLACEMENT-GUIDED IEEE 1801 BIDIRECTIONAL LEVEL SHIFTERS ===",
             "set _db [::ord::get_db]",
             "set _blk [::ord::get_db_block]",
+            "set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
             f'set _ls_master [$_db findMaster "{req_master}"]',
-            'if {$_ls_master eq "NULL"} { set _ls_master [$_db findMaster "stdcell_lpflow_lsbuf_lh_hl_isowell_tap_4"] }',
-            'if {$_ls_master eq "NULL"} { set _ls_master [$_db findMaster "stdcell_lpflow_lsbuf_lh_isowell_tap_4"] }',
+        ]
+        for _fb_m in _ls_fallbacks:
+            lines.append(f'if {{$_ls_master eq "NULL"}} {{ set _ls_master [$_db findMaster "{_fb_m}"] }}')
+        lines.extend([
             'if {$_ls_master eq "NULL"} {',
             '    return -code error "SILIS_LS_ERR: No valid site-compatible level shifter master found in LEF."',
             "}",
-            "set _ls_w [expr {[$_ls_master getWidth] / 1000.0}]",
-            "set _ls_h [expr {[$_ls_master getHeight] / 1000.0}]",
+            "set _ls_w [expr {[$_ls_master getWidth] / $_dbu}]",
+            "set _ls_h [expr {[$_ls_master getHeight] / $_dbu}]",
             "set _ls_lh_idx 0",
             "set _ls_hl_idx 0",
             "set _ls_boxes {}",
@@ -1962,22 +2058,23 @@ class Pipeline:
             '    set _st [$_inst getPlacementStatus]',
             '    if {![string match "ls_*" $_iname] && $_st ne "FIRM" && $_st ne "COVER" && $_st ne "LOCKED"} continue',
             '    set _mname [[$_inst getMaster] getName]',
-            '    if {[string match "*tap*" $_mname] && ![string match "*lsbuf*" $_mname]} continue',
+            '    if {[string match "*tap*" $_mname] && ![string match "ls_*" $_iname]} continue',
             "    set _bb [$_inst getBBox]",
             "    lappend _ls_obst_boxes [list [$_bb xMin] [$_bb yMin] [$_bb xMax] [$_bb yMax]]",
             "}",
             "proc _silis_fast_ls_valid {_lx _ly _mw _mh} {",
             "    upvar #0 _ls_r0_rows _r0_rows _ls_obst_boxes _obst",
-            "    set _xd [expr {int(round($_lx * 1000.0))}]",
-            "    set _yd [expr {int(round($_ly * 1000.0))}]",
-            "    set _xd2 [expr {int(round(($_lx + $_mw) * 1000.0))}]",
+            "    set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
+            "    set _xd [expr {int(round($_lx * $_dbu))}]",
+            "    set _yd [expr {int(round($_ly * $_dbu))}]",
+            "    set _xd2 [expr {int(round(($_lx + $_mw) * $_dbu))}]",
             "    if {![info exists _r0_rows($_yd)]} { return 0 }",
             "    set _has_span 0",
             "    foreach _sp $_r0_rows($_yd) {",
             "        if {[lindex $_sp 0] <= $_xd && [lindex $_sp 1] >= $_xd2} { set _has_span 1; break }",
             "    }",
             "    if {!$_has_span} { return 0 }",
-            "    set _yd2 [expr {int(round(($_ly + $_mh) * 1000.0))}]",
+            "    set _yd2 [expr {int(round(($_ly + $_mh) * $_dbu))}]",
             "    foreach _ob $_obst {",
             "        if {[lindex $_ob 0] < $_xd2 && [lindex $_ob 2] > $_xd && [lindex $_ob 1] < $_yd2 && [lindex $_ob 3] > $_yd} { return 0 }",
             "    }",
@@ -1985,20 +2082,21 @@ class Pipeline:
             "}",
             "proc _silis_place_ls {_blk _master _name _cx_t _cy_t _sx1 _sy1 _sx2 _sy2 _inside} {",
             "    upvar #0 _ls_obst_boxes _ls_obst_boxes _ls_x0 _gx0 _ls_y0_r0 _gy0",
-            "    set _mw [expr {[$_master getWidth] / 1000.0}]",
-            "    set _mh [expr {[$_master getHeight] / 1000.0}]",
+            "    set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
+            "    set _mw [expr {[$_master getWidth] / $_dbu}]",
+            "    set _mh [expr {[$_master getHeight] / $_dbu}]",
             "    set _db_b [$_blk getDieArea]",
-            "    set _dw_min [expr {[$_db_b xMin] / 1000.0}]",
-            "    set _dw_max [expr {[$_db_b xMax] / 1000.0}]",
-            "    set _dh_min [expr {[$_db_b yMin] / 1000.0}]",
-            "    set _dh_max [expr {[$_db_b yMax] / 1000.0}]",
-            "    set _step_x [expr {$_mw + 1.84}]",
+            "    set _dw_min [expr {[$_db_b xMin] / $_dbu}]",
+            "    set _dw_max [expr {[$_db_b xMax] / $_dbu}]",
+            "    set _dh_min [expr {[$_db_b yMin] / $_dbu}]",
+            "    set _dh_max [expr {[$_db_b yMax] / $_dbu}]",
+            f"    set _step_x [expr {{$_mw + (4.0 * {_sw:.6g})}}]",
             "    for {set _ring 0} {$_ring < 24} {incr _ring} {",
             "        for {set _dx_s [expr {-$_ring}]} {$_dx_s <= $_ring} {incr _dx_s} {",
             "            for {set _dy_s [expr {-$_ring}]} {$_dy_s <= $_ring} {incr _dy_s} {",
             "                if {$_ring > 0 && abs($_dx_s) != $_ring && abs($_dy_s) != $_ring} continue",
-            "                set _lx [expr {$_gx0 + round((($_cx_t + $_dx_s * $_step_x) - $_gx0) / 0.460) * 0.460}]",
-            "                set _ly [expr {$_gy0 + round((($_cy_t + $_dy_s * 5.440) - $_gy0) / 5.440) * 5.440}]",
+            f"                set _lx [expr {{$_gx0 + round((($_cx_t + $_dx_s * $_step_x) - $_gx0) / {_sw:.6g}) * {_sw:.6g}}}]",
+            f"                set _ly [expr {{$_gy0 + round((($_cy_t + $_dy_s * {_dh:.6g}) - $_gy0) / {_dh:.6g}) * {_dh:.6g}}}]",
             "                if {$_inside} {",
             "                    if {$_lx < ($_sx1 + 2.0) || ($_lx + $_mw) > ($_sx2 - 2.0) || $_ly < ($_sy1 + 2.0) || ($_ly + $_mh) > ($_sy2 - 2.0)} continue",
             "                } else {",
@@ -2009,7 +2107,7 @@ class Pipeline:
             "                if {[_silis_fast_ls_valid $_lx $_ly $_mw $_mh]} {",
             "                    set _inst [odb::dbInst_create $_blk $_master $_name]",
             '                    if {$_inst ne "NULL"} {',
-            "                        $_inst setOrigin [expr {int(round($_lx * 1000))}] [expr {int(round($_ly * 1000))}]",
+            "                        $_inst setOrigin [expr {int(round($_lx * $_dbu))}] [expr {int(round($_ly * $_dbu))}]",
             '                        $_inst setOrient "R0"',
             '                        $_inst setPlacementStatus "PLACED"',
             "                        set _nbb [$_inst getBBox]",
@@ -2022,7 +2120,7 @@ class Pipeline:
             "    }",
             "    # Fallback sweep across domain/perimeter R0 rows if local spiral saturated",
             "    foreach _ry_d [lsort -integer [array names _ls_r0_rows]] {",
-            "        set _ly [expr {$_ry_d / 1000.0}]",
+            "        set _ly [expr {$_ry_d / $_dbu}]",
             "        if {$_inside} {",
             "            if {$_ly < ($_sy1 + 2.0) || ($_ly + $_mh) > ($_sy2 - 2.0)} continue",
             "            set _xs $_sx1; set _xe [expr {$_sx2 - $_mw}]",
@@ -2031,7 +2129,7 @@ class Pipeline:
             "            if {$_ly < [expr {max($_dh_min, $_sy1 - 120.0)}] || ($_ly + $_mh) > [expr {min($_dh_max, $_sy2 + 120.0)}]} continue",
             "        }",
             "        for {set _x_t $_xs} {$_x_t <= $_xe} {set _x_t [expr {$_x_t + $_step_x}]} {",
-            "            set _lx [expr {$_gx0 + round(($_x_t - $_gx0) / 0.460) * 0.460}]",
+            f"            set _lx [expr {{$_gx0 + round(($_x_t - $_gx0) / {_sw:.6g}) * {_sw:.6g}}}]",
             "            if {$_inside} {",
             "                if {$_lx < ($_sx1 + 2.0) || ($_lx + $_mw) > ($_sx2 - 2.0)} continue",
             "            } else {",
@@ -2042,7 +2140,7 @@ class Pipeline:
             "            if {[_silis_fast_ls_valid $_lx $_ly $_mw $_mh]} {",
             "                set _inst [odb::dbInst_create $_blk $_master $_name]",
             '                if {$_inst ne "NULL"} {',
-            "                    $_inst setOrigin [expr {int(round($_lx * 1000))}] [expr {int(round($_ly * 1000))}]",
+            "                    $_inst setOrigin [expr {int(round($_lx * $_dbu))}] [expr {int(round($_ly * $_dbu))}]",
             '                    $_inst setOrient "R0"',
             '                    $_inst setPlacementStatus "PLACED"',
             "                    set _nbb [$_inst getBBox]",
@@ -2054,7 +2152,7 @@ class Pipeline:
             "    }",
             '    return "NULL"',
             "}",
-        ]
+        ])
 
         for rule in ls_rules:
             src_dom = rule.get("source") or rule.get("source_domain") or rule.get("domain", "")
@@ -2088,8 +2186,8 @@ class Pipeline:
                 "        set _iname [$_inst getName]",
                 '        if {[string match "ls_*" $_iname] || [string match "sw_*" $_iname]} continue',
                 "        set _bb [$_inst getBBox]",
-                "        set _cx [expr {([$_bb xMin] + [$_bb xMax]) / 2000.0}]",
-                "        set _cy [expr {([$_bb yMin] + [$_bb yMax]) / 2000.0}]",
+                "        set _cx [expr {([$_bb xMin] + [$_bb xMax]) / (2.0 * $_dbu)}]",
+                "        set _cy [expr {([$_bb yMin] + [$_bb yMax]) / (2.0 * $_dbu)}]",
                 "        set _in_dom [expr {[string match $_elem_pat $_iname] || ($_cx >= $_sx1 && $_cx <= $_sx2 && $_cy >= $_sy1 && $_cy <= $_sy2)}]",
                 '        if {[$_it getIoType] eq "OUTPUT"} {',
                 "            set _drv_it $_it; set _drv_in $_in_dom; set _dcx $_cx; set _dcy $_cy",
@@ -2114,20 +2212,20 @@ class Pipeline:
                 "    set _dx [lindex $_citem 1]; set _dy [lindex $_citem 2]",
                 "    set _tx [lindex $_citem 3]; set _ty [lindex $_citem 4]",
                 "    set _snk_its [lindex $_citem 5]",
-                "    set _bx [expr {($_tx < $_sx1) ? ($_sx1 - $_ls_w - 2.30) : (($_tx > $_sx2) ? ($_sx2 + 2.30) : max($_sx1, min($_sx2 - $_ls_w, $_dx)))}]",
-                "    set _by [expr {($_ty < $_sy1) ? ($_sy1 - $_ls_h - 2.72) : (($_ty > $_sy2) ? ($_sy2 + 2.72) : (($_dx < $_tx) ? $_dy : ($_sy2 + 2.72)))}]",
+                f"    set _bx [expr {{($_tx < $_sx1) ? ($_sx1 - $_ls_w - (5.0 * {_sw:.6g})) : (($_tx > $_sx2) ? ($_sx2 + (5.0 * {_sw:.6g})) : max($_sx1, min($_sx2 - $_ls_w, $_dx)))}}]",
+                f"    set _by [expr {{($_ty < $_sy1) ? ($_sy1 - $_ls_h - {_sh:.6g}) : (($_ty > $_sy2) ? ($_sy2 + {_sh:.6g}) : (($_dx < $_tx) ? $_dy : ($_sy2 + {_sh:.6g})))}}]",
                 f'    set _ls_name "ls_{src_dom}_${{_k}}"',
                 '    set _ls_inst [_silis_place_ls $_blk $_ls_master $_ls_name $_bx $_by $_sx1 $_sy1 $_sx2 $_sy2 0]',
                 '    if {$_ls_inst ne "NULL"} {',
                 f'        set _shifted_net [odb::dbNet_create $_blk "net_ls_{src_dom}_${{_k}}"]',
                 '        if {$_shifted_net ne "NULL"} {',
-                '            set _itA [$_ls_inst findITerm "A"]; set _itX [$_ls_inst findITerm "X"]',
+                f'            set _itA [$_ls_inst findITerm "{_ls_in}"]; set _itX [$_ls_inst findITerm "{_ls_out}"]',
                 '            if {$_itA ne "NULL"} { $_itA connect $_onet }',
                 '            if {$_itX ne "NULL"} { $_itX connect $_shifted_net; foreach _sit $_snk_its { $_sit disconnect; $_sit connect $_shifted_net } }',
                 "        }",
-                '        if {$_n_vdd ne "NULL"} { foreach _p {VPWR VPB} { set _it [$_ls_inst findITerm $_p]; if {$_it ne "NULL"} { $_it connect $_n_vdd } } }',
-                '        if {$_n_dpwr ne "NULL"} { foreach _p {VPWRIN LOWLVPWR} { set _it [$_ls_inst findITerm $_p]; if {$_it ne "NULL"} { $_it connect $_n_dpwr } } }',
-                '        if {$_n_vss ne "NULL"} { foreach _p {VGND VNB} { set _it [$_ls_inst findITerm $_p]; if {$_it ne "NULL"} { $_it connect $_n_vss } } }',
+                f'        if {{$_n_vdd ne "NULL"}} {{ foreach _p {{{_ls_pwr} {_well_pwr}}} {{ set _it [$_ls_inst findITerm $_p]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vdd }} }} }}',
+                f'        if {{$_n_dpwr ne "NULL"}} {{ foreach _p {{{_ls_lpwr} VPWRIN LOWLVPWR}} {{ set _it [$_ls_inst findITerm $_p]; if {{$_it ne "NULL"}} {{ $_it connect $_n_dpwr }} }} }}',
+                f'        if {{$_n_vss ne "NULL"}} {{ foreach _p {{{_ls_gnd} {_well_gnd}}} {{ set _it [$_ls_inst findITerm $_p]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vss }} }} }}',
                 "        set _sb [$_ls_inst getBBox]",
                 "        lappend _ls_boxes [list [$_sb xMin] [$_sb yMin] [$_sb xMax] [$_sb yMax]]",
                 "        incr _ls_lh_idx",
@@ -2144,13 +2242,13 @@ class Pipeline:
                 '    if {$_ls_inst ne "NULL"} {',
                 f'        set _shifted_net [odb::dbNet_create $_blk "net_ls_hl_{src_dom}_${{_kh}}"]',
                 '        if {$_shifted_net ne "NULL"} {',
-                '            set _itA [$_ls_inst findITerm "A"]; set _itX [$_ls_inst findITerm "X"]',
+                f'            set _itA [$_ls_inst findITerm "{_ls_in}"]; set _itX [$_ls_inst findITerm "{_ls_out}"]',
                 '            if {$_itA ne "NULL"} { $_itA connect $_onet }',
                 '            if {$_itX ne "NULL"} { $_itX connect $_shifted_net; foreach _sit $_snk_its { $_sit disconnect; $_sit connect $_shifted_net } }',
                 "        }",
-                '        if {$_n_dpwr ne "NULL"} { set _it [$_ls_inst findITerm "VPWR"]; if {$_it ne "NULL"} { $_it connect $_n_dpwr } }',
-                '        if {$_n_vdd ne "NULL"} { foreach _p {VPB VPWRIN LOWLVPWR} { set _it [$_ls_inst findITerm $_p]; if {$_it ne "NULL"} { $_it connect $_n_vdd } } }',
-                '        if {$_n_vss ne "NULL"} { foreach _p {VGND VNB} { set _it [$_ls_inst findITerm $_p]; if {$_it ne "NULL"} { $_it connect $_n_vss } } }',
+                f'        if {{$_n_dpwr ne "NULL"}} {{ set _it [$_ls_inst findITerm "{_ls_pwr}"]; if {{$_it ne "NULL"}} {{ $_it connect $_n_dpwr }} }}',
+                f'        if {{$_n_vdd ne "NULL"}} {{ foreach _p {{{_well_pwr} {_ls_lpwr} VPWRIN LOWLVPWR}} {{ set _it [$_ls_inst findITerm $_p]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vdd }} }} }}',
+                f'        if {{$_n_vss ne "NULL"}} {{ foreach _p {{{_ls_gnd} {_well_gnd}}} {{ set _it [$_ls_inst findITerm $_p]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vss }} }} }}',
                 "        set _sb [$_ls_inst getBBox]",
                 "        lappend _ls_boxes [list [$_sb xMin] [$_sb yMin] [$_sb xMax] [$_sb yMax]]",
                 "        incr _ls_hl_idx",
@@ -2161,7 +2259,7 @@ class Pipeline:
         lines.extend([
             "foreach _ti [$_blk getInsts] {",
             '    set _tm [[$_ti getMaster] getName]',
-            '    if {[string match "*tap*" $_tm] && ![string match "*lsbuf*" $_tm]} {',
+            '    if {[string match "*tap*" $_tm] && ![string match "ls_*" [$_ti getName]]} {',
             "        set _tb [$_ti getBBox]",
             "        foreach _sb $_ls_boxes {",
             "            if {[$_tb xMin] < [lindex $_sb 2] && [$_tb xMax] > [lindex $_sb 0] && [$_tb yMin] < [lindex $_sb 3] && [$_tb yMax] > [lindex $_sb 1]} {",
@@ -2176,44 +2274,81 @@ class Pipeline:
 
     @staticmethod
     def _build_global_connect_tcl(resolved: Dict[str, Any], force: bool = True) -> List[str]:
-        """Builds deterministic, domain-first global_connect rules that survive resumed OpenROAD sessions."""
+        """Builds deterministic, domain-first global_connect rules driven 100% by SSAForge."""
         active_pds = resolved.get("active_pds", [])
+        pdk_name = resolved.get("pdk_name")
+        pp = SSAForge.get_power_pin_rules(pdk_name)
+        pad_cfg = SSAForge.get_padring_config(pdk_name)
+        sw_cfg = SSAForge.get_power_switch_config(pdk_name)
+        ls_cfg = SSAForge.get_level_shifter_config(pdk_name)
+
+        base_pwr_rx = f"{pp['std_power_regex']}|{pp['well_power_regex']}|{pp['macro_pg_power_regex']}"
+        base_gnd_rx = f"{pp['std_ground_regex']}|{pp['well_ground_regex']}|{pp['macro_pg_ground_regex']}"
+        std_pwr_only = pp["std_power_regex"]
+        well_pwr_only = pp["well_power_regex"]
+        std_pwr_pin = std_pwr_only.strip("^$").split("|")[0]
+        well_pwr_pin = well_pwr_only.strip("^$").split("|")[0]
+
         lines = [
             "set _blk_gc [::ord::get_db_block]",
+            "set _dbu_gc [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
             'if {[$_blk_gc findNet "VDD"] eq "NULL"} { odb::dbNet_create $_blk_gc "VDD" }',
             'if {[$_blk_gc findNet "VSS"] eq "NULL"} { odb::dbNet_create $_blk_gc "VSS" }',
-            'if {[$_blk_gc findNet "VDDIO"] eq "NULL"} { odb::dbNet_create $_blk_gc "VDDIO" }',
-            'if {[$_blk_gc findNet "VSSIO"] eq "NULL"} { odb::dbNet_create $_blk_gc "VSSIO" }',
+        ]
+        if pad_cfg:
+            lines.extend([
+                'if {[$_blk_gc findNet "VDDIO"] eq "NULL"} { odb::dbNet_create $_blk_gc "VDDIO" }',
+                'if {[$_blk_gc findNet "VSSIO"] eq "NULL"} { odb::dbNet_create $_blk_gc "VSSIO" }',
+            ])
+        lines.extend([
             "clear_global_connect",
             "# Register base core rails first so later domain/switch/shifter rules override under -force",
-            "add_global_connection -net {VDD} -pin_pattern {^VPWR$|^VPB$|^VDD$|^vccd1$} -power",
-            "add_global_connection -net {VSS} -pin_pattern {^VGND$|^VNB$|^VSS$|^vssd1$} -ground",
-            "add_global_connection -net {VDD} -inst_pattern {.*pad_vccd.*|.*pad_vdd_.*|.*IO_CORNER.*} -pin_pattern {^P_CORE$|^VCCD$|^DRN_LVC[12]$|^OGC_LVC$|^VCCHIB$|^VDDA$} -power",
-            "add_global_connection -net {VSS} -inst_pattern {.*pad_vssd.*|.*pad_vss_.*|.*IO_CORNER.*} -pin_pattern {^G_CORE$|^VSSD$|^SRC_BDY_LVC[12]$|^BDY2_B2B$|^VSSA$} -ground",
-            "add_global_connection -net {VDDIO} -inst_pattern {.*pad_vddio.*} -pin_pattern {^VDDIO$|^VDDIO_Q$|^VSWITCH$} -power",
-            "add_global_connection -net {VSSIO} -inst_pattern {.*pad_vssio.*} -pin_pattern {^VSSIO$|^VSSIO_Q$} -ground",
-        ]
+            f"add_global_connection -net {{VDD}} -pin_pattern {{{base_pwr_rx}}} -power",
+            f"add_global_connection -net {{VSS}} -pin_pattern {{{base_gnd_rx}}} -ground",
+        ])
+        if pad_cfg:
+            pad_pins = pad_cfg["pins"]
+            _pwr_mr = pad_pins["pwr_master_regex"]
+            _gnd_mr = pad_pins["gnd_master_regex"]
+            _c_site = pad_cfg["corner_site_name"]
+            lines.extend([
+                f"add_global_connection -net {{VDD}} -inst_pattern {{.*pad_{_pwr_mr}.*|.*pad_vdd_.*|.*{_c_site}.*}} -pin_pattern {{{pad_pins['pwr_pin_regex']}}} -power",
+                f"add_global_connection -net {{VSS}} -inst_pattern {{.*pad_{_gnd_mr}.*|.*pad_vss_.*|.*{_c_site}.*}} -pin_pattern {{{pad_pins['gnd_pin_regex']}}} -ground",
+                f"add_global_connection -net {{VDDIO}} -inst_pattern {{.*pad_vddio.*}} -pin_pattern {{{pad_pins['io_pwr_pin_regex']}}} -power",
+                f"add_global_connection -net {{VSSIO}} -inst_pattern {{.*pad_vssio.*}} -pin_pattern {{{pad_pins['io_gnd_pin_regex']}}} -ground",
+            ])
+
+        sw_pins = sw_cfg["pins"] if sw_cfg else {}
+        ls_pins = ls_cfg["pins"] if ls_cfg else {}
+        sw_aon = sw_pins.get("always_on", "")
+        sw_out = sw_pins.get("switched", std_pwr_pin)
+        ls_pwr = ls_pins.get("pwr_pin", std_pwr_pin)
+        ls_lpwr = ls_pins.get("low_pwr_pin", "")
+
         for spd in active_pds:
             spd_name = spd["name"]
             d_pwr = spd["primary_power_net"]
             elems = [e for e in spd.get("elements", []) if e]
             lines.append(f'if {{[$_blk_gc findNet "{d_pwr}"] eq "NULL"}} {{ odb::dbNet_create $_blk_gc "{d_pwr}" }}')
-            lines.extend([
-                f'add_global_connection -net {{VDD}} -inst_pattern {{^sw_{spd_name}_.*}} -pin_pattern {{^VDDG$}} -power',
-                f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^sw_{spd_name}_.*}} -pin_pattern {{^VPWR$}} -power',
-                f'add_global_connection -net {{VDD}} -inst_pattern {{^ls_{spd_name}_.*}} -pin_pattern {{^VPWR$|^VPB$}} -power',
-                f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^ls_{spd_name}_.*}} -pin_pattern {{^VPWRIN$|^LOWLVPWR$}} -power',
-                f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^ls_hl_{spd_name}_.*}} -pin_pattern {{^VPWR$}} -power',
-                f'add_global_connection -net {{VDD}} -inst_pattern {{^ls_hl_{spd_name}_.*}} -pin_pattern {{^VPB$|^VPWRIN$|^LOWLVPWR$}} -power',
-            ])
-            if not spd.get("enable_physical_switch"):
-                lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*pad_vdd_{spd_name.lower()}.*}} -pin_pattern {{^P_CORE$|^VCCD$|^DRN_LVC[12]$|^OGC_LVC$|^VCCHIB$|^VDDA$}} -power')
+            if sw_cfg:
+                lines.extend([
+                    f'add_global_connection -net {{VDD}} -inst_pattern {{^sw_{spd_name}_.*}} -pin_pattern {{^{sw_aon}$}} -power',
+                    f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^sw_{spd_name}_.*}} -pin_pattern {{^{sw_out}$}} -power',
+                ])
+            if ls_cfg:
+                lines.extend([
+                    f'add_global_connection -net {{VDD}} -inst_pattern {{^ls_{spd_name}_.*}} -pin_pattern {{^{ls_pwr}$|{well_pwr_only}}} -power',
+                    f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^ls_{spd_name}_.*}} -pin_pattern {{^VPWRIN$|^{ls_lpwr}$}} -power',
+                    f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^ls_hl_{spd_name}_.*}} -pin_pattern {{^{ls_pwr}$}} -power',
+                    f'add_global_connection -net {{VDD}} -inst_pattern {{^ls_hl_{spd_name}_.*}} -pin_pattern {{{well_pwr_only}|^VPWRIN$|^{ls_lpwr}$}} -power',
+                ])
+            if pad_cfg and not spd.get("enable_physical_switch"):
+                lines.append(f"add_global_connection -net {{{d_pwr}}} -inst_pattern {{.*pad_vdd_{spd_name.lower()}.*}} -pin_pattern {{{pad_cfg['pins']['pwr_pin_regex']}}} -power")
             for elem in elems:
                 e_pat = elem.replace("\\", "/")
-                lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^{e_pat}/.*}} -pin_pattern {{^VPWR$|^VDD$}} -power')
-                lines.append(f'add_global_connection -net {{VDD}} -inst_pattern {{^{e_pat}/.*}} -pin_pattern {{^VPB$}} -power')
+                lines.append(f'add_global_connection -net {{{d_pwr}}} -inst_pattern {{^{e_pat}/.*}} -pin_pattern {{{std_pwr_only}}} -power')
+                lines.append(f'add_global_connection -net {{VDD}} -inst_pattern {{^{e_pat}/.*}} -pin_pattern {{{well_pwr_only}}} -power')
         lines.append("global_connect -force" if force else "global_connect")
-        # Align POWER_SWITCH pins + welltap/physical cells sitting on switched domain met1 followpin rails
         for spd in active_pds:
             spd_name = spd["name"]
             d_pwr = spd["primary_power_net"]
@@ -2228,21 +2363,21 @@ class Pipeline:
                 '    foreach _gi [$_blk_gc getInsts] {',
                 '        set _gn [$_gi getName]',
                 f'        if {{[string match "sw_{spd_name}_*" $_gn]}} {{',
-                '            set _git [$_gi findITerm "VPWR"]',
+                f'            set _git [$_gi findITerm "{sw_out}"]',
                 '            if {$_git ne "NULL"} { $_git disconnect; $_git connect $_n_dp_gc }',
-                '            set _gddg [$_gi findITerm "VDDG"]',
+                f'            set _gddg [$_gi findITerm "{sw_aon}"]' if sw_aon else '            set _gddg "NULL"',
                 '            if {$_gddg ne "NULL" && $_n_vdd_gc ne "NULL"} { $_gddg disconnect; $_gddg connect $_n_vdd_gc }',
                 '            continue',
                 '        }',
                 f'        if {{[string match "ls_{spd_name}_*" $_gn]}} continue',
                 '        if {[$_gi getPlacementStatus] eq "NONE" || [$_gi getPlacementStatus] eq "UNPLACED"} continue',
                 '        set _gbb [$_gi getBBox]',
-                '        set _gcx [expr {([$_gbb xMin] + [$_gbb xMax]) / 2000.0}]',
-                '        set _gcy [expr {([$_gbb yMin] + [$_gbb yMax]) / 2000.0}]',
+                '        set _gcx [expr {([$_gbb xMin] + [$_gbb xMax]) / (2.0 * $_dbu_gc)}]',
+                '        set _gcy [expr {([$_gbb yMin] + [$_gbb yMax]) / (2.0 * $_dbu_gc)}]',
                 f'        if {{$_gcx >= {sx1:.3f} && $_gcx <= {sx2:.3f} && $_gcy >= {sy1:.3f} && $_gcy <= {sy2:.3f}}} {{',
-                '            set _git [$_gi findITerm "VPWR"]',
+                f'            set _git [$_gi findITerm "{std_pwr_pin}"]',
                 '            if {$_git ne "NULL"} { $_git disconnect; $_git connect $_n_dp_gc }',
-                '            set _gpb [$_gi findITerm "VPB"]',
+                f'            set _gpb [$_gi findITerm "{well_pwr_pin}"]',
                 '            if {$_gpb ne "NULL" && $_n_vdd_gc ne "NULL"} { $_gpb disconnect; $_gpb connect $_n_vdd_gc }',
                 '        }',
                 '    }',
@@ -2319,13 +2454,14 @@ class Pipeline:
         from .exceptions import MacroCollisionError
         from core.pdkmanagers.pdk.manager import SSAForge
 
-        pdk_name = str(getattr(self.project, "pdk", None) or "sky130A")
+        pdk_name = str(getattr(self.project, "pdk", None) or SSAForge.DEFAULT_PDK)
         site_cfg = SSAForge.get_site_config(pdk_name)
-        dbu = int(site_cfg.get("dbu", 2000 if "gf180" in pdk_name.lower() else 1000))
+        grid_cfg = SSAForge.get_grid_config(pdk_name)
+        dbu = int(grid_cfg["dbu_per_micron"])
         to_dbu = lambda v: int(round(float(v) * dbu))
 
-        site_w_dbu = to_dbu(site_cfg.get("width", 0.46))
-        site_h_dbu = to_dbu(site_cfg.get("height", 2.72))
+        site_w_dbu = to_dbu(site_cfg["width"])
+        site_h_dbu = to_dbu(site_cfg["height"])
         min_chan_dbu = to_dbu(fp_cfg.get("min_channel_width", 2.0))
 
         # 1. Pad-ring perimeter capacity check in chip mode
@@ -2530,7 +2666,7 @@ class Pipeline:
         core_y1 = die_area[1] + cm_b
         core_x2 = die_area[2] - cm_r
         core_y2 = die_area[3] - cm_t
-        site_name = fp_spec.get("site") or site_cfg.get("name", "unithd")
+        site_name = fp_spec.get("site") or site_cfg["name"]
 
         lines.extend([
             "",
@@ -2570,7 +2706,8 @@ class Pipeline:
                 halo = m.get("halo", [10, 10, 10, 10])
                 cell_arg = f' -cell "{cell}"' if cell else ""
                 lines.append(f'place_macro -inst "{inst}"{cell_arg} -location {{{loc[0]} {loc[1]}}} -orient {orient} -halo {{{halo[0]} {halo[1]} {halo[2]} {halo[3]}}}')
-            lines.append("cut_rows -halo_width_x 10.0 -halo_width_y 10.0")
+            _row_cut_halo = float(SSAForge.get_pdn_defaults(pdk_name)["row_cut_halo"])
+            lines.append(f"cut_rows -halo_width_x {_row_cut_halo:g} -halo_width_y {_row_cut_halo:g}")
             lines.append("")
 
         # 4. VOLTAGE FENCES & REGIONS
@@ -2601,84 +2738,11 @@ class Pipeline:
             lines.append("")
 
         # 5. FULL-CHIP I/O PAD RING OR BLOCK PIN GENERATION
-        mode = self._normalize_iopins_mode(io_spec.get("mode", "chip"))
-        pdk_str = str(getattr(self.project, "pdk", "") or "").lower()
-        is_gf180 = "gf180" in pdk_str or "gf180" in str(fp_spec.get("site", "")).lower()
+        _default_io_mode = "chip" if SSAForge.has_capability("padring", pdk_name) else "block"
+        mode = self._normalize_iopins_mode(io_spec.get("mode") or _default_io_mode)
 
         if mode == "chip":
-            if is_gf180:
-                lines.extend([
-                    "# === 5. FULL-CHIP I/O PAD RING GENERATION (GF180MCU) ===",
-                    self._make_tracks_cmd(),
-                    "proc _resolve_pin_net {pname} {",
-                    "    set blk [ord::get_db_block]",
-                    "    set bterm [$blk findBTerm $pname]",
-                    '    if {$bterm ne "NULL" && [$bterm getNet] ne "NULL"} {',
-                    "        return [[$bterm getNet] getName]",
-                    "    }",
-                    "    return $pname",
-                    "}",
-                    "set _db [::ord::get_db]",
-                    "set _has_site 0",
-                    'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_SITE"] != "NULL"} { set _has_site 1; break } }',
-                    'if {!$_has_site} { make_fake_io_site -name IO_SITE -width 1 -height 350 }',
-                    "set _has_csite 0",
-                    'foreach _lib [$_db getLibs] { if {[$_lib findSite "IO_CSITE"] != "NULL"} { set _has_csite 1; break } }',
-                    'if {!$_has_csite} { make_fake_io_site -name IO_CSITE -width 355 -height 355 }',
-                    "make_io_sites -horizontal_site IO_SITE -vertical_site IO_SITE -corner_site IO_CSITE -offset 0 -rotation_horizontal R180 -rotation_vertical R180 -rotation_corner R180",
-                    "place_corners io_pad_cor",
-                    "",
-                    "place_pad -master io_pad_dvdd -row IO_SOUTH -location 380.000 pad_vdd_core_s",
-                    "place_pad -master io_pad_dvss -row IO_SOUTH -location 465.000 pad_vss_core_s",
-                    "place_pad -master io_pad_dvdd -row IO_NORTH -location 380.000 pad_vdd_core_n",
-                    "place_pad -master io_pad_dvss -row IO_NORTH -location 465.000 pad_vss_core_n",
-                    "",
-                    "set _blk [ord::get_db_block]",
-                    "set _all_bterms [$_blk getBTerms]",
-                    "set _bcount [llength $_all_bterms]",
-                    "set _quarter [expr {int(ceil($_bcount / 4.0))}]",
-                    "set _idx 0",
-                    "set _da [$_blk getDieArea]",
-                    "set _die_w_um [expr {[$_da xMax] / 2000.0}]",
-                    "foreach _bterm $_all_bterms {",
-                    "    set _bname [$_bterm getName]",
-                    '    set _safe_name [regsub -all {[^A-Za-z0-9_]} $_bname "_"]',
-                    "    set _side_idx [expr {$_idx / $_quarter}]",
-                    "    set _pos_in_side [expr {$_idx % $_quarter}]",
-                    '    set _row [lindex {IO_SOUTH IO_EAST IO_NORTH IO_WEST} $_side_idx]',
-                    '    if {$_row eq ""} { set _row "IO_WEST" }',
-                    "    set _loc [expr {560.0 + $_pos_in_side * 85.0}]",
-                    '    set _pad_inst "pad_${_safe_name}"',
-                    "    place_pad -master io_pad_in_c -row $_row -location $_loc $_pad_inst",
-                    "    set _pnet [$_bterm getNet]",
-                    '    set _pnet_name [expr {$_pnet ne "NULL" ? [$_pnet getName] : $_bname}]',
-                    "    set _dir [$_bterm getIoType]",
-                    '    if {$_row eq "IO_SOUTH"} {',
-                    '        place_pin -pin_name "$_bname" -layer M3 -location "[expr {$_loc + 37.5}] 350.0"',
-                    '    } elseif {$_row eq "IO_NORTH"} {',
-                    '        place_pin -pin_name "$_bname" -layer M3 -location "[expr {$_loc + 37.5}] [expr {$_die_w_um - 350.0}]"',
-                    '    } elseif {$_row eq "IO_WEST"} {',
-                    '        place_pin -pin_name "$_bname" -layer M2 -location "350.0 [expr {$_loc + 37.5}]"',
-                    "    } else {",
-                    '        place_pin -pin_name "$_bname" -layer M2 -location "[expr {$_die_w_um - 350.0}] [expr {$_loc + 37.5}]"',
-                    "    }",
-                    '    if {$_dir eq "OUTPUT"} {',
-                    '        connect_pin $_pnet_name "$_pad_inst/PAD"',
-                    "    } else {",
-                    '        connect_pin $_pnet_name "$_pad_inst/Y"',
-                    "    }",
-                    "    incr _idx",
-                    "}",
-                    "",
-                    "set pad_fill {io_pad_fill10 io_pad_fill5 io_pad_fill1}",
-                    "foreach row {IO_NORTH IO_SOUTH IO_WEST IO_EAST} {",
-                    "    place_io_fill -row $row {*}$pad_fill",
-                    "}",
-                    "connect_by_abutment",
-                    "",
-                ])
-            else:
-                lines.extend(self._build_sky130_padring_lines(io_spec, die_w, die_h, include_io_lefs=False))
+            lines.extend(self._build_padring_lines(io_spec, die_w, die_h, include_io_lefs=False))
         else:
             hor_lyr = io_spec.get("hor_layers") or ic_cfg.get("pin_hor_layer")
             ver_lyr = io_spec.get("ver_layers") or ic_cfg.get("pin_ver_layer")
@@ -2757,7 +2821,7 @@ class Pipeline:
 
         # 6B. INITIAL SITE-ALIGNED POWER SWITCH SYNTHESIS (Adaptive/Level-Shifter refinement completes post-placement in place())
         lines.extend(["# === 6B. PHYSICAL POWER SWITCHES ==="])
-        lines.extend(self._tcl_site_snap_helpers())
+        lines.extend(self._tcl_site_snap_helpers(pdk_name))
         lines.extend(self._build_power_switch_tcl(resolved, replace_existing=False))
 
         # 7. PDN POWER GRID & PAD TRUNK SYNTHESIS
@@ -2812,21 +2876,21 @@ class Pipeline:
         lines.extend(self._build_global_connect_tcl(resolved))
 
         s_width = stripe_w_cfg if stripe_w_cfg is not None else (_pdn_def.get("v_width") or 1.6)
-        s_pitch = stripe_p_cfg if stripe_p_cfg is not None else (_pdn_def.get("v_pitch") or 27.2)
+        s_pitch = stripe_p_cfg if stripe_p_cfg is not None else float(_pdn_def["v_pitch"])
         _s_off_spec = pdn_spec.get("stripe_offset")
         s_offset = float(_s_off_spec) if _s_off_spec is not None else (_pdn_def.get("v_offset") if _pdn_def.get("v_offset") is not None else (s_pitch / 2.0))
 
         if rail_w_cfg is not None:
             r_width_val = rail_w_cfg
         else:
-            r_width_val = float(_pdn_def.get("rail_width") or 0.48)
+            r_width_val = float(_pdn_def["rail_width"])
 
-        ring_w = pdn_spec.get("ring_width") or _pdn_def.get("ring_width") or 5.0
-        ring_vw = pdn_spec.get("ring_v_width") if pdn_spec.get("ring_v_width") is not None else (_pdn_def.get("ring_v_width") or ring_w)
-        ring_hw = pdn_spec.get("ring_h_width") if pdn_spec.get("ring_h_width") is not None else (_pdn_def.get("ring_h_width") or ring_w)
-        ring_s = pdn_spec.get("ring_spacing") if pdn_spec.get("ring_spacing") is not None else (_pdn_def.get("ring_spacing") or 2.0)
+        ring_w = pdn_spec.get("ring_width") or _pdn_def["ring_width"]
+        ring_vw = pdn_spec.get("ring_v_width") if pdn_spec.get("ring_v_width") is not None else _pdn_def["ring_v_width"]
+        ring_hw = pdn_spec.get("ring_h_width") if pdn_spec.get("ring_h_width") is not None else _pdn_def["ring_h_width"]
+        ring_s = pdn_spec.get("ring_spacing") if pdn_spec.get("ring_spacing") is not None else _pdn_def["ring_spacing"]
         _ro_spec = pdn_spec.get("ring_core_offset") if pdn_spec.get("ring_core_offset") is not None else pdn_spec.get("ring_offset")
-        ring_off = float(_ro_spec if _ro_spec is not None else (_pdn_def.get("ring_core_offset") or 5.0))
+        ring_off = float(_ro_spec if _ro_spec is not None else _pdn_def["ring_core_offset"])
         if active_pds_for_sw and ring_off < 10.0:
             ring_off = 10.0
         ring_h = pdn_spec.get("ring_h_layer") or _pdn_def.get("ring_h_layer") or ic_cfg.get("ring_h_layer") or ic_cfg["top_mesh_layer"]
@@ -2936,14 +3000,18 @@ class Pipeline:
                 float(spd_area[2]) <= float(core_b[2]) - _clr_req and
                 float(spd_area[3]) <= float(core_b[3]) - _clr_req
             )
-            if spd_w >= 40.0:
+            _dom_min_w = float(_pdn_def["domain_min_width"])
+            _dom_rw = float(_pdn_def["domain_ring_width"])
+            _dom_rs = float(_pdn_def["domain_ring_spacing"])
+            _dom_ro = float(_pdn_def["domain_ring_offset"])
+            if spd_w >= _dom_min_w:
                 if has_ring_clr:
-                    _drw = min(2.0, float(ring_vw))
-                    _drh = min(2.0, float(ring_hw))
-                    _dro = min(2.0, float(ring_off))
-                    lines.append(f'add_pdn_ring -grid {{{grid_n}}} -layers "{ring_v} {ring_h}" -widths {{{_drw} {_drh}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{_dro} {_dro}}}')
+                    _drw = min(_dom_rw, float(ring_vw))
+                    _drh = min(_dom_rw, float(ring_hw))
+                    _dro = min(_dom_ro, float(ring_off))
+                    lines.append(f'add_pdn_ring -grid {{{grid_n}}} -layers "{ring_v} {ring_h}" -widths {{{_drw} {_drh}}} -spacings {{{_dom_rs} {_dom_rs}}} -core_offsets {{{_dro} {_dro}}}')
                 lines.extend([
-                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_bot -width {{0.48}} -followpins',
+                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins',
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{{d_pwr}}}',
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset + (s_pitch / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
                     f'add_pdn_connect -grid {{{grid_n}}} -layers "$_pdn_bot $_pdn_top"',
@@ -2956,7 +3024,8 @@ class Pipeline:
         _v_l_chk = pdn_spec.get("stripe_layer") or ic_cfg.get("v_stripe_layer") or ring_v
         _obs_base = list(_mpdn.get("obstruct_layers") or []) if isinstance(_mpdn, dict) else []
         _overrides = list(_mpdn.get("overrides") or []) if isinstance(_mpdn, dict) else []
-        _pg_rx = re.compile(SSAForge.get(pdk_name, "macro_pg_pin_regex", default="^(VPWR|VGND|VDD|VSS|vccd.*|vssd.*)$"), re.IGNORECASE)
+        _pp_rules = SSAForge.get_power_pin_rules(pdk_name)
+        _pg_rx = re.compile(f"{_pp_rules['macro_pg_power_regex']}|{_pp_rules['macro_pg_ground_regex']}", re.IGNORECASE)
 
         def _inspect_macro_lef(_m_obj):
             _m_lef = _m_obj.get("lef") if isinstance(_m_obj, dict) else getattr(_m_obj, "lef", None)
@@ -2998,6 +3067,9 @@ class Pipeline:
                                 pg_layers.add(_ly)
             return obs_layers, pg_layers
 
+        _macro_halo = float(_pdn_def["macro_halo"])
+        _macro_conn_pairs = list(_pdn_def.get("macro_connect_layers") or [])
+
         def _emit_macro_grid(_gname, _sel_clause, _mode, _obs_set, _pg_set, _extra_obs):
             _obs = list(dict.fromkeys(list(_extra_obs)))
             if _mode == "block_over_macros" and _h_l_chk not in _obs:
@@ -3010,29 +3082,33 @@ class Pipeline:
                         _obs.append(_ml)
             _obs_cl = f"-obstructions {{{' '.join(_obs)}}}" if _obs else ""
             _pg_top = next((l for l in (_h_l_chk, _v_l_chk, ic_cfg.get("pin_hor_layer"), ic_cfg.get("pin_ver_layer")) if l and l in _pg_set), None)
+            _m_conn_list = list(_macro_conn_pairs) if _macro_conn_pairs else [[_v_l_chk, _h_l_chk]]
             if _mode == "macro_ring_only" or (_mode == "auto" and _h_l_chk in _obs_set):
-                _mrw = min(2.0, float(ring_vw))
-                _mrh = min(2.0, float(ring_hw))
-                _mro = min(2.0, float(ring_off))
+                _mrw = min(float(_pdn_def["domain_ring_width"]), float(ring_vw))
+                _mrh = min(float(_pdn_def["domain_ring_width"]), float(ring_hw))
+                _mro = min(float(_pdn_def["domain_ring_offset"]), float(ring_off))
                 lines.extend([
-                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
+                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -halo {{{_macro_halo:g} {_macro_halo:g} {_macro_halo:g} {_macro_halo:g}}} {_obs_cl}',
                     f'add_pdn_ring -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}" -widths {{{_mrw} {_mrh}}} -spacings {{{ring_s} {ring_s}}} -core_offsets {{{_mro} {_mro}}}',
-                    f'add_pdn_connect -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}"',
                 ])
+                for _cp in _m_conn_list:
+                    lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_cp[0]} {_cp[1]}"')
                 if _pg_top and _pg_top not in (_v_l_chk, _h_l_chk):
                     lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_pg_top} {_v_l_chk}"')
             elif _mode == "block_over_macros":
                 lines.extend([
-                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -grid_over_pg_pins -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
-                    f'add_pdn_connect -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}"',
+                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -grid_over_pg_pins -halo {{{_macro_halo:g} {_macro_halo:g} {_macro_halo:g} {_macro_halo:g}}} {_obs_cl}',
                 ])
+                for _cp in _m_conn_list:
+                    lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_cp[0]} {_cp[1]}"')
                 if _pg_top and _pg_top not in (_v_l_chk, _h_l_chk):
                     lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_pg_top} {_v_l_chk}"')
             else:
                 lines.extend([
-                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -grid_over_pg_pins -halo {{2.0 2.0 2.0 2.0}} {_obs_cl}',
-                    f'add_pdn_connect -grid {{{_gname}}} -layers "{_v_l_chk} {_h_l_chk}"',
+                    f'define_pdn_grid -name {{{_gname}}} -macro {_sel_clause} -grid_over_pg_pins -halo {{{_macro_halo:g} {_macro_halo:g} {_macro_halo:g} {_macro_halo:g}}} {_obs_cl}',
                 ])
+                for _cp in _m_conn_list:
+                    lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_cp[0]} {_cp[1]}"')
                 if _pg_top and _pg_top not in (_v_l_chk, _h_l_chk):
                     lines.append(f'add_pdn_connect -grid {{{_gname}}} -layers "{_pg_top} {_v_l_chk}"')
 
@@ -3114,15 +3190,26 @@ class Pipeline:
         lines.extend(self._build_power_switch_pdn_feeders_tcl(resolved, pdk_name=pdk_name))
 
         if enable_trunks and mode == "chip":
+            _pad_trunks_cfg = SSAForge.require_capability("padring", pdk_name)
+            _pt_pins = _pad_trunks_cfg["pins"]
+            _pwr_mr = _pt_pins["pwr_master_regex"]
+            _gnd_mr = _pt_pins["gnd_master_regex"]
+            _min_pin_um = float(_pt_pins["min_pad_pin_um"])
+            _overhang_um = float(_pt_pins["trunk_overhang_um"])
+            _pin_h_lyr = ic_cfg["pin_hor_layer"]
             lines.extend([
                 "",
                 "# === DEDICATED POWER PAD TRUNK BRIDGES ===",
                 "proc _build_pad_trunks {trunk_layer_name trunk_width_dbu} {",
                 "    set blk [::ord::get_db_block]",
                 "    set tech [::ord::get_db_tech]",
+                "    set _dbu [expr {double([$tech getDbUnitsPerMicron])}]",
+                "    set _dbu2 [expr {$_dbu * $_dbu}]",
+                f"    set _min_pin_dbu [expr {{int(round({_min_pin_um:g} * $_dbu))}}]",
+                f"    set _vh [expr {{int(round({_overhang_um:g} * $_dbu))}}]",
                 f'    set m_vert [$tech findLayer "{ring_v}"]',
                 f'    set m_horiz [$tech findLayer "{ring_h}"]',
-                f'    set via3_4 [_silis_find_via_for_layers $tech "{ic_cfg.get("pin_hor_layer", ring_v)}" "{ring_v}"]',
+                f'    set via3_4 [_silis_find_via_for_layers $tech "{_pin_h_lyr}" "{ring_v}"]',
                 f'    set via4_5 [_silis_find_via_for_layers $tech "{ring_v}" "{ring_h}"]',
                 '    if {$m_vert eq "NULL" || $m_horiz eq "NULL"} { return }',
                 "",
@@ -3188,8 +3275,8 @@ class Pipeline:
                 "    foreach inst [$blk getInsts] {",
                 "        set iname [$inst getName]",
                 "        set mname [[$inst getMaster] getName]",
-                '        set is_vdd [string match "*vccd*" $mname]',
-                '        set is_vss [string match "*vssd*" $mname]',
+                f'        set is_vdd [string match "*{_pwr_mr}*" $mname]',
+                f'        set is_vss [string match "*{_gnd_mr}*" $mname]',
                 '        set is_dom_vdd [string match -nocase "pad_vdd_pd_*" $iname]',
                 "        if {!$is_vdd && !$is_vss && !$is_dom_vdd} { continue }",
                 "",
@@ -3217,7 +3304,7 @@ class Pipeline:
                 "",
                 "        # Locate actual core-facing power/ground metal pin geometry inside the IO pad to avoid blind center OBS shorts",
                 "        set xf [$inst getTransform]",
-                "        set tx $pcx; set ty $pcy; set pin_ly \"M3\"",
+                f'        set tx $pcx; set ty $pcy; set pin_ly "{_pin_h_lyr}"',
                 "        set best_area 0; set best_score -1",
                 "        foreach _pit [$inst getITerms] {",
                 "            set _pn [$_pit getNet]",
@@ -3227,14 +3314,14 @@ class Pipeline:
                 "                    set _gl [$_geo getTechLayer]",
                 "                    if {$_gl eq \"NULL\"} continue",
                 "                    set _gln [$_gl getName]",
-                "                    if {$_gln ne \"M3\" && $_gln ne \"M4\" && $_gln ne \"M5\"} continue",
+                f'                    if {{$_gln ne "{_pin_h_lyr}" && $_gln ne "{ring_v}" && $_gln ne "{ring_h}"}} continue',
                 "                    set _p1 [odb::new_Point [$_geo xMin] [$_geo yMin]]; set _p2 [odb::new_Point [$_geo xMax] [$_geo yMax]]",
                 "                    $xf apply $_p1; $xf apply $_p2",
                 "                    set _gx1 [expr {min([$_p1 getX], [$_p2 getX])}]; set _gx2 [expr {max([$_p1 getX], [$_p2 getX])}]",
                 "                    set _gy1 [expr {min([$_p1 getY], [$_p2 getY])}]; set _gy2 [expr {max([$_p1 getY], [$_p2 getY])}]",
                 "                    odb::delete_Point $_p1; odb::delete_Point $_p2",
                 "                    set _gw [expr {$_gx2 - $_gx1}]; set _gh [expr {$_gy2 - $_gy1}]",
-                "                    if {$_gw >= 2000 && $_gh >= 2000} {",
+                "                    if {$_gw >= $_min_pin_dbu && $_gh >= $_min_pin_dbu} {",
                 "                        set _cx_g [expr {($_gx1 + $_gx2) / 2}]; set _cy_g [expr {($_gy1 + $_gy2) / 2}]",
                 "                        # Prefer pads near core-facing inner edge and wide enough for full trunk width + overhang",
                 "                        set _edge_pref 0",
@@ -3242,7 +3329,7 @@ class Pipeline:
                 "                        if {$pad_side eq \"NORTH\"} { set _edge_pref [expr {-$_gy1}] }",
                 "                        if {$pad_side eq \"WEST\"}  { set _edge_pref $_gx2 }",
                 "                        if {$pad_side eq \"EAST\"}  { set _edge_pref [expr {-$_gx1}] }",
-                "                        set _sc [expr {($_gw * $_gh / 1000000.0) + ($_edge_pref / 1000.0)}]",
+                "                        set _sc [expr {($_gw * $_gh / $_dbu2) + ($_edge_pref / $_dbu)}]",
                 "                        if {$best_score < 0 || $_sc > $best_score} {",
                 "                            set best_score $_sc; set tx $_cx_g; set ty $_cy_g; set pin_ly $_gln",
                 "                        }",
@@ -3250,7 +3337,6 @@ class Pipeline:
                 "                }",
                 "            }",
                 "        }",
-                "        set _vh 400",
                 '        if {$pad_side eq "SOUTH"} {',
                 "            set ring_y $r_south_y($net_name); if {$ring_y == 0} { continue }",
                 '            odb::dbSBox_create $swire $m_vert [expr {$tx - $hw}] [expr {$ty - $_vh}] [expr {$tx + $hw}] [expr {$ring_y + $_vh}] "STRIPE"',
@@ -3673,8 +3759,9 @@ class Pipeline:
         4. Returns optimal die_area, core_margin, and placed regions.
         """
         import math
-        ROW_H = 2.72
-        SITE_W = 0.46
+        site_cfg = SSAForge.get_site_config(getattr(self.project, "pdk", None))
+        ROW_H = float(site_cfg["height"])
+        SITE_W = float(site_cfg["width"])
 
         sizes_data = self.get_sizes()
         total_std_area = max(1000.0, sizes_data.get("total_std_cell_area", 600000.0))
@@ -3773,7 +3860,7 @@ class Pipeline:
             "edge_assignments": edge_assignments,
             "pin_target": pin_target,
         }
-        lines = self._build_sky130_padring_lines(io_spec, die_w, die_h, include_io_lefs=True)
+        lines = self._build_padring_lines(io_spec, die_w, die_h, include_io_lefs=True)
         lines.extend([
             "set _blk [ord::get_db_block]",
             'if {[$_blk findNet "VDD"] eq "NULL"} { odb::dbNet_create $_blk "VDD" }',
@@ -3914,7 +4001,7 @@ class Pipeline:
             resolved = self._load_fps_power_spec()
             pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
 
-            post_gpl_lines = self._tcl_site_snap_helpers()
+            post_gpl_lines = self._tcl_site_snap_helpers(getattr(self.project, "pdk", None))
             # Re-synthesize power switches on real placed stdcell coordinates if adaptive_placement is enabled
             has_adaptive = any(d.get("adaptive_placement") for d in resolved.get("active_pds", [])) or resolved.get("psw_spec", {}).get("adaptive_placement", False)
             if has_adaptive:
@@ -5092,6 +5179,7 @@ prep -top {self.project.top_module}
         tile_w = (dx1 - dx0) / float(gw) if gw > 0 else 1.0
         tile_h = (dy1 - dy0) / float(gh) if gh > 0 else 1.0
 
+        dbu_per_um = float(getattr(parser, "dbu", None) or SSAForge.get_grid_config(getattr(self.project, "pdk", None))["dbu_per_micron"])
         comps = getattr(parser, "comps_map", {})
         masters = getattr(parser, "comp_masters", {})
 
@@ -5148,7 +5236,7 @@ prep -top {self.project.top_module}
                     rect = comps[name]
                     cx = int((rect.x() - dx0) / tile_w)
                     cy = int((rect.y() - dy0) / tile_h)
-                    source_coords.append((rect.x() / 1000.0, rect.y() / 1000.0))
+                    source_coords.append((rect.x() / dbu_per_um, rect.y() / dbu_per_um))
                     for ddy in range(-2, 3):
                         for ddx in range(-2, 3):
                             if 0 <= cx + ddx < gw and 0 <= cy + ddy < gh:
@@ -5219,8 +5307,8 @@ prep -top {self.project.top_module}
         raw_max = float(raw_grid.max()) if raw_grid.size > 0 else 0.0
         normalized = (raw_grid / raw_max) if raw_max > 0 else raw_grid.copy()
         peak_idx = np.unravel_index(np.argmax(raw_grid), raw_grid.shape)
-        peak_x_um = (dx0 + (peak_idx[1] + 0.5) * tile_w) / 1000.0
-        peak_y_um = (dy0 + (peak_idx[0] + 0.5) * tile_h) / 1000.0
+        peak_x_um = (dx0 + (peak_idx[1] + 0.5) * tile_w) / dbu_per_um
+        peak_y_um = (dy0 + (peak_idx[0] + 0.5) * tile_h) / dbu_per_um
 
         return {
             "type": heatmap_type,
@@ -5229,7 +5317,7 @@ prep -top {self.project.top_module}
             "raw_max": raw_max,
             "peak_index": (int(peak_idx[0]), int(peak_idx[1])),
             "peak_coord_um": (float(peak_x_um), float(peak_y_um)),
-            "die_bbox_um": [float(dx0/1000.0), float(dy0/1000.0), float(dx1/1000.0), float(dy1/1000.0)],
+            "die_bbox_um": [float(dx0 / dbu_per_um), float(dy0 / dbu_per_um), float(dx1 / dbu_per_um), float(dy1 / dbu_per_um)],
             "grid_size": (gw, gh),
         }
 

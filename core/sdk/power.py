@@ -91,7 +91,7 @@ class PowerSwitch:
         self,
         name: str,
         domain: str,
-        cell_master: str = "POWER_SWITCH",
+        cell_master: Optional[str] = None,
         input_supply_port: str = "vin",
         input_supply_net: str = "VDD",
         output_supply_port: str = "vout",
@@ -192,8 +192,8 @@ class PowerDomain:
         self.isolation_rules: List[IsolationRule] = []
         self.level_shifters: List[LevelShifterRule] = []
         self.area_box: Optional[List[float]] = None
-        self.site_type: str = "unithd"  # Default single-height site (2.72 um)
-        self.row_height: float = 2.72
+        self.site_type: Optional[str] = None
+        self.row_height: Optional[float] = None
         self.enable_physical_switch: bool = False
         self.switch_columns: int = 4
         self.switch_pitch: float = 40.0
@@ -230,7 +230,7 @@ class PowerDomain:
 
     def configure_power_switches(
         self,
-        cell_master: str = "POWER_SWITCH",
+        cell_master: Optional[str] = None,
         columns: int = 4,
         pitch_um: float = 40.0,
         control_port: str = "sleep",
@@ -239,7 +239,7 @@ class PowerDomain:
     ) -> None:
         """
         Enables and configures physical power switch insertion for this domain.
-        - cell_master: PDK power switch cell (e.g. 'POWER_SWITCH')
+        - cell_master: PDK power switch cell (resolved from SSAForge when None)
         - columns: Number of vertical power switch columns in the domain
         - pitch_um: Horizontal spacing between switch columns in microns
         - adaptive_placement: If True, centers power switch columns around the domain logic centroid.
@@ -253,7 +253,7 @@ class PowerDomain:
     def add_power_switch(
         self,
         name: Optional[str] = None,
-        cell_master: str = "POWER_SWITCH",
+        cell_master: Optional[str] = None,
         input_supply_port: str = "vin",
         input_supply_net: str = "VDD",
         output_supply_port: str = "vout",
@@ -292,7 +292,7 @@ class PowerDomain:
     def configure_daisy_chain(
         self,
         stages: int,
-        cell_master: str = "POWER_SWITCH",
+        cell_master: Optional[str] = None,
         input_supply_net: str = "VDD",
         output_supply_net: Optional[str] = None,
         base_control_net: Optional[str] = None
@@ -349,23 +349,23 @@ class PowerDomain:
         self.level_shifters.append(rule)
         return rule
 
-    def set_row_site(self, site_type: str = "unithd", height: Optional[float] = None) -> None:
+    def set_row_site(self, site_type: Optional[str] = None, height: Optional[float] = None, pdk_name: Optional[str] = None) -> None:
         """
-        Configures the standard cell row site and height for this power domain.
-        - 'unithd' (default): Single-height standard cells (2.72 um)
-        - 'unithddbl': Double-height power switch / dense logic cells (5.44 um)
+        Configures the standard cell row site and height for this power domain via SSAForge.
         """
-        self.site_type = str(site_type).strip()
+        from pdkmanagers.pdk.manager import SSAForge
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        self.site_type = str(site_type).strip() if site_type else site_cfg["name"]
         if height is not None:
             self.row_height = float(height)
-        elif self.site_type == "unithddbl":
-            self.row_height = 5.44
+        elif site_cfg.get("double_height_site") and self.site_type == site_cfg["double_height_site"]:
+            self.row_height = float(site_cfg.get("double_height") or (float(site_cfg["height"]) * 2.0))
         else:
-            self.row_height = 2.72
+            self.row_height = float(site_cfg["height"])
 
     def enable_physical_power_switches(self, enable: bool = True) -> None:
         """
-        Enables or disables physical power switch cell mapping (POWER_SWITCH) in OpenROAD.
+        Enables or disables physical power switch cell mapping in OpenROAD.
         When disabled (default), power domains use architectural mesh routing matching test-FPS-SoC.
         """
         self.enable_physical_switch = bool(enable)
@@ -380,7 +380,7 @@ class PowerDomain:
         if hierarchical_instance not in self.elements:
             self.elements.append(hierarchical_instance)
 
-    def set_power_switch(self, master: str = "POWER_SWITCH", control_port: str = "sleep", output_net: str = "") -> None:
+    def set_power_switch(self, master: Optional[str] = None, control_port: str = "sleep", output_net: str = "") -> None:
         self.power_switch_cell = master
         self.power_switch_ctrl = control_port
         self.power_switch_out = output_net or f"VDD_{self.name}"
@@ -424,8 +424,14 @@ class PowerNetwork:
                         elements=getattr(p, "elements", [])
                     )
                     if getattr(p, "gated", False) or getattr(p, "power_switch_master", None):
+                        pdk_n = getattr(project, "pdk", None)
+                        sw_m = getattr(p, "power_switch_master", None)
+                        if not sw_m:
+                            from pdkmanagers.pdk.manager import SSAForge
+                            sw_cfg = SSAForge.get_power_switch_config(pdk_n)
+                            sw_m = sw_cfg["master"] if sw_cfg else None
                         pd.set_power_switch(
-                            master=getattr(p, "power_switch_master", "POWER_SWITCH") or "POWER_SWITCH",
+                            master=sw_m,
                             control_port=getattr(p, "power_switch_control", "sleep") or "sleep",
                             output_net=getattr(p, "power_switch_output", f"VDD_{p.name}") or f"VDD_{p.name}"
                         )
@@ -587,6 +593,9 @@ class PowerNetwork:
 
             # Row site alignment (y1 and y2 must snap to row_height)
             row_h = pd.row_height
+            if row_h is None:
+                from pdkmanagers.pdk.manager import SSAForge
+                row_h = float(SSAForge.get_site_config(getattr(self.project, "pdk", None))["height"])
             for y_val, label in [(y1, "y1"), (y2, "y2")]:
                 k = y_val / row_h
                 if abs(k - round(k)) > 1e-3:

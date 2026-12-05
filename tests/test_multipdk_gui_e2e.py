@@ -5,6 +5,7 @@ import unittest
 os.environ.setdefault("SILIS_HEADLESS_TEST", "1")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PyQt6.QtCore import QRectF
 from PyQt6.QtWidgets import QApplication
 from sdk import create_project
 from backendflow.floorplanner.floorplanner import InteractiveFloorplannerWidget
@@ -21,12 +22,18 @@ class TestMultiPDKGuiE2E(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 proj = create_project(name=f"gui_{pdk}", pdk=pdk, top="counter8", loc=tmp)
-                fp = InteractiveFloorplannerWidget()
+                fp = InteractiveFloorplannerWidget(
+                    project_config={
+                        "project_file": proj.proj_file,
+                        "pdk": pdk,
+                        "top_module": "counter8",
+                    }
+                )
                 fp.pdk_name = pdk
                 fp.sdk_project = proj
                 fp.floorplan_initialized = True
-                fp.die_rect.setRect(0, 0, 200, 200)
-                fp.core_rect.setRect(10, 10, 180, 180)
+                fp.die_rect = QRectF(0, 0, 200, 200)
+                fp.core_rect = QRectF(10, 10, 180, 180)
                 titles = [fp.inspector_tabs.tabText(i) for i in range(fp.inspector_tabs.count())]
                 self.assertEqual(titles, ["Floorplan", "Power", "PDN", "I/O & Pads", "Execution & Live TCL"])
                 tcl = fp.generate_floorplan_tcl(apply=False)

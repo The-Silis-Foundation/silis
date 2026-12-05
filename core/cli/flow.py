@@ -633,12 +633,19 @@ if {{[file exists "{upf_file}"]}} {{ read_upf -file "{upf_file}" }}
 """
             dom_areas_tcl = os.path.join(root, "results", "domain_areas.tcl").replace("\\", "/")
             dom_areas_cmd = f'if {{[file exists "{dom_areas_tcl}"]}} {{ catch {{ source "{dom_areas_tcl}" }} }}\n' if os.path.isfile(dom_areas_tcl) else ""
+            from pdkmanagers.pdk.manager import SSAForge
+            _pdk_n = (self.config.get("pdk") if isinstance(self.config, dict) else None) or getattr(self.ide, "pdk_name", None)
+            _pad_cfg = SSAForge.get_padring_config(_pdk_n)
+            _fake_io_sites = ""
+            if _pad_cfg:
+                _fake_io_sites = (
+                    f"make_fake_io_site -name {_pad_cfg['site_name']} -width {float(_pad_cfg['site_w']):g} -height {float(_pad_cfg['site_h']):g}\n"
+                    f"make_fake_io_site -name {_pad_cfg['corner_site_name']} -width {float(_pad_cfg['corner_w']):g} -height {float(_pad_cfg['corner_h']):g}\n"
+                )
             tcl = f"""set_thread_count [exec nproc]
 read_lef "{self.ide.active_pdk['tlef']}"
 read_lef "{self.ide.active_pdk['lef']}"
-{io_lef_cmd}{macro_lef_cmd}{lib_cmd}make_fake_io_site -name IO_SITE -width 1 -height 200
-make_fake_io_site -name IO_CSITE -width 200 -height 204
-read_def "{def_path}"
+{io_lef_cmd}{macro_lef_cmd}{lib_cmd}{_fake_io_sites}read_def "{def_path}"
 read_sdc "{sdc_path}"
 {upf_resume_cmd}{dom_areas_cmd}
 """

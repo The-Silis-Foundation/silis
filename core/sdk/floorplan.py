@@ -587,10 +587,13 @@ class Floorplan:
     def _get_site_grid_origin(self) -> Tuple[float, float, float, float]:
         """Returns (row_origin_x, row_origin_y, site_width, row_height) aligned with DEF ROW_0."""
         import math
+        from pdkmanagers.pdk.manager import SSAForge
+        pdk_name = getattr(self.project, "pdk", None)
+        site_cfg = SSAForge.get_site_config(pdk_name)
         rh = self.site_row_height or self._resolve_site_row_height()
         if rh <= 0.0:
-            rh = 2.72
-        site_w = 0.460
+            rh = float(site_cfg["height"])
+        site_w = float(site_cfg["width"])
         cx1 = self.margins.left if self.margins else 0.0
         cy1 = self.margins.bottom if self.margins else 0.0
         row_origin_x = round(math.ceil(cx1 / site_w) * site_w, 3)
@@ -650,7 +653,8 @@ class Floorplan:
         """Adds a physical power switch cell inside a switched power domain."""
         if not master:
             from pdkmanagers.pdk.manager import SSAForge
-            master = SSAForge.get_power_cell_config(getattr(self.project, "pdk", None)).get("power_switch", {}).get("master", "POWER_SWITCH")
+            sw_cfg = SSAForge.require_capability("power_switches", getattr(self.project, "pdk", None))
+            master = sw_cfg["master"]
         _, row_origin_y, _, rh = self._get_site_grid_origin()
         r_idx = int(round((y - row_origin_y) / rh))
         orient = Orientation.MX if (r_idx % 2 == 1) else Orientation.R0
@@ -941,36 +945,44 @@ class Floorplan:
         if self.die_width <= 0.0 or self.die_height <= 0.0:
             return 0
 
-        fill_defs = [
-            ("io_pad_com_bus_slice_20um", 20.0),
-            ("io_pad_com_bus_slice_10um", 10.0),
-            ("io_pad_com_bus_slice_5um", 5.0),
-            ("io_pad_com_bus_slice_1um", 1.0),
-        ]
+        from pdkmanagers.pdk.manager import SSAForge
+        pad_cfg = SSAForge.require_capability("padring", getattr(self.project, "pdk", None))
+        fill_masters = pad_cfg["masters"].get("fillers", [])
+        fill_defs = []
+        for fm in fill_masters:
+            import re as _re_f
+            m_um = _re_f.search(r"(\d+(?:\.\d+)?)um", fm)
+            w_um = float(m_um.group(1)) if m_um else 1.0
+            fill_defs.append((fm, w_um))
+        if not fill_defs:
+            return 0
         mfg = self.manufacturing_grid
         die_w = self.die_width
         die_h = self.die_height
-        corner_w = 200.0
-        corner_h = 204.0
-        pad_depth = 197.965
+        corner_w = float(pad_cfg["corner_w"])
+        corner_h = float(pad_cfg["corner_h"])
+        pad_depth = float(pad_cfg["site_h"]) - 2.035
 
         south_pads = []
         north_pads = []
         west_pads = []
         east_pads = []
 
+        _sig_bi = pad_cfg["masters"].get("sig_bi", "")
+        _sig_in = pad_cfg["masters"].get("sig_in", "")
+        _pad_w_cfg = float(pad_cfg["pad_width"])
         for name, comp in list(self.extra_components.items()):
             m = comp.get("master", "")
-            if "slice" in m or "com_bus" in m:
+            if m in fill_masters or "slice" in m or "fill" in m:
                 continue
             x, y = comp["x"], comp["y"]
-            w = 80.0
-            if "corner" in m:
+            w = _pad_w_cfg
+            if "corner" in m or m == pad_cfg["masters"].get("corner", ""):
                 continue
-            elif "gpiov2" in m:
-                w = 80.0
+            elif m and (m == _sig_bi or m == _sig_in):
+                w = _pad_w_cfg
             elif "pad" in m or "io" in m:
-                w = 75.0
+                w = _pad_w_cfg - 5.0 if _pad_w_cfg > 10.0 else _pad_w_cfg
 
             if y <= 5.0 and 190.0 <= x <= (die_w - 190.0):
                 south_pads.append((x, x + w))
@@ -1274,12 +1286,13 @@ class Floorplan:
                     for mf in sorted(glob.glob(os.path.join(proj_root, "macros", "*.lef"))):
                         tcl_cmds.append(f'read_lef "{mf}"')
                 for m in getattr(self.project, "macros", []):
-                    mf = os.path.join(pdk_base, "sky130A", "libs.ref", "sram_macro_macros", "lef", f"{m}.lef")
+                    mf = os.path.join(pdk_base, pdk_name, "libs.ref", "sram_macro_macros", "lef", f"{m}.lef")
                     if os.path.isfile(mf):
                         tcl_cmds.append(f'read_lef "{mf}"')
-            if os.path.isfile(fd_io_lef) or os.path.isfile(ef_io_lef):
-                tcl_cmds.append("make_fake_io_site -name IO_SITE -width 1 -height 200")
-                tcl_cmds.append("make_fake_io_site -name IO_CSITE -width 200 -height 204")
+            pad_cfg = SSAForge.get_padring_config(pdk_name)
+            if pad_cfg and (os.path.isfile(fd_io_lef) or os.path.isfile(ef_io_lef)):
+                tcl_cmds.append(f"make_fake_io_site -name {pad_cfg['site_name']} -width {float(pad_cfg['site_w']):g} -height {float(pad_cfg['site_h']):g}")
+                tcl_cmds.append(f"make_fake_io_site -name {pad_cfg['corner_site_name']} -width {float(pad_cfg['corner_w']):g} -height {float(pad_cfg['corner_h']):g}")
             tcl_cmds.append(f'read_def "{target_def}"')
             from .pipeline import Pipeline
             from .opendb_bridge import resolve_openroad_bin
@@ -1510,12 +1523,16 @@ class Floorplan:
     def export_tcl(self, path: str) -> None:
         """Exports physical floorplan initialization and macro placement TCL script."""
         import os
+        from pdkmanagers.pdk.manager import SSAForge
+        pdk_name = getattr(self.project, "pdk", None) if self.project else None
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        site_name = site_cfg["name"]
         cx1, cy1, cx2, cy2 = self.get_core_bbox()
         tcl = [
             "# Generated by Silis Floorplan Engine (IEEE 1801 / OpenROAD)",
             f"initialize_floorplan -die_area {{ 0.000 0.000 {self.die_width:.3f} {self.die_height:.3f} }} \\",
             f"                     -core_area {{ {cx1:.3f} {cy1:.3f} {cx2:.3f} {cy2:.3f} }} \\",
-            f"                     -site unithd",
+            f"                     -site {site_name}",
         ]
         for inst in self.macros.values():
             tcl.append(f"place_macro -inst_name {inst.name} -macro_name {inst.master} -location {{ {inst.x:.3f} {inst.y:.3f} }} -orient {inst.orientation.value}")
@@ -1548,7 +1565,10 @@ class Floorplan:
             "N": "N", "S": "S", "W": "W", "E": "E",
             "FN": "FN", "FS": "FS", "FW": "FW", "FE": "FE",
         }
-        dbu = 1000
+        from pdkmanagers.pdk.manager import SSAForge
+        pdk_name = getattr(self.project, "pdk", None) if self.project else None
+        site_cfg = SSAForge.get_site_config(pdk_name)
+        dbu = int(SSAForge.get_grid_config(pdk_name)["dbu_per_micron"])
         top_name = getattr(self.project, "top_module", "top") if self.project else "top"
         die_w_dbu = int(round(self.die_width * dbu))
         die_h_dbu = int(round(self.die_height * dbu))
@@ -1569,10 +1589,11 @@ class Floorplan:
         ]
 
         # 1. Standard Cell Site Rows (ROWS)
-        site_name = getattr(self, "site_name", "unithd")
+        site_name = getattr(self, "site_name", None) or site_cfg["name"]
+        dbl_site_name = site_cfg.get("double_height_site", "")
         site_h = self._resolve_site_row_height()
         site_h_dbu = int(round(site_h * dbu))
-        site_w = 0.460
+        site_w = float(site_cfg["width"])
         site_w_dbu = int(round(site_w * dbu))
         
         row_x_dbu = int(math.ceil(cx1_dbu / site_w_dbu)) * site_w_dbu
@@ -1586,13 +1607,12 @@ class Floorplan:
             r_y = row_y_dbu + r_idx * site_h_dbu
             r_orient = "FS" if (r_idx % 2 == 1) else "N"
             lines.append(f"ROW ROW_{r_idx} {site_name} {row_x_dbu} {r_y} {r_orient} DO {num_sites} BY 1 STEP {site_w_dbu} 0 ;")
-            if r_idx % 2 == 0:
-                lines.append(f"ROW ROW_{r_idx}_dbl unithddbl {row_x_dbu} {r_y} N DO {num_sites} BY 1 STEP {site_w_dbu} 0 ;")
+            if r_idx % 2 == 0 and dbl_site_name:
+                lines.append(f"ROW ROW_{r_idx}_dbl {dbl_site_name} {row_x_dbu} {r_y} N DO {num_sites} BY 1 STEP {site_w_dbu} 0 ;")
 
         # 2. Manufacturing Routing Tracks (TRACKS)
-        from pdkmanagers.pdk.manager import SSAForge
-        _mstack = SSAForge.get_metal_stack(getattr(self.project, "pdk", None))
-        _dbu_val = int(SSAForge.get_site_config(getattr(self.project, "pdk", None)).get("dbu", 1000))
+        _mstack = SSAForge.get_metal_stack(pdk_name)
+        _dbu_val = dbu
         tracks_spec = []
         for _ml in _mstack:
             _p_dbu = max(1, int(round(float(_ml.get("pitch_um", 0.46)) * _dbu_val)))
@@ -1754,7 +1774,7 @@ class Floorplan:
                 placed_names.add(iname)
                 continue
 
-            cw_um = cell_sizes.get(cmaster, (1.380, 2.720))[0]
+            cw_um = cell_sizes.get(cmaster, (3.0 * site_w, site_h))[0]
             cell_w_dbu = int(round(cw_um * dbu))
             cell_w_dbu = max(site_w_dbu, int(math.ceil(cell_w_dbu / site_w_dbu)) * site_w_dbu)
 
@@ -1868,13 +1888,18 @@ class Floorplan:
             lines.append("END BLOCKAGES")
 
         # 7. Power Distribution Network (SPECIALNETS)
-        _ic_pdn = SSAForge.get_interconnect(getattr(self.project, "pdk", None))
-        _rail_l = _ic_pdn.get("rail_layer", "M1")
-        _v_l = _ic_pdn.get("v_stripe_layer", "M4")
-        _h_l = _ic_pdn.get("h_stripe_layer", "M5")
+        _ic_pdn = SSAForge.get_interconnect(pdk_name)
+        _pp_pdn = SSAForge.get_power_pin_rules(pdk_name)
+        _std_p = _pp_pdn["std_power_regex"].strip("^$").split("|")[0]
+        _mac_p = _pp_pdn["macro_pg_power_regex"].strip("^$").split("|")[0]
+        _std_g = _pp_pdn["std_ground_regex"].strip("^$").split("|")[0]
+        _mac_g = _pp_pdn["macro_pg_ground_regex"].strip("^$").split("|")[0]
+        _rail_l = _ic_pdn["rail_layer"]
+        _v_l = _ic_pdn["v_stripe_layer"]
+        _h_l = _ic_pdn["h_stripe_layer"]
         sp_lines = ["SPECIALNETS 2 ;"]
         # VDD
-        sp_lines.append("    - VDD ( * VPWR ) ( * vccd1 ) + USE POWER")
+        sp_lines.append(f"    - VDD ( * {_std_p} ) ( * {_mac_p} ) + USE POWER")
         first_segment = True
         for r_idx in range(num_rows):
             r_y = cy1_dbu + r_idx * site_h_dbu
@@ -1895,7 +1920,7 @@ class Floorplan:
         sp_lines.append("      ;")
 
         # VSS
-        sp_lines.append("    - VSS ( * VGND ) ( * vssd1 ) + USE GROUND")
+        sp_lines.append(f"    - VSS ( * {_std_g} ) ( * {_mac_g} ) + USE GROUND")
         first_segment = True
         for r_idx in range(num_rows):
             r_y = cy1_dbu + r_idx * site_h_dbu

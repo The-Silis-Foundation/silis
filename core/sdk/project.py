@@ -1075,8 +1075,14 @@ class Project:
                     # Strip `ifdef USE_POWER_PINS ... `endif blocks
                     vclean = re.sub(r'`ifdef\s+USE_POWER_PINS.*?`endif', '', vtxt, flags=re.S)
                     port_lines = []
+                    from pdkmanagers.pdk.manager import SSAForge
+                    _pp = SSAForge.get_power_pin_rules(self.pdk)
+                    _pg_rx = re.compile(
+                        f"{_pp['std_power_regex']}|{_pp['std_ground_regex']}|{_pp['macro_pg_power_regex']}|{_pp['macro_pg_ground_regex']}|^(vdd|gnd)$",
+                        re.IGNORECASE,
+                    )
                     for pdir, prange, pname in re.findall(r'\b(input|output|inout)\s+(?:wire\s+|reg\s+)?(\[[^\]]+\])?\s*(\w+)', vclean):
-                        if pname in ("vccd1", "vssd1", "vdd", "gnd", "VPWR", "VGND"):
+                        if _pg_rx.match(pname):
                             continue
                         rng = prange.strip() if prange else ""
                         if rng:
