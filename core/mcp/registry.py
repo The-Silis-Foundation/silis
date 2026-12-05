@@ -185,14 +185,20 @@ class SilisMCPContext:
                 raise RuntimeError(f"No active Silis project. Call project_manage(action='load' or 'create') first.{detail}")
             return self._project, self._pipeline
 
-    def _sync_ide_project(self, proj_root: str) -> None:
+    def _sync_ide_project(self, proj_root: str, pdk_id: Optional[str] = None) -> None:
         if self.ide is None or not proj_root:
             return
+        target_pdk = pdk_id or (getattr(self._project, "pdk", None) if self._project is not None else None)
         def _do():
             if hasattr(self.ide, "open_project"):
                 cur = os.path.abspath(getattr(self.ide, "cwd", "") or "")
                 if cur != os.path.abspath(proj_root):
                     self.ide.open_project(proj_root)
+            if target_pdk and hasattr(self.ide, "set_active_pdk"):
+                cur_pdk = getattr(self.ide, "active_pdk", None)
+                cur_name = cur_pdk.get("name") if isinstance(cur_pdk, dict) else (str(cur_pdk) if cur_pdk else "")
+                if str(cur_name).lower() != str(target_pdk).lower():
+                    self.ide.set_active_pdk(target_pdk)
         self._run_gui(_do)
 
     def _route_gui(
@@ -472,7 +478,7 @@ class SilisMCPContext:
                         pass
             with self._lock:
                 self._bind_project(proj.root_dir)
-            self._sync_ide_project(proj.root_dir)
+            self._sync_ide_project(proj.root_dir, proj.pdk)
             return self._envelope("project_create", t0, {"project": proj.to_dict()})
         if action == "load":
             import uuid as _uuid
@@ -483,7 +489,7 @@ class SilisMCPContext:
             path_or_name = args.get("path") or args.get("name")
             with self._lock:
                 proj, _ = self._bind_project(path_or_name)
-            self._sync_ide_project(proj.root_dir)
+            self._sync_ide_project(proj.root_dir, proj.pdk)
             return self._envelope("project_load", t0, {"project": proj.to_dict()})
         if action == "summary":
             proj, _ = self._require_project()

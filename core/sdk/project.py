@@ -1034,6 +1034,13 @@ class Project:
             self.config["upf_file"] = self.upf_file
         if hasattr(self, "pin_order_file") and self.pin_order_file:
             self.config["pin_order_file"] = self.pin_order_file
+        try:
+            from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+            _lock = PDKSetupAgent().get_pdk_lock(self.pdk)
+            if _lock is not None:
+                self.config["pdk_lock"] = _lock
+        except Exception:
+            pass
 
         with open(target_file, "w") as f:
             json.dump(self.config, f, indent=4)

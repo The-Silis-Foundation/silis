@@ -362,6 +362,73 @@ class PDKSetupAgent:
     def list_installed(self) -> Dict[str, Any]:
         return self._read_state().get("pdks", {})
 
+    def get_pdk_lock(self, pdk_id: str) -> Optional[Dict[str, Any]]:
+        """Returns pinned lock metadata for an installed PDK from state.json, or None if unrecorded."""
+        if not pdk_id:
+            return None
+        installed = self.list_installed()
+        matched_id = pdk_id if pdk_id in installed else next(
+            (k for k in installed if k.lower() == str(pdk_id).lower()), None
+        )
+        if not matched_id:
+            return None
+        entry = installed.get(matched_id) or {}
+        active_ver = entry.get("active_version")
+        if not active_ver:
+            return None
+        vinfo = (entry.get("versions") or {}).get(active_ver) or {}
+        return {
+            "pdk": matched_id,
+            "active_version": active_ver,
+            "config_sha256": vinfo.get("config_sha256", ""),
+            "files_fingerprint": vinfo.get("files_fingerprint", ""),
+        }
+
+    def check_pdk_lock(
+        self, pdk_lock: Optional[Dict[str, Any]], pdk_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Compares a saved pdk_lock dict against currently installed PDK state in state.json."""
+        if not pdk_lock or not isinstance(pdk_lock, dict):
+            actual = self.get_pdk_lock(pdk_id) if pdk_id else None
+            return {
+                "ok": True,
+                "status": "UNPINNED",
+                "expected": None,
+                "actual": actual,
+                "message": "Project has no pinned pdk_lock (legacy/unpinned).",
+            }
+        target_pdk = pdk_lock.get("pdk") or pdk_id or ""
+        actual = self.get_pdk_lock(target_pdk) if target_pdk else None
+        if actual is None:
+            return {
+                "ok": False,
+                "status": "MISSING",
+                "expected": pdk_lock,
+                "actual": None,
+                "message": f"Pinned PDK '{target_pdk}' (version {pdk_lock.get('active_version')}) is not installed.",
+            }
+        mismatches = []
+        for field in ("active_version", "config_sha256", "files_fingerprint"):
+            exp_val = pdk_lock.get(field)
+            act_val = actual.get(field)
+            if exp_val and act_val != exp_val:
+                mismatches.append(f"{field}: expected {exp_val}, got {act_val}")
+        if mismatches:
+            return {
+                "ok": False,
+                "status": "DRIFT",
+                "expected": pdk_lock,
+                "actual": actual,
+                "message": f"PDK '{target_pdk}' drift detected ({'; '.join(mismatches)}).",
+            }
+        return {
+            "ok": True,
+            "status": "MATCH",
+            "expected": pdk_lock,
+            "actual": actual,
+            "message": f"PDK '{target_pdk}' matches pinned lock ({actual.get('active_version')}).",
+        }
+
     def _load_pdk_config(self, pdk_id: str) -> Dict[str, Any]:
         cpath = self.ssa_dir / "pdks" / pdk_id / "config.json"
         if not cpath.is_file():

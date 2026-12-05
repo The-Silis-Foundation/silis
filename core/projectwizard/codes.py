@@ -288,10 +288,13 @@ class Page5SiliconTarget(QWizardPage):
 
         self.pdk_combo = QComboBox()
         self.pdk_mgr = PDKManager()
-        if self.pdk_mgr.configs:
-            self.pdk_combo.addItems([cfg['name'] for cfg in self.pdk_mgr.configs])
-        else:
-            self.pdk_combo.addItems(["sky130_fd_sc_hd"])
+        self.pdk_mgr.load_ssa_configs()
+        from pdkmanagers.pdk.manager import SSAForge
+        ssa_names = list(SSAForge.list_pdks()) if hasattr(SSAForge, "list_pdks") else []
+        cfg_names = [cfg['name'] for cfg in self.pdk_mgr.configs]
+        combo_items = list(dict.fromkeys(ssa_names + cfg_names))
+        if combo_items:
+            self.pdk_combo.addItems(combo_items)
         
         pdk_layout = QHBoxLayout()
         pdk_layout.addWidget(self.pdk_combo)
@@ -309,7 +312,6 @@ class Page5SiliconTarget(QWizardPage):
         macro_layout.addWidget(self.macro_list)
         
         btn_catalog = QPushButton("Open IP Catalog\n(Shopping Cart)")
-        btn_catalog.setStyleSheet("background: #0078D7; color: white; font-weight: bold; padding: 10px;")
         btn_catalog.clicked.connect(self.open_catalog)
         macro_layout.addWidget(btn_catalog)
         layout.addLayout(macro_layout)
@@ -318,39 +320,43 @@ class Page5SiliconTarget(QWizardPage):
         dlg = PDKSelector(self.pdk_mgr, self)
         dlg.exec()
         self.pdk_mgr = PDKManager()
+        self.pdk_mgr.load_ssa_configs()
         self.pdk_combo.blockSignals(True)
         self.pdk_combo.clear()
         if self.pdk_mgr.configs:
             self.pdk_combo.addItems([cfg['name'] for cfg in self.pdk_mgr.configs])
-        else:
-            self.pdk_combo.addItems(["sky130_fd_sc_hd"])
         self.pdk_combo.blockSignals(False)
 
     def open_catalog(self):
         sel_name = self.pdk_combo.currentText()
-        cfg = next((c for c in self.pdk_mgr.configs if c['name'] == sel_name), None)
-        if not cfg: 
+        cfg = next((c for c in self.pdk_mgr.configs if c['name'].lower() == sel_name.lower()), None)
+        if not cfg:
+            from pdkmanagers.pdk.manager import SSAForge
+            pp = SSAForge.get_pdk_paths(sel_name)
+            if pp:
+                cfg = {
+                    "name": sel_name,
+                    "root": pp.get("pdk_root", ""),
+                    "tlef": pp.get("tech_lef", ""),
+                    "lef": pp.get("std_cell_lef", ""),
+                    "lib": pp.get("liberty", ""),
+                    "gds": pp.get("std_cell_gds", ""),
+                    "tech": pp.get("magic_tech", ""),
+                }
+        if not cfg:
             QMessageBox.warning(self, "Warning", "Select a valid PDK first.")
             return
 
-        lib_path = cfg.get('lib', '')
-        if "libs.ref" in lib_path:
-            try:
-                volare_base = lib_path.split("libs.ref")[0]
-                stdcell_name = lib_path.split("libs.ref/")[1].split("/")[0]
-                needs_save = False
-                if not cfg.get('tlef'):
-                    tlefs = glob.glob(os.path.join(volare_base, "libs.ref", stdcell_name, "techlef", "*__nom.tlef"))
-                    if tlefs: cfg['tlef'] = tlefs[0]; needs_save = True
-                if not cfg.get('gds'):
-                    gdss = glob.glob(os.path.join(volare_base, "libs.ref", stdcell_name, "gds", "*.gds"))
-                    if gdss: cfg['gds'] = gdss[0]; needs_save = True
-                if not cfg.get('tech'):
-                    techs = glob.glob(os.path.join(volare_base, "libs.tech", "magic", "*.tech"))
-                    if techs: cfg['tech'] = techs[0]; needs_save = True
-                if needs_save: self.pdk_mgr.update_config(cfg)
-            except Exception:
-                pass
+        from pdkmanagers.pdk.manager import SSAForge
+        pp = SSAForge.get_pdk_paths(sel_name)
+        if pp:
+            needs_save = False
+            for src_k, dst_k in (("tech_lef", "tlef"), ("std_cell_lef", "lef"), ("liberty", "lib"), ("std_cell_gds", "gds"), ("magic_tech", "tech")):
+                if not cfg.get(dst_k) and pp.get(src_k):
+                    cfg[dst_k] = pp[src_k]
+                    needs_save = True
+            if needs_save:
+                self.pdk_mgr.update_config(cfg)
             
         dlg = MacroPickerWidget(cfg, self.pdk_mgr, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:

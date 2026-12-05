@@ -55,7 +55,6 @@ from config import (
 from editor.editor import CommandPalette, FileSearchPalette, VSCodeEditorTabs, ScintillaEditor
 from terminal.terminal import VSCodeTerminalWidget
 from pdkmanagers.pdk.manager import SSAForge, PDKManager, PDKSelector
-from pdkmanagers.volare import VolareManagerWidget
 from backendflow.siliconpeeker.peeker import DEFParser, FastSiliconPeeker
 from signalpeeker.code import SignalPeeker
 from schematicviewer.graphiccanvas import SchematicTab
@@ -422,12 +421,6 @@ class SettingsDialog(QDialog):
         # --- TAB 1: General (Keybinds) ---
         t_gen = QWidget(); form = QFormLayout(t_gen)
         
-        # Fallback Lib
-        self.e_pdk = QLineEdit(self.ide.pdk_path)
-        btn_b = QPushButton("..."); btn_b.clicked.connect(lambda: self.e_pdk.setText(QFileDialog.getOpenFileName(self, "Lib", "", "*.lib")[0]))
-        form.addRow("Fallback Lib:", self.e_pdk)
-        form.addRow("", btn_b)
-        
         # Keybinds
         self.bind_edits = {}
         form.addRow(QLabel("<b>Shortcut Keys (Post-Backtick `):</b>"))
@@ -534,19 +527,104 @@ class SettingsDialog(QDialog):
         
         self.tabs.addTab(t_app, "Appearance")
         
-        # --- TAB 2: Volare Manager ---
-        self.volare_wid = VolareManagerWidget(self)
-        self.tabs.addTab(self.volare_wid, "Volare (PDK Version Control)")
+        # --- TAB 2: SSA PDK Manager ---
+        self.ssa_pdk_wid = self._build_ssa_pdk_tab()
+        self.tabs.addTab(self.ssa_pdk_wid, "PDK Manager (SSA)")
         
         # --- Bottom Buttons ---
         bbox = QHBoxLayout()
-        btn_save = QPushButton("Save & Close"); btn_save.setStyleSheet("padding: 8px;")
+        btn_save = QPushButton("Save & Close")
         btn_save.clicked.connect(self.save_and_close)
         bbox.addStretch(); bbox.addWidget(btn_save)
         layout.addLayout(bbox)
 
+    def _build_ssa_pdk_tab(self):
+        """Builds a stock Qt6 SSA PDK Manager tab backed by PDKSetupAgent."""
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        hdr = QLabel("Installed & Synced SSA PDKs (~/.silis/state.json)")
+        lay.addWidget(hdr)
+
+        self.ssa_pdk_list = QListWidget()
+        lay.addWidget(self.ssa_pdk_list)
+
+        btn_row = QHBoxLayout()
+        btn_refresh = QPushButton("Refresh Status")
+        btn_sync = QPushButton("Sync Remote Index")
+        btn_verify = QPushButton("Verify Selected")
+        btn_activate = QPushButton("Set Active PDK")
+        btn_row.addWidget(btn_refresh)
+        btn_row.addWidget(btn_sync)
+        btn_row.addWidget(btn_verify)
+        btn_row.addWidget(btn_activate)
+        btn_row.addStretch()
+        lay.addLayout(btn_row)
+
+        self.ssa_pdk_status = QLabel("Ready.")
+        lay.addWidget(self.ssa_pdk_status)
+
+        def _refresh():
+            self.ssa_pdk_list.clear()
+            try:
+                from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+                ag = PDKSetupAgent()
+                installed = ag.list_installed()
+                if not installed:
+                    self.ssa_pdk_list.addItem("(No installed PDKs recorded in state.json)")
+                for pid, meta in sorted(installed.items()):
+                    ver = meta.get("active_version", "unknown")
+                    self.ssa_pdk_list.addItem(f"{pid}  [active: {ver}]")
+                self.ssa_pdk_status.setText(f"Found {len(installed)} installed PDK(s).")
+            except Exception as exc:
+                self.ssa_pdk_status.setText(f"Error reading SSA state: {exc}")
+
+        def _sync():
+            try:
+                from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+                synced = PDKSetupAgent().sync()
+                self.ide.pdk_mgr.load_ssa_configs()
+                _refresh()
+                self.ssa_pdk_status.setText(f"Synced SSA index: {', '.join(synced)}")
+            except Exception as exc:
+                self.ssa_pdk_status.setText(f"Sync error: {exc}")
+
+        def _selected_pdk_id():
+            item = self.ssa_pdk_list.currentItem()
+            if not item:
+                return None
+            txt = item.text().strip()
+            if txt.startswith("("):
+                return None
+            return txt.split()[0]
+
+        def _verify():
+            pid = _selected_pdk_id()
+            if not pid:
+                self.ssa_pdk_status.setText("Select an installed PDK first.")
+                return
+            try:
+                from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+                res = PDKSetupAgent().verify(pid, deep=False)
+                self.ssa_pdk_status.setText(f"{pid}: {res.get('status', 'OK')} ({res.get('root', '')})")
+            except Exception as exc:
+                self.ssa_pdk_status.setText(f"Verify failed for {pid}: {exc}")
+
+        def _activate():
+            pid = _selected_pdk_id()
+            if not pid:
+                self.ssa_pdk_status.setText("Select an installed PDK first.")
+                return
+            self.ide.set_active_pdk(pid)
+            self.ssa_pdk_status.setText(f"Active PDK set to {pid}.")
+
+        btn_refresh.clicked.connect(_refresh)
+        btn_sync.clicked.connect(_sync)
+        btn_verify.clicked.connect(_verify)
+        btn_activate.clicked.connect(_activate)
+        _refresh()
+        return w
+
     def save_and_close(self):
-        self.ide.pdk_path = self.e_pdk.text()
         for name, e in self.bind_edits.items():
             self.ide.key_map[name] = e.text().lower()
             
@@ -840,9 +918,69 @@ class SynthesisConfirmDialog(QDialog):
 
 
 class SilisIDE(QMainWindow):
+    def _resolve_pdk_config(self, pdk_name):
+        """Resolves a PDK ID or alias to a config dict via SSA without crawl_volare()."""
+        if not pdk_name:
+            return None
+        name_str = str(pdk_name).strip()
+        try:
+            canon = SSAForge.resolve_pdk_key(name_str) or name_str
+        except Exception:
+            canon = name_str
+
+        def _match_configs(configs):
+            for key in (name_str.lower(), canon.lower()):
+                for cfg in configs:
+                    cname = str(cfg.get("name", "")).lower()
+                    if cname == key:
+                        return cfg
+            for key in (name_str.lower(), canon.lower()):
+                for cfg in configs:
+                    cname = str(cfg.get("name", "")).lower()
+                    fam = str(cfg.get("family", "")).lower()
+                    if key == fam or (len(key) >= 4 and cname.startswith(key)):
+                        return cfg
+            return None
+
+        target = _match_configs(self.pdk_mgr.configs)
+        if not target:
+            try:
+                self.pdk_mgr.load_ssa_configs()
+            except Exception:
+                pass
+            target = _match_configs(self.pdk_mgr.configs)
+
+        if not target:
+            try:
+                pp = SSAForge.get_pdk_paths(canon)
+                if pp and (pp.get("std_cell_lef") or pp.get("liberty")):
+                    target = {
+                        "name": canon,
+                        "root": pp.get("pdk_root", ""),
+                        "display_name": canon,
+                        "family": canon,
+                        "tlef": pp.get("tech_lef", ""),
+                        "lef": pp.get("std_cell_lef", ""),
+                        "lib": pp.get("liberty", ""),
+                        "extra_lefs": pp.get("extra_lefs", []),
+                        "gds": pp.get("std_cell_gds", ""),
+                        "gds_files": pp.get("gds_files", []),
+                        "tech": pp.get("magic_tech", ""),
+                        "netgen_setup": pp.get("netgen_setup", ""),
+                        "verilog_models": pp.get("verilog_models", []),
+                        "corners": dict(pp.get("corners", {})),
+                        "rc_corners": {"nom": "default"},
+                    }
+            except Exception:
+                pass
+        return target
+
     def set_active_pdk(self, pdk_config):
+        if isinstance(pdk_config, str):
+            pdk_config = self._resolve_pdk_config(pdk_config) or {"name": pdk_config, "lib": ""}
         self.active_pdk = pdk_config
-        pname = pdk_config.get('name', 'None') if pdk_config else 'None'
+        pname = pdk_config.get('name', 'None') if isinstance(pdk_config, dict) else (str(pdk_config) if pdk_config else 'None')
+        self.pdk_path = pdk_config.get('lib', '') if isinstance(pdk_config, dict) else ""
         if hasattr(self, 'backend_widget') and self.backend_widget:
             self.backend_widget.active_pdk = pdk_config
         if hasattr(self, 'btn_pdk_status') and self.btn_pdk_status:
@@ -852,23 +990,11 @@ class SilisIDE(QMainWindow):
 
     def resolve_and_set_pdk(self, pdk_name=None):
         if not pdk_name and hasattr(self, 'project_config') and self.project_config:
-            pdk_name = self.project_config.get("pdk", "sky130")
+            pdk_name = self.project_config.get("pdk", SSAForge.DEFAULT_PDK)
         if not pdk_name:
-            pdk_name = "sky130"
+            pdk_name = SSAForge.DEFAULT_PDK
 
-        target = None
-        for cfg in self.pdk_mgr.configs:
-            if cfg['name'] == pdk_name or pdk_name.lower() in cfg['name'].lower():
-                target = cfg
-                break
-
-        if not target:
-            self.pdk_mgr.crawl_volare()
-            for cfg in self.pdk_mgr.configs:
-                if cfg['name'] == pdk_name or pdk_name.lower() in cfg['name'].lower():
-                    target = cfg
-                    break
-
+        target = self._resolve_pdk_config(pdk_name)
         if not target and self.pdk_mgr.configs:
             target = self.pdk_mgr.configs[0]
 
@@ -2787,7 +2913,7 @@ exit
         tb.addAction(act_synth)
 
         tb.addSeparator()
-        self.btn_pdk_status = QPushButton("PDK: Sky130A")
+        self.btn_pdk_status = QPushButton("PDK: None")
         self.btn_pdk_status.setToolTip("Open PDK Manager & MCMM Selector")
         self.btn_pdk_status.clicked.connect(self.open_pdk_selector)
         tb.addWidget(self.btn_pdk_status)
@@ -2861,11 +2987,17 @@ exit
             os.chdir(self.cwd)
             project_registry.register_project(self.cwd)
 
-            pdk_name = self.project_config.get("pdk", "sky130")
-            self.active_pdk = next((cfg for cfg in self.pdk_mgr.configs if cfg['name'] == pdk_name), None)
-            if not self.active_pdk:
-                self.pdk_mgr.crawl_volare()
-                self.active_pdk = next((cfg for cfg in self.pdk_mgr.configs if pdk_name in cfg['name'].lower()), None)
+            pdk_name = self.project_config.get("pdk", SSAForge.DEFAULT_PDK)
+            self.resolve_and_set_pdk(pdk_name)
+            try:
+                from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+                self.pdk_lock_status = PDKSetupAgent().check_pdk_lock(
+                    self.project_config.get("pdk_lock"), pdk_name
+                )
+                if self.pdk_lock_status.get("status") in ("DRIFT", "MISSING"):
+                    self.log_system(f"[WARN] {self.pdk_lock_status.get('message', 'PDK lock mismatch')}", "WARN")
+            except Exception as _lock_err:
+                self.pdk_lock_status = {"ok": True, "status": "UNPINNED", "message": str(_lock_err)}
             if hasattr(self, 'backend_widget') and self.backend_widget:
                 self.backend_widget.active_pdk = self.active_pdk
                 if hasattr(self.backend_widget, 'reset_backend'):
@@ -3074,9 +3206,18 @@ exit
     def open_pdk_selector(self):
         dlg = PDKSelector(self.pdk_mgr, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.active_pdk = dlg.selected_config
-            self.tab_synth.lbl_pdk.setText(f"<b>Active PDK:</b> {self.active_pdk['name']}")
-            self.log_system(f"PDK Selected: {self.active_pdk['name']}")
+            self.set_active_pdk(dlg.selected_config)
+            pname = self.active_pdk.get('name', 'None') if isinstance(self.active_pdk, dict) else str(self.active_pdk)
+            if isinstance(self.project_config, dict):
+                self.project_config["pdk"] = pname
+                try:
+                    from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+                    _lock = PDKSetupAgent().get_pdk_lock(pname)
+                    if _lock is not None:
+                        self.project_config["pdk_lock"] = _lock
+                except Exception:
+                    pass
+            self.log_system(f"PDK Selected: {pname}")
             return True
         return False
 
@@ -3323,8 +3464,15 @@ exit
             self.project_config = {
                 "project_name": os.path.basename(proj_root),
                 "top_module": self.get_context()[1] or "design",
-                "pdk": self.active_pdk.get("name", "sky130") if self.active_pdk else "sky130"
+                "pdk": self.active_pdk.get("name", SSAForge.DEFAULT_PDK) if isinstance(self.active_pdk, dict) else SSAForge.DEFAULT_PDK
             }
+        try:
+            from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+            _lock = PDKSetupAgent().get_pdk_lock(self.project_config.get("pdk", ""))
+            if _lock is not None:
+                self.project_config["pdk_lock"] = _lock
+        except Exception:
+            pass
         try:
             with open(target_path, "w", encoding="utf-8") as f:
                 json.dump(self.project_config, f, indent=2)

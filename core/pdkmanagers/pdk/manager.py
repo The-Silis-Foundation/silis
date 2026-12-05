@@ -1690,11 +1690,12 @@ class PDKSelector(QDialog):
         self.txt_mcmm_tcl.setPlainText("\n".join(lines))
 
     def trigger_crawl(self):
-        if self.mgr.crawl_volare() or self.mgr.load_master_catalog():
-            QMessageBox.information(self, "Success", "Refreshed and discovered PDKs successfully.")
+        self.mgr.load_ssa_configs()
+        if self.mgr.configs:
+            QMessageBox.information(self, "Success", "Refreshed SSA PDKs successfully.")
             self.populate_tree()
         else:
-            QMessageBox.warning(self, "Notice", "No additional PDKs discovered.")
+            QMessageBox.warning(self, "Notice", "No SSA PDKs discovered.")
 
     def trigger_add(self):
         d = ManualPDKDialog(self)

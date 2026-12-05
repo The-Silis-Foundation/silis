@@ -368,6 +368,79 @@ class TestPDKSetupAgent(unittest.TestCase):
             self.assertTrue((dest / "libs.ref" / "gf180mcu_fd_pr" / "lef" / "pr.lef").is_file())
             self.assertEqual((dest / "libs.tech" / "openlane" / "config.tcl").read_text().strip(), "FROM_D")
 
+    def test_16_pdk_lock_helpers_and_drift_check(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            home = Path(tmpd) / "silis_home"
+            ag = PDKSetupAgent(silis_home=str(home))
+            ag.ensure_layout()
+            state = {
+                "pdks": {
+                    "gf180mcuD": {
+                        "active_version": "c6d73a35",
+                        "versions": {
+                            "c6d73a35": {
+                                "config_sha256": "abc123",
+                                "files_fingerprint": "fp999",
+                            }
+                        },
+                    }
+                }
+            }
+            ag.state_path.write_text(json.dumps(state))
+
+            lock = ag.get_pdk_lock("gf180mcuD")
+            self.assertIsNotNone(lock)
+            self.assertEqual(lock["pdk"], "gf180mcuD")
+            self.assertEqual(lock["active_version"], "c6d73a35")
+            self.assertEqual(lock["config_sha256"], "abc123")
+            self.assertEqual(lock["files_fingerprint"], "fp999")
+
+            # MATCH
+            self.assertEqual(ag.check_pdk_lock(lock, "gf180mcuD")["status"], "MATCH")
+            self.assertTrue(ag.check_pdk_lock(lock, "gf180mcuD")["ok"])
+
+            # UNPINNED (legacy .silisproj without pdk_lock)
+            unpinned = ag.check_pdk_lock(None, "gf180mcuD")
+            self.assertEqual(unpinned["status"], "UNPINNED")
+            self.assertTrue(unpinned["ok"])
+
+            # DRIFT
+            drifted_lock = dict(lock, config_sha256="deadbeef")
+            drift = ag.check_pdk_lock(drifted_lock, "gf180mcuD")
+            self.assertEqual(drift["status"], "DRIFT")
+            self.assertFalse(drift["ok"])
+
+            # MISSING
+            missing = ag.check_pdk_lock({"pdk": "asap7", "active_version": "v1"}, "asap7")
+            self.assertEqual(missing["status"], "MISSING")
+            self.assertFalse(missing["ok"])
+
+    def test_17_mcp_sync_ide_project_updates_pdk_when_same_cwd(self):
+        from core.mcp.registry import SilisMCPContext
+
+        class FakeIDE:
+            def __init__(self, cwd):
+                self.cwd = cwd
+                self.active_pdk = {"name": "sky130A"}
+                self.opened = []
+                self.set_calls = []
+
+            def open_project(self, path):
+                self.opened.append(path)
+
+            def set_active_pdk(self, pdk):
+                self.set_calls.append(pdk)
+                self.active_pdk = {"name": pdk}
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            ide = FakeIDE(tmpd)
+            reg = SilisMCPContext(ide=ide)
+            reg._run_gui = lambda fn: fn()
+            reg._sync_ide_project(tmpd, pdk_id="asap7")
+            self.assertEqual(ide.opened, [])
+            self.assertEqual(ide.set_calls, ["asap7"])
+            self.assertEqual(ide.active_pdk["name"], "asap7")
+
 
 if __name__ == "__main__":
     unittest.main()
