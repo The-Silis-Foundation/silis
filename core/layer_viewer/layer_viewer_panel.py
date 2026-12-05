@@ -268,6 +268,9 @@ for _l in db.getLibs():
 
 # High-speed vectorized affine coordinate projection (N, FS, FN, S)
 for inst in block.getInsts():
+    _is_placed = inst.isPlaced() if hasattr(inst, "isPlaced") else (str(inst.getPlacementStatus()) not in ("NONE", "UNPLACED"))
+    if not _is_placed:
+        continue
     m = inst.getMaster()
     mname = m.getName()
     if mname not in master_pin_cache:
@@ -299,6 +302,9 @@ for inst in block.getInsts():
 
 # Macro-level obstructions
 for inst in block.getInsts():
+    _is_placed = inst.isPlaced() if hasattr(inst, "isPlaced") else (str(inst.getPlacementStatus()) not in ("NONE", "UNPLACED"))
+    if not _is_placed:
+        continue
     m = inst.getMaster()
     if not (m.isBlock() or m.isPad()):
         continue
@@ -311,13 +317,18 @@ for inst in block.getInsts():
             layers_geom[lname] = []
         layers_geom[lname].append([tx, ty, tw, th])
 
-# 3. Extract Placed Components
+# 3. Extract Placed Components (skip UNPLACED cells so pre-placement DEFs don't pile at origin)
 inst_x, inst_y, inst_w, inst_h = [], [], [], []
 inst_names, inst_masters, is_macro = [], [], []
 inst_categories = []
 inst_lookup = {{}}
+unplaced_count = 0
 
 for inst in block.getInsts():
+    _is_placed = inst.isPlaced() if hasattr(inst, "isPlaced") else (str(inst.getPlacementStatus()) not in ("NONE", "UNPLACED"))
+    if not _is_placed:
+        unplaced_count += 1
+        continue
     m = inst.getMaster()
     macro_flag = bool(m.isBlock() or m.isPad())
     mname = m.getName()
@@ -409,7 +420,8 @@ out = {{
     "inst_names": inst_names, "inst_masters": inst_masters, "is_macro": is_macro,
     "inst_categories": inst_categories,
     "inst_lookup": inst_lookup,
-    "net_lookup": net_lookup
+    "net_lookup": net_lookup,
+    "unplaced_count": unplaced_count
 }}
 
 print("___SILIS_LAYER_JSON_START___")
@@ -614,7 +626,11 @@ class LayerViewerPanel(QWidget):
                 self._last_loaded_path, self._last_loaded_mtime, self._last_loaded_size = meta
             self._apply_opendb_data(data)
         if self.ide and hasattr(self.ide, 'statusBar'):
-            self.ide.statusBar().showMessage("Layer Geometry Ready", 3000)
+            unp = int(data.get("unplaced_count", 0)) if isinstance(data, dict) else 0
+            if unp > 0:
+                self.ide.statusBar().showMessage(f"Layer Geometry Ready (pre-placement: {unp} unplaced cell(s) hidden)", 4000)
+            else:
+                self.ide.statusBar().showMessage("Layer Geometry Ready", 3000)
 
     def _drain_pending_reload(self):
         pending = getattr(self, "_pending_reload", None)
@@ -667,6 +683,7 @@ class LayerViewerPanel(QWidget):
 
         self.inst_lookup = data.get("inst_lookup", {})
         self.net_lookup = data.get("net_lookup", {})
+        self.unplaced_count = int(data.get("unplaced_count", 0))
 
         # Fit in view
         self.core.fit_in_view()

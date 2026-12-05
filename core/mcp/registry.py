@@ -1095,8 +1095,10 @@ class SilisMCPContext:
                     return self._route_gui(1, "clock_tree")
                 if s == "gds":
                     return self._route_gui(1, "gds3d", artifact_path=proj.get_gds())
-                if s in ("init", "floorplan", "fps", "tapcells", "pdn", "iopins", "place"):
+                if s in ("floorplan", "fps", "pdn", "iopins", "place"):
                     return self._route_gui(1, "layout", artifact_path=proj.get_def())
+                if s in ("init", "tapcells"):
+                    return None
                 return self._route_gui(1, "layout", artifact_path=proj.get_def())
 
             step_options = args.get("step_options") or {}

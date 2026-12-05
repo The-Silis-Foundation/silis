@@ -1787,8 +1787,8 @@ class SilisIDE(QMainWindow):
         if not self.active_pdk:
             self.log_system("[ERR] No Active PDK selected.")
             return
-            
-        self.pdk_path = self.active_pdk['lib']
+
+        self.pdk_path = self.active_pdk.get('lib', '')
         self.run_synthesis_thread(root, base, bypass_prompt=bypass_prompt)
 
     def run_synthesis_thread(self, root, base, bypass_prompt=False):
@@ -1877,64 +1877,24 @@ class SilisIDE(QMainWindow):
             has_sv = any(f.endswith('.sv') for f in vlog_files)
             sv_flag = "-sv " if has_sv else ""
             read_cmd += f"read_verilog {sv_flag}{' '.join(vlog_files)};\n"
-        macro_lib_cmds_yosys = ""
-        macro_lib_cmds_sta = ""
-        macro_lib_paths = []  # keep raw paths for deferred corner-aware emission
+
         macros = self.project_config.get('macros', []) if hasattr(self, 'project_config') and self.project_config else []
-        if macros:
-            volare_base = self.pdk_path.split("libs.ref")[0]
-            lib_search = os.path.join(volare_base, "libs.ref", "*", "lib", "*.lib")
-            for lib in glob.glob(lib_search):
-                name = os.path.basename(lib).replace('.lib', '')
-                if any(m in name for m in macros):
-                    macro_lib_cmds_yosys += f"read_liberty -lib {lib}\n        "
-                    macro_lib_paths.append(lib)  # defer — will be corner-qualified below
+        pdk_name = (self.active_pdk.get("name") if isinstance(self.active_pdk, dict) else None) or (
+            self.project_config.get("pdk") if isinstance(self.project_config, dict) else None
+        ) or SSAForge.DEFAULT_PDK
 
-        # --- 1. YOSYS SCRIPT (With Explicit File Dumps) ---
-        # Note the 'tee -o reports/area.rpt' to save area stats to a file
-        latch_techmap_cmd = ""
-        latch_map_path = os.path.join(REPO_ROOT, "core", "techmap", "sky130_latches_map.v")
-        if not os.path.isfile(latch_map_path):
-            latch_map_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "core", "techmap", "sky130_latches_map.v")
-        if os.path.isfile(latch_map_path) and "sky130" in str(self.pdk_path).lower():
-            latch_techmap_cmd = f"techmap -map {latch_map_path}\n        "
+        from synthesisscripts.ssa_synth import build_ssa_synthesis_scripts
+        ys, tcl, _abs_sdc = build_ssa_synthesis_scripts(
+            root=root,
+            base=base,
+            repo_root=REPO_ROOT,
+            pdk_name=pdk_name,
+            active_pdk=self.active_pdk if isinstance(self.active_pdk, dict) else None,
+            read_cmd=read_cmd,
+            macros=macros,
+            flatten=bool(getattr(self, "synth_flatten", False)),
+        )
 
-        # Filter physical-only low-power cells (lpflow_*) from ABC/dfflibmap gate mapping
-        # while retaining the full Liberty for blackbox UPF/DFT modules and area reporting.
-        synth_lib_path = self.pdk_path
-        if self.pdk_path and os.path.isfile(self.pdk_path) and "sky130" in str(self.pdk_path).lower():
-            try:
-                cache_dir = os.path.join(root, ".silis_cache")
-                os.makedirs(cache_dir, exist_ok=True)
-                synth_cand = os.path.join(cache_dir, os.path.basename(self.pdk_path).replace(".lib", ".synth.lib"))
-                src_mtime = os.path.getmtime(self.pdk_path)
-                if not os.path.isfile(synth_cand) or os.path.getmtime(synth_cand) < src_mtime:
-                    with open(self.pdk_path, "r", errors="ignore") as lf:
-                        lib_txt = lf.read()
-                    patched_lib = re.sub(
-                        r'(cell\s*\(\s*"?[^"\)]*lpflow_[^"\)]*"?\s*\)\s*\{)',
-                        r'\1\n        dont_use : true;',
-                        lib_txt,
-                    )
-                    tmp_lib = synth_cand + ".tmp"
-                    with open(tmp_lib, "w") as tf:
-                        tf.write(patched_lib)
-                    os.replace(tmp_lib, synth_cand)
-                synth_lib_path = synth_cand
-            except Exception:
-                synth_lib_path = self.pdk_path
-
-        flatten_cmd = "flatten\n        " if getattr(self, "synth_flatten", False) else "#flatten\n        "
-        ys = f"""
-        read_liberty -lib {self.pdk_path}
-        {macro_lib_cmds_yosys}{read_cmd}
-        synth -top {base}
-        {latch_techmap_cmd}dfflibmap -liberty {synth_lib_path}
-        abc -liberty {synth_lib_path}
-        {flatten_cmd}tee -o {os.path.join(root, 'reports', 'area.rpt')} stat -liberty {self.pdk_path} -json
-        write_verilog -noattr -noexpr -nodec {v_net}
-        """
-        
         if getattr(self, "headless", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
             bypass_prompt = True
 
@@ -1960,101 +1920,10 @@ class SilisIDE(QMainWindow):
                     "compression": False, "mbist": False, "jtag": False, "at_speed": False
                 })
 
-
-        with open(os.path.join(root, "synth.ys"), 'w') as f: f.write(ys)
-        
-        # --- 2. STA SCRIPT (Full Multi-Corner Multi-Mode MCMM Signoff) ---
-        # Redirects output (>) to timing.rpt and power.rpt
-        sdc_files = glob.glob(os.path.join(root, "constr", "*.sdc")) + glob.glob(os.path.join(root, "source", "*.sdc"))
-        abs_sdc = sdc_files[0] if sdc_files else (os.path.join(root, "constr", f"{base}.sdc") if os.path.isdir(os.path.join(root, "constr")) else os.path.join(root, "source", f"{base}.sdc"))
-
-        # Ensure SDC exists and clock definitions match netlist clock port names
-        if not os.path.isfile(abs_sdc):
-            clk_port = "clk"
-            try:
-                from silis.core.sdk.sdc import extract_netlist_clock_ports
-                if os.path.isfile(v_net):
-                    cand_clks = extract_netlist_clock_ports(v_net, base)
-                    if cand_clks:
-                        clk_port = cand_clks[0]
-            except Exception:
-                pass
-            os.makedirs(os.path.dirname(abs_sdc), exist_ok=True)
-            with open(abs_sdc, "w") as f_sdc:
-                f_sdc.write(
-                    f"# Auto-generated SDC constraint matching netlist clock port\n"
-                    f"create_clock -name {clk_port} -period 10.000 [get_ports {{{clk_port}}}]\n"
-                    f"set_input_delay 2.000 -clock [get_clocks {clk_port}] [all_inputs -no_clocks]\n"
-                    f"set_output_delay 2.000 -clock [get_clocks {clk_port}] [all_outputs]\n"
-                )
-        
-        # Discover and configure multi-corner scenarios
-        mcmm_corners = {}
-        if self.active_pdk and isinstance(self.active_pdk.get('corners'), dict):
-            pdk_corners = self.active_pdk['corners']
-            ss_k = next((k for k in ['ss_100C_1v60', 'ss_n40C_1v35', 'ss_100C_1v40'] if k in pdk_corners), None)
-            tt_k = next((k for k in ['tt_025C_1v80', 'tt_100C_1v80'] if k in pdk_corners), None)
-            ff_k = next((k for k in ['ff_n40C_1v95', 'ff_100C_1v95', 'ff_n40C_1v65'] if k in pdk_corners), None)
-            if ss_k and os.path.isfile(pdk_corners[ss_k]): mcmm_corners['ss'] = pdk_corners[ss_k]
-            if tt_k and os.path.isfile(pdk_corners[tt_k]): mcmm_corners['tt'] = pdk_corners[tt_k]
-            if ff_k and os.path.isfile(pdk_corners[ff_k]): mcmm_corners['ff'] = pdk_corners[ff_k]
-
-        if mcmm_corners and len(mcmm_corners) > 1:
-            # --- MCMM: define corners + per-corner liberty (standard cells) ---
-            sta_mcmm_defs = "catch { suppress_msg 1140 }\n"
-            sta_mcmm_defs += f"define_corners {' '.join(mcmm_corners.keys())}\n"
-            for c_name, c_lib in mcmm_corners.items():
-                sta_mcmm_defs += f'read_liberty -corner {c_name} "{c_lib}"\n'
-
-            # In multi-corner mode, OpenSTA enforces -corner on all read_liberty commands (Error 103).
-            # When mapping a typical/TT macro library across multiple corners, read for each corner
-            # while suppressing duplicate library warning 1140.
-            seen_libs: set = set()
-            for lib in macro_lib_paths:
-                if lib in seen_libs:
-                    continue
-                seen_libs.add(lib)
-                for c_name in mcmm_corners.keys():
-                    macro_lib_cmds_sta += f'read_liberty -corner {c_name} "{lib}"\n'
-
-            # Standalone OpenSTA MCMM API (NOT OpenROAD -scene API):
-            #   read_sdc is called once — constraints apply to all corners.
-            #   report_checks / report_power use -corner <name>.
-            rpt_corner = "tt" if "tt" in mcmm_corners else list(mcmm_corners.keys())[0]
-            sdc_cmd    = f'read_sdc "{abs_sdc}"'
-            pwr_cmd    = f"report_power -corner {rpt_corner}"
-            checks_cmd = (
-                f"report_checks -path_delay max -fields {{slew cap input_pins nets fanout}} "
-                f"-format full_clock_expanded -group_count 100 "
-                f"-corner {rpt_corner} "
-                f'> {os.path.join(root, "reports", "timing.rpt")}'
-            )
-        else:
-            sta_mcmm_defs = f'read_liberty "{self.pdk_path}"\n'
-            # Single-corner: macro libs need no corner qualifier; dedup just in case
-            seen_libs_sc: set = set()
-            for lib in macro_lib_paths:
-                if lib not in seen_libs_sc:
-                    seen_libs_sc.add(lib)
-                    macro_lib_cmds_sta += f'read_liberty "{lib}"\n'
-            sdc_cmd    = f'read_sdc "{abs_sdc}"'
-            pwr_cmd    = "report_power"
-            checks_cmd = (
-                f"report_checks -path_delay max -fields {{slew cap input_pins nets fanout}} "
-                f"-format full_clock_expanded -group_count 100 "
-                f'> {os.path.join(root, "reports", "timing.rpt")}'
-            )
-
-        tcl = f"""sta::set_thread_count [exec nproc]
-{sta_mcmm_defs}
-{macro_lib_cmds_sta}read_verilog {v_net}
-link_design {base}
-{sdc_cmd}
-{checks_cmd}
-{pwr_cmd} > {os.path.join(root, 'reports', 'power.rpt')}
-exit
-"""
-        with open(os.path.join(root, "sta.tcl"), 'w') as f: f.write(tcl)
+        with open(os.path.join(root, "synth.ys"), 'w') as f:
+            f.write(ys)
+        with open(os.path.join(root, "sta.tcl"), 'w') as f:
+            f.write(tcl)
 
         def task():
             self.synth_running = True
@@ -2131,7 +2000,7 @@ exit
                 if dft_active:
                     try:
                         from dft.dft_engine import DFTEngine
-                        pdk_name = self.active_pdk.get("name", "sky130") if self.active_pdk else "sky130"
+                        pdk_name = self.active_pdk.get("name", SSAForge.DEFAULT_PDK) if self.active_pdk else SSAForge.DEFAULT_PDK
                         
                         s_in = dft_cfg.get("scan_in", "scan_in")
                         s_out = dft_cfg.get("scan_out", "scan_out")

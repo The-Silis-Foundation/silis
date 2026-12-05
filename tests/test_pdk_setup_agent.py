@@ -441,6 +441,64 @@ class TestPDKSetupAgent(unittest.TestCase):
             self.assertEqual(ide.set_calls, ["asap7"])
             self.assertEqual(ide.active_pdk["name"], "asap7")
 
+    def test_18_ssa_synthesis_script_builder_multipdk(self):
+        from core.synthesisscripts.ssa_synth import build_ssa_synthesis_scripts
+
+        expected_periods = {
+            "sky130A": "10.000",
+            "gf180mcuD": "10.000",
+            "asap7": "1.000",
+        }
+        with tempfile.TemporaryDirectory() as tmpd:
+            for pdk, period_str in expected_periods.items():
+                root = Path(tmpd) / pdk
+                (root / "netlist").mkdir(parents=True, exist_ok=True)
+                (root / "reports").mkdir(parents=True, exist_ok=True)
+                ys, sta_tcl, sdc_path = build_ssa_synthesis_scripts(
+                    root=str(root),
+                    base="counter8",
+                    repo_root=str(Path(__file__).resolve().parents[1]),
+                    pdk_name=pdk,
+                    active_pdk=None,
+                    read_cmd="read_verilog counter8.v;\n",
+                    macros=[],
+                    flatten=False,
+                )
+                self.assertIn("synth -top counter8", ys)
+                self.assertIn("read_verilog", sta_tcl)
+                self.assertTrue(Path(sdc_path).is_file())
+                self.assertIn(f"-period {period_str}", Path(sdc_path).read_text())
+
+    def test_19_def_parser_filters_unplaced_cells(self):
+        from core.backendflow.siliconpeeker.peeker import DEFParser
+
+        with tempfile.TemporaryDirectory() as tmpd:
+            def_unplaced = Path(tmpd) / "unplaced.def"
+            def_unplaced.write_text(
+                "VERSION 5.8 ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+                "DIEAREA ( 0 0 ) ( 100000 100000 ) ;\n"
+                "COMPONENTS 2 ;\n"
+                "- u1 sky130_fd_sc_hd__buf_1 + UNPLACED ;\n"
+                "- u2 sky130_fd_sc_hd__inv_1 + UNPLACED ;\n"
+                "END COMPONENTS\nEND DESIGN\n"
+            )
+            p_unp = DEFParser(str(def_unplaced))
+            self.assertEqual(len(p_unp.comps_map), 0)
+            self.assertEqual(getattr(p_unp, "unplaced_count", 0), 2)
+
+            def_mixed = Path(tmpd) / "mixed.def"
+            def_mixed.write_text(
+                "VERSION 5.8 ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+                "DIEAREA ( 0 0 ) ( 100000 100000 ) ;\n"
+                "COMPONENTS 2 ;\n"
+                "- u1 sky130_fd_sc_hd__buf_1 + UNPLACED ;\n"
+                "- u2 sky130_fd_sc_hd__inv_1 + PLACED ( 20000 30000 ) N ;\n"
+                "END COMPONENTS\nEND DESIGN\n"
+            )
+            p_mix = DEFParser(str(def_mixed))
+            self.assertEqual(list(p_mix.comps_map.keys()), ["u2"])
+            self.assertEqual(getattr(p_mix, "unplaced_count", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

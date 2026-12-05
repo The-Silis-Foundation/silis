@@ -296,6 +296,8 @@ class DEFParser:
                             is_placed = False
                             is_macro = False
                             x, y = 0, 0
+                    if current_comp_name and "+ UNPLACED" in line:
+                        self.unplaced_count = getattr(self, "unplaced_count", 0) + 1
                     
                     if current_comp_name and "+ UNPLACED" not in line and ("+ PLACED" in line or "+ FIXED" in line or "+ COVER" in line):
                         coord_match = re.search(r'\(\s*(-?\d+)\s+(-?\d+)\s*\)\s*([A-Za-z0-9_]+)?', line)
@@ -901,6 +903,7 @@ class FastSiliconPeeker(QWidget):
 
     def _on_def_loaded(self, parsed_def):
         if parsed_def:
+            self.unplaced_count = int(getattr(parsed_def, "unplaced_count", 0))
             meta = getattr(self, "_inflight_def_meta", None)
             if meta:
                 self.last_mtime, self._last_size = meta

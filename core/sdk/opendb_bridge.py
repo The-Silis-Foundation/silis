@@ -166,12 +166,18 @@ core = [core_box.xMin()/dbu, core_box.yMin()/dbu, core_box.xMax()/dbu, core_box.
 
 insts = []
 total_std_area = 0.0
+unplaced_count = 0
 for inst in block.getInsts():
     master = inst.getMaster()
     if not master:
         continue
+    _is_placed = inst.isPlaced() if hasattr(inst, "isPlaced") else (str(inst.getPlacementStatus()) not in ("NONE", "UNPLACED"))
     m_name = master.getName()
     is_macro = master.isBlock() or master.isPad()
+    if not _is_placed:
+        unplaced_count += 1
+        if not is_macro:
+            continue
     mw = master.getWidth() / dbu
     mh = master.getHeight() / dbu
     if not is_macro:
@@ -224,6 +230,7 @@ res = {{
     "mfg_grid": float(tech.getManufacturingGrid()) / dbu if hasattr(tech, "getManufacturingGrid") and tech.getManufacturingGrid() > 0 else (5.0 / dbu),
     "site_height": site_height,
     "site_width": site_width,
+    "unplaced_count": unplaced_count,
 }}
 
 print("___SILIS_OPENDB_JSON_START___")
@@ -479,12 +486,18 @@ std_x, std_y, std_w, std_h, std_names = [], [], [], [], []
 mac_x, mac_y, mac_w, mac_h, mac_names = [], [], [], [], []
 tap_x, tap_y, tap_w, tap_h, tap_names = [], [], [], [], []
 is_filler_list = []
+unplaced_count = 0
 
 for inst in block.getInsts():
     m = inst.getMaster()
     if not m:
         continue
+    _is_placed = inst.isPlaced() if hasattr(inst, "isPlaced") else (str(inst.getPlacementStatus()) not in ("NONE", "UNPLACED"))
     is_macro = m.isBlock() or m.isPad()
+    if not _is_placed:
+        unplaced_count += 1
+        if not is_macro:
+            continue
     bbox = inst.getBBox()
     bx = bbox.xMin()
     by = bbox.yMin()
@@ -600,7 +613,8 @@ out = {{
     "power": {{"x": pwr_x, "y": pwr_y, "w": pwr_w, "h": pwr_h}},
     "signals": {{"x1": sig_x1, "y1": sig_y1, "x2": sig_x2, "y2": sig_y2, "w": sig_w, "layers": sig_layers}},
     "regions": {{"x": reg_x, "y": reg_y, "w": reg_w, "h": reg_h, "names": reg_names}},
-    "blockages": {{"x": blk_x, "y": blk_y, "w": blk_w, "h": blk_h}}
+    "blockages": {{"x": blk_x, "y": blk_y, "w": blk_w, "h": blk_h}},
+    "unplaced_count": unplaced_count
 }}
 
 print("___SILIS_LAYOUT_JSON_START___")

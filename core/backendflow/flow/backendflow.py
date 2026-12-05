@@ -132,6 +132,12 @@ class BackendWidget(QWidget):
             obj = _self_ref()
             if obj is not None:
                 try:
+                    from PyQt6 import sip
+                    if sip.isdeleted(obj):
+                        return
+                except Exception:
+                    pass
+                try:
                     obj.shutdown_backend()
                 except Exception:
                     pass
