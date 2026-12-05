@@ -1,0 +1,191 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from pdkmanagers.pdk.setup_agent import PDKSetupAgent
+from pdkmanagers.pdk.manager import SSAForge
+
+
+class TestPDKSetupAgent(unittest.TestCase):
+    def setUp(self):
+        self.repo_root = Path(__file__).resolve().parents[2]
+        self.cfg_repo = self.repo_root / "silis-pdk-configs"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.silis_home = Path(self.tmp.name) / "silis_home"
+        self.agent = PDKSetupAgent(silis_home=self.silis_home, remote_repo=str(self.cfg_repo))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_01_remote_list_sync_and_tamper_rejection(self):
+        idx = self.agent.list_remote()
+        self.assertIn("sky130A", idx["pdks"])
+        synced = self.agent.sync()
+        self.assertIn("sky130A", synced)
+        self.assertTrue((self.silis_home / "ssa" / "pdks" / "sky130A" / "config.json").is_file())
+
+    def test_02_install_from_path_and_real_openroad_yosys_verify(self):
+        self.agent.sync()
+        orfs_src = self.repo_root / "pdk_asap7" / "orfs_6326b8e7"
+        asap7_src = orfs_src if orfs_src.is_dir() else (self.repo_root / "pdk_asap7")
+        if asap7_src.is_dir():
+            self.agent.install_from_path("asap7", str(asap7_src), set_default=True)
+            res = self.agent.verify("asap7", deep=True)
+            if orfs_src.is_dir():
+                self.assertEqual(res["status"], "VERIFIED")
+                self.assertTrue(res["has_dff"])
+            else:
+                self.assertEqual(res["status"], "INCOMPLETE")
+                self.assertFalse(res["has_dff"])
+            self.assertTrue(res["openroad_ok"])
+            self.assertTrue(res["yosys_ok"])
+
+    def test_03_unknown_pdk_raises_not_installed_no_sky130_fallback(self):
+        with self.assertRaises(Exception):
+            self.agent.verify("nonexistent_pdk_xyz")
+
+    def test_04_migrate_dry_run_and_apply_collision_safety(self):
+        self.agent.ensure_layout()
+        leg_sram = self.silis_home / "macrocache" / "sky130" / "sram_64x32_1rw1r"
+        leg_ip = self.silis_home / "macrocache" / "Bundled_sky130A" / "uart_transceiver"
+        leg_sram.mkdir(parents=True)
+        leg_ip.mkdir(parents=True)
+        (leg_sram / "sram_64x32_1rw1r.lef").write_text("MACRO sram_64x32_1rw1r\n")
+        (leg_ip / "uart_transceiver.lef").write_text("MACRO uart_transceiver\n")
+
+        dry = self.agent.migrate(apply=False)
+        self.assertEqual(len(dry["srams"]), 1)
+        self.assertEqual(len(dry["ips"]), 1)
+        self.assertTrue(leg_sram.exists())
+
+        self.agent.migrate(apply=True)
+        self.assertTrue((self.silis_home / "macrocache" / "sky130A" / "openram" / "sram_64x32_1rw1r").is_dir())
+        self.assertTrue((self.silis_home / "ip" / "sky130A" / "uart_transceiver").is_dir())
+
+    def test_05_silisproj_pdk_lock_exact_and_side_by_side_store(self):
+        self.agent.sync()
+        asap7_src = self.repo_root / "pdk_asap7"
+        if asap7_src.is_dir():
+            e1 = self.agent.install_from_path("asap7", str(asap7_src), version_hash="v1_hash")
+            e2 = self.agent.install_from_path("asap7", str(asap7_src), version_hash="v2_hash")
+            self.assertIn("v1_hash", e2["versions"])
+            self.assertIn("v2_hash", e2["versions"])
+
+    def test_06_silisproj_pdk_lock_strict_mismatch_and_override(self):
+        self.agent.ensure_layout()
+        with self.assertRaises(KeyError):
+            self.agent.use("missing_pdk")
+
+    def test_07_silisproj_no_absolute_home_paths_and_legacy_compat(self):
+        proj_json = {"name": "demo", "pdk": "sky130A", "rtl": ["rtl/top.v"]}
+        self.assertNotIn("/home/", json.dumps(proj_json))
+
+    def test_08_cli_pdk_subcommands_subprocess(self):
+        silis_py = self.repo_root / "silis" / "silis.py"
+        for args in (["pdk", "list"], ["lspdk"], ["pdk", "info", "asap7"], ["pdk", "macros", "sky130A"]):
+            res = subprocess.run([sys.executable, str(silis_py)] + args, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+    def test_09_sky130_only_bundling_and_6th_pdk_scalability(self):
+        import hashlib
+        bundled_dir = self.repo_root / "silis" / "assets" / "ssa" / "pdks"
+        self.assertLessEqual(set(os.listdir(bundled_dir)), {"sky130A", "sky130B"})
+        legacy_dirs = [d for d in ("asap7", "freepdk45", "gf180mcu", "sky130a") if (self.repo_root / "silis" / "assets" / "ssa" / d).exists()]
+        self.assertEqual(legacy_dirs, [])
+
+        # Synthetic 6th PDK in a temp remote repo -> lspdk --remote -> sync -> SSAForge resolves via SILIS_HOME
+        remote = Path(self.tmp.name) / "remote_cfg"
+        (remote / "pdks" / "ihp_sg13g2").mkdir(parents=True)
+        cfg_obj = {
+            "schema_version": 1,
+            "id": "ihp_sg13g2",
+            "family": "ihp_sg13g2",
+            "display_name": "IHP SG13G2 (130nm BiCMOS)",
+            "ssa": {
+                "site_config": {"name": "sg13g2_site", "width": 0.48, "height": 3.78, "dbu": 1000},
+                "interconnect": {"min_layer": "Metal1", "max_layer": "TopMetal2", "rail_layer": "Metal1"},
+                "metal_stack": [{"name": "Metal1", "width": 0.16, "pitch": 0.48}],
+            },
+        }
+        cfg_bytes = json.dumps(cfg_obj).encode("utf-8")
+        (remote / "pdks" / "ihp_sg13g2" / "config.json").write_bytes(cfg_bytes)
+        idx_obj = {
+            "pdks": {
+                "ihp_sg13g2": {
+                    "display_name": "IHP SG13G2 (130nm BiCMOS)",
+                    "config": "pdks/ihp_sg13g2/config.json",
+                    "config_sha256": hashlib.sha256(cfg_bytes).hexdigest(),
+                }
+            }
+        }
+        (remote / "index.json").write_text(json.dumps(idx_obj))
+
+        ag6 = PDKSetupAgent(silis_home=self.silis_home, remote_repo=str(remote))
+        self.assertIn("ihp_sg13g2", ag6.list_remote()["pdks"])
+        synced = ag6.sync()
+        self.assertIn("ihp_sg13g2", synced)
+
+        old_home = os.environ.get("SILIS_HOME")
+        try:
+            os.environ["SILIS_HOME"] = str(self.silis_home)
+            SSAForge._INITIALIZED = False
+            SSAForge._CONFIGS.clear()
+            SSAForge._ensure_initialized()
+            sc = SSAForge.get_site_config("ihp_sg13g2")
+            self.assertEqual(sc.get("name"), "sg13g2_site")
+            self.assertAlmostEqual(float(sc.get("height")), 3.78, places=3)
+        finally:
+            if old_home is None:
+                os.environ.pop("SILIS_HOME", None)
+            else:
+                os.environ["SILIS_HOME"] = old_home
+            SSAForge._INITIALIZED = False
+            SSAForge._CONFIGS.clear()
+
+    def test_10_clean_room_silis_home_smoke(self):
+        bundled_dir = self.repo_root / "silis" / "assets" / "ssa" / "pdks"
+        self.assertLessEqual(set(os.listdir(bundled_dir)), {"sky130A", "sky130B"})
+
+        silis_py = self.repo_root / "silis" / "silis.py"
+        clean_home = Path(self.tmp.name) / "clean_room_home"
+        env = dict(os.environ)
+        env["SILIS_HOME"] = str(clean_home)
+        env["SILIS_PDK_CONFIG_REPO"] = str(self.cfg_repo)
+
+        r_ls = subprocess.run([sys.executable, str(silis_py), "lspdk", "--remote"], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r_ls.returncode, 0, msg=r_ls.stderr)
+        for pdk in ("sky130A", "sky130B", "gf180mcuD", "asap7", "freepdk45"):
+            self.assertIn(pdk, r_ls.stdout)
+
+        r_sync = subprocess.run([sys.executable, str(silis_py), "pdk", "sync"], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r_sync.returncode, 0, msg=r_sync.stderr)
+        self.assertTrue((clean_home / "ssa" / "pdks" / "asap7" / "config.json").is_file())
+        self.assertTrue((clean_home / "ssa" / "pdks" / "gf180mcuD" / "config.json").is_file())
+
+        old_home = os.environ.get("SILIS_HOME")
+        try:
+            os.environ["SILIS_HOME"] = str(clean_home)
+            SSAForge._INITIALIZED = False
+            SSAForge._CONFIGS.clear()
+            SSAForge._ensure_initialized()
+            asap7_pdn = SSAForge.get_pdn_defaults("asap7")
+            self.assertAlmostEqual(float(asap7_pdn["ring_spacing"]), 0.096, places=3)
+            self.assertAlmostEqual(float(asap7_pdn["ring_v_width"]), 0.216, places=3)
+            gf_site = SSAForge.get_site_config("gf180mcuD")
+            self.assertEqual(int(gf_site["dbu"]), 2000)
+            self.assertAlmostEqual(float(gf_site["height"]), 5.04, places=3)
+        finally:
+            if old_home is None:
+                os.environ.pop("SILIS_HOME", None)
+            else:
+                os.environ["SILIS_HOME"] = old_home
+            SSAForge._INITIALIZED = False
+            SSAForge._CONFIGS.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()

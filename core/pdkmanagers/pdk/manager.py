@@ -18,61 +18,25 @@ except ImportError:
         return None
 
 
+class PDKConfigError(ValueError):
+    """Raised when a PDK manifest is missing or lacks a required SSA configuration key."""
+
+
+class PDKCapabilityError(RuntimeError):
+    """Raised when an operation requires an optional PDK capability not supported by the target PDK."""
+
+
 class SSAForge:
     """
     Silis Standard Aliases (SSA) - The Forge
     Decouples the IDE from specific PDK naming conventions.
-    Supports drop-in configurations from ~/.silis/ssa/<family>/config.json and ./.silis_ssa.json.
+    Supports drop-in configurations from ~/.silis/ssa/pdks/<id>/config.json and ./.silis_ssa.json.
     """
-    DEFAULT_PDK = "stdcell_lib"
+    DEFAULT_PDK = "sky130A"
     _CONFIGS = {}
     _INITIALIZED = False
 
-    ALIASES = {
-        "stdcell_lib": {
-            "desc": "SkyWater 130nm High Density",
-            "site": "unithd",
-            "site_double": "unithddbl",
-            "tap_cell": "stdcell_tapvpwrvgnd_1",
-            "tap_dist": 14,
-            "cts_root": "stdcell_clkbuf_16",
-            "cts_leaf": "stdcell_clkbuf_4",
-            "fill": "stdcell_fill_*",
-            "tie_hi": "stdcell_conb_1",
-            "tie_lo": "stdcell_conb_1",
-            "min_layer": "M1",
-            "max_layer": "M5",
-            "driver": "stdcell_buf_1"
-        },
-        "pdk_fd_sc_mcu9t5v0": {
-            "desc": "GlobalFoundries 180nm MCU 9-Track 5V",
-            "site": "GF018hv5v_green_sc9",
-            "tap_cell": "pdk_fd_sc_mcu9t5v0__filltie",
-            "tap_dist": 20,
-            "cts_root": "pdk_fd_sc_mcu9t5v0__clkbuf_16",
-            "cts_leaf": "pdk_fd_sc_mcu9t5v0__clkbuf_4",
-            "fill": "pdk_fd_sc_mcu9t5v0__fill_*",
-            "tie_hi": "pdk_fd_sc_mcu9t5v0__tieh",
-            "tie_lo": "pdk_fd_sc_mcu9t5v0__tiel",
-            "min_layer": "M1",
-            "max_layer": "M5",
-            "driver": "pdk_fd_sc_mcu9t5v0__buf_4"
-        },
-        "pdk_fd_sc_mcu7t5v0": {
-            "desc": "GlobalFoundries 180nm MCU 7-Track 5V",
-            "site": "GF018hv5v_green_sc7",
-            "tap_cell": "pdk_fd_sc_mcu7t5v0__filltie",
-            "tap_dist": 20,
-            "cts_root": "pdk_fd_sc_mcu7t5v0__clkbuf_16",
-            "cts_leaf": "pdk_fd_sc_mcu7t5v0__clkbuf_4",
-            "fill": "pdk_fd_sc_mcu7t5v0__fill_*",
-            "tie_hi": "pdk_fd_sc_mcu7t5v0__tieh",
-            "tie_lo": "pdk_fd_sc_mcu7t5v0__tiel",
-            "min_layer": "M1",
-            "max_layer": "M5",
-            "driver": "pdk_fd_sc_mcu7t5v0__buf_4"
-        }
-    }
+    ALIASES = {}
 
     @classmethod
     def _ensure_initialized(cls):
@@ -142,19 +106,20 @@ class SSAForge:
             cells = data.get("cells", {})
             interconnect = data.get("interconnect", {})
             site_info = data.get("site") or data.get("site_config") or {}
+            pdn_info = data.get("pdn_defaults") or {}
             legacy_entry = {
                 "desc": data.get("display_name", pdk_name),
-                "site": site_info.get("name", "unithd"),
-                "site_double": site_info.get("double_height_site", "unithddbl"),
-                "tap_cell": cells.get("tapcells", {}).get("default", "stdcell_tapvpwrvgnd_1"),
-                "tap_dist": site_info.get("tap_dist", 14),
-                "cts_root": cells.get("clock_tree", {}).get("root", "stdcell_clkbuf_16"),
-                "cts_leaf": cells.get("clock_tree", {}).get("leaf", "stdcell_clkbuf_4"),
-                "tie_hi": cells.get("ties", {}).get("tie_hi", "stdcell_conb_1"),
-                "tie_lo": cells.get("ties", {}).get("tie_lo", "stdcell_conb_1"),
-                "min_layer": interconnect.get("min_layer", "M1"),
-                "max_layer": interconnect.get("max_layer", "M5"),
-                "driver": cells.get("clock_tree", {}).get("leaf", "stdcell_buf_1"),
+                "site": site_info.get("name", ""),
+                "site_double": site_info.get("double_height_site", ""),
+                "tap_cell": cells.get("tapcells", {}).get("default", ""),
+                "tap_dist": pdn_info.get("tap_distance", site_info.get("tap_dist", "")),
+                "cts_root": cells.get("clock_tree", {}).get("root", ""),
+                "cts_leaf": cells.get("clock_tree", {}).get("leaf", ""),
+                "tie_hi": cells.get("ties", {}).get("tie_hi", ""),
+                "tie_lo": cells.get("ties", {}).get("tie_lo", ""),
+                "min_layer": interconnect.get("min_layer", ""),
+                "max_layer": interconnect.get("max_layer", ""),
+                "driver": cells.get("clock_tree", {}).get("leaf", ""),
             }
             cls.ALIASES[pdk_name] = legacy_entry
             for alias in all_aliases:
@@ -238,13 +203,7 @@ class SSAForge:
             if lib_path and key_lower in os.path.basename(lib_path):
                 return key
 
-        if "gf180" in pdk_name or "gf180" in lib_path:
-            if "7t" in pdk_name or "7t" in lib_path:
-                return "pdk_fd_sc_mcu7t5v0"
-            return "pdk_fd_sc_mcu9t5v0"
-        if "sky130a" in pdk_name or "sky130b" in pdk_name or "sky130a" in lib_path or "sky130b" in lib_path:
-            return "stdcell_lib"
-        return cls.DEFAULT_PDK
+        return cls.DEFAULT_PDK.lower()
 
     @classmethod
     def resolve(cls, category: str, alias_or_physical: str, pdk: Optional[str] = None) -> str:
@@ -323,42 +282,42 @@ class SSAForge:
         return shutil.which(tool_name)
 
     @classmethod
-    def get_site_config(cls, pdk_name: Optional[str] = None) -> dict:
-        """Returns normalized site geometry and standard/IO site names for the PDK."""
+    def _require_pdk_ssa(cls, pdk_name: Optional[str] = None) -> tuple:
+        """Resolves PDK manifest and returns (pdk_id, ssa_dict), raising PDKConfigError if missing."""
         cls._ensure_initialized()
-        family = cls.resolve_pdk_key(pdk_name)
-        cfg = cls._CONFIGS.get(family, {})
-        site = dict(cfg.get("site", {}))
-        return {
-            "name": site.get("name") or cls.get(pdk_name, "site", default="unithd"),
-            "height_um": float(site.get("height_um", 2.72)),
-            "width_um": float(site.get("width_um", 0.46)),
-            "double_height_site": site.get("double_height_site") or cls.get(pdk_name, "site_double", default="unithddbl"),
-            "double_height_um": float(site.get("double_height_um", float(site.get("height_um", 2.72)) * 2.0)),
-            "io_site": site.get("io_site", "IO_SITE"),
-            "io_corner_site": site.get("io_corner_site", "IO_CSITE"),
-        }
+        req = str(pdk_name).strip() if pdk_name else cls.DEFAULT_PDK
+        req_lower = req.lower()
+        cfg = cls._CONFIGS.get(req_lower)
+        if not isinstance(cfg, dict):
+            # Try substring/alias resolution only when exact key wasn't found
+            resolved = cls.resolve_pdk_key(req)
+            if req_lower in cls._CONFIGS:
+                cfg = cls._CONFIGS[req_lower]
+            elif resolved in cls._CONFIGS and (
+                not pdk_name or resolved == req_lower or resolved in req_lower
+                or any(str(a).lower() == req_lower for a in cls._CONFIGS[resolved].get("aliases", []))
+            ):
+                cfg = cls._CONFIGS[resolved]
+        if not isinstance(cfg, dict):
+            raw = cls._get_raw_alias_dict(req)
+            if isinstance(raw, dict) and raw:
+                return req, raw
+            raise PDKConfigError(f"Unknown or unloaded PDK '{req}'.")
+        ssa = cfg.get("ssa") if isinstance(cfg.get("ssa"), dict) else cfg
+        pdk_id = str(cfg.get("id") or req)
+        return pdk_id, ssa
 
     @classmethod
     def _get_raw_alias_dict(cls, pdk_name: Optional[str] = None) -> dict:
         import json
         from pathlib import Path
-        _canon_map = {
-            "sky130a": "sky130A", "bundled_sky130a": "sky130A", "stdcell_lib": "sky130A",
-            "sky130b": "sky130B", "bundled_sky130b": "sky130B",
-            "gf180mcu": "gf180mcuD", "gf180mcud": "gf180mcuD", "gf180": "gf180mcuD",
-            "asap7": "asap7", "bundled_asap7": "asap7", "asap_7nm": "asap7", "asap7sc7p5t": "asap7",
-            "freepdk45": "freepdk45", "nangate45": "freepdk45",
-        }
-        raw_key = str(pdk_name or "sky130A").strip()
-        canon_id = _canon_map.get(raw_key.lower())
-        if not canon_id:
-            cls._ensure_initialized()
-            cfg_hit = cls._CONFIGS.get(raw_key.lower())
-            if isinstance(cfg_hit, dict) and cfg_hit.get("id"):
-                canon_id = str(cfg_hit["id"])
-            else:
-                canon_id = raw_key
+        cls._ensure_initialized()
+        raw_key = str(pdk_name or cls.DEFAULT_PDK).strip()
+        cfg_hit = cls._CONFIGS.get(raw_key.lower())
+        if isinstance(cfg_hit, dict):
+            ssa = cfg_hit.get("ssa")
+            return dict(ssa) if isinstance(ssa, dict) else dict(cfg_hit)
+        canon_id = raw_key
         silis_home = Path(os.environ.get("SILIS_HOME") or os.path.expanduser("~/.silis")).resolve()
         cands = [
             Path.cwd() / ".silis_ssa.json",
@@ -376,56 +335,61 @@ class SSAForge:
         return {}
 
     @classmethod
+    def get_grid_config(cls, pdk_name: Optional[str] = None) -> dict:
+        """Returns manufacturing grid and DBU resolution for the PDK."""
+        pdk_id, ssa = cls._require_pdk_ssa(pdk_name)
+        grid = ssa.get("grid")
+        if not isinstance(grid, dict):
+            raise PDKConfigError(f"PDK '{pdk_id}' is missing required 'ssa.grid' block.")
+        dbu = grid.get("dbu_per_micron")
+        mfg = grid.get("manufacturing_grid_um")
+        if dbu is None or mfg is None:
+            raise PDKConfigError(
+                f"PDK '{pdk_id}' 'ssa.grid' must define 'dbu_per_micron' and 'manufacturing_grid_um'."
+            )
+        return {
+            "dbu_per_micron": int(dbu),
+            "manufacturing_grid_um": float(mfg),
+        }
+
+    @classmethod
     def get_interconnect(cls, pdk_name: Optional[str] = None) -> dict:
         """Returns normalized routing and PDN metal layer names for the PDK."""
-        cls._ensure_initialized()
-        family = cls.resolve_pdk_key(pdk_name)
-        cfg = cls._CONFIGS.get(family, {})
-        ic = dict(cfg.get("interconnect", {}))
-        alias_ic = cls._get_raw_alias_dict(pdk_name).get("interconnect", {})
-        if isinstance(alias_ic, dict):
-            for k, v in alias_ic.items():
-                ic.setdefault(k, v)
-        min_l = ic.get("min_layer") or ic.get("signal_min_layer") or cls.get(pdk_name, "min_layer", default="M1")
-        max_l = ic.get("max_layer") or ic.get("signal_max_layer") or cls.get(pdk_name, "max_layer", default="M5")
-        return {
-            "min_layer": min_l,
-            "max_layer": max_l,
-            "rail_layer": ic.get("rail_layer", min_l),
-            "rail_width": ic.get("rail_width", 0.48),
-            "v_stripe_layer": ic.get("v_stripe_layer", ic.get("trunk_layer", "M4" if min_l == "M1" else min_l)),
-            "h_stripe_layer": ic.get("h_stripe_layer", max_l),
-            "ring_v_layer": ic.get("ring_v_layer", ic.get("trunk_layer", "M4" if min_l == "M1" else min_l)),
-            "ring_h_layer": ic.get("ring_h_layer", max_l),
-            "trunk_layer": ic.get("trunk_layer", "M4" if min_l == "M1" else min_l),
-            "top_mesh_layer": ic.get("top_mesh_layer", max_l),
-            "pin_hor_layer": ic.get("pin_hor_layer", "M3" if min_l == "M1" else min_l),
-            "pin_ver_layer": ic.get("pin_ver_layer", "M2" if min_l == "M1" else min_l),
-            "pad_pin_hor_layer": ic.get("pad_pin_hor_layer", "M2" if min_l == "M1" else min_l),
-            "pad_pin_ver_layer": ic.get("pad_pin_ver_layer", "M3" if min_l == "M1" else min_l),
-            "signal_min_layer": ic.get("signal_min_layer", min_l),
-            "signal_max_layer": ic.get("signal_max_layer", max_l),
-            "clock_min_layer": ic.get("clock_min_layer", "M3" if min_l == "M1" else min_l),
-            "clock_max_layer": ic.get("clock_max_layer", max_l),
-            "rc_layer": ic.get("rc_layer", "M3" if min_l == "M1" else min_l),
-            "default_layer_adjustments": ic.get("default_layer_adjustments", {}),
-        }
+        pdk_id, ssa = cls._require_pdk_ssa(pdk_name)
+        ic = ssa.get("interconnect")
+        if not isinstance(ic, dict) or not ic:
+            raise PDKConfigError(f"PDK '{pdk_id}' is missing required 'ssa.interconnect' block.")
+        ic = dict(ic)
+        if not ic.get("min_layer") and ic.get("signal_min_layer"):
+            ic["min_layer"] = ic["signal_min_layer"]
+        if not ic.get("max_layer") and ic.get("signal_max_layer"):
+            ic["max_layer"] = ic["signal_max_layer"]
+        if not ic.get("top_mesh_layer") and ic.get("h_stripe_layer"):
+            ic["top_mesh_layer"] = ic["h_stripe_layer"]
+        required_keys = (
+            "min_layer", "max_layer", "rail_layer", "rail_width",
+            "v_stripe_layer", "h_stripe_layer", "ring_v_layer", "ring_h_layer",
+            "trunk_layer", "top_mesh_layer", "pin_hor_layer", "pin_ver_layer",
+            "signal_min_layer", "signal_max_layer", "clock_min_layer", "clock_max_layer",
+            "rc_layer",
+        )
+        missing = [k for k in required_keys if ic.get(k) is None or ic.get(k) == ""]
+        if missing:
+            raise PDKConfigError(f"PDK '{pdk_id}' 'ssa.interconnect' missing required keys: {missing}")
+        out = ic
+        out.setdefault("pad_pin_hor_layer", ic["pin_hor_layer"])
+        out.setdefault("pad_pin_ver_layer", ic["pin_ver_layer"])
+        out.setdefault("default_layer_adjustments", {})
+        return out
 
     @classmethod
     def get_metal_stack(cls, pdk_name: Optional[str] = None) -> list:
         """Returns ordered bottom-to-top metal stack definitions for the PDK."""
-        cls._ensure_initialized()
-        stack = cls._get_raw_alias_dict(pdk_name).get("metal_stack")
-        if isinstance(stack, list) and stack:
-            return [dict(item) for item in stack]
-        ic = cls.get_interconnect(pdk_name)
-        return [
-            {"name": ic["rail_layer"], "direction": "H", "pitch_um": 0.34, "min_width_um": 0.14},
-            {"name": ic["pin_ver_layer"], "direction": "V", "pitch_um": 0.46, "min_width_um": 0.14},
-            {"name": ic["pin_hor_layer"], "direction": "H", "pitch_um": 0.68, "min_width_um": 0.30},
-            {"name": ic["trunk_layer"], "direction": "V", "pitch_um": 0.92, "min_width_um": 0.30},
-            {"name": ic["top_mesh_layer"], "direction": "H", "pitch_um": 3.40, "min_width_um": 1.60},
-        ]
+        pdk_id, ssa = cls._require_pdk_ssa(pdk_name)
+        stack = ssa.get("metal_stack")
+        if not isinstance(stack, list) or not stack:
+            raise PDKConfigError(f"PDK '{pdk_id}' is missing required non-empty 'ssa.metal_stack'.")
+        return [dict(item) for item in stack]
 
     @classmethod
     def get_layer_range(cls, pdk_name: Optional[str], low_layer: str, high_layer: str) -> list:
@@ -456,74 +420,157 @@ class SSAForge:
     @classmethod
     def get_site_config(cls, pdk_name: Optional[str] = None) -> dict:
         """Returns standard-cell site geometry and manufacturing grid for the PDK."""
-        cls._ensure_initialized()
-        sc = cls._get_raw_alias_dict(pdk_name).get("site_config")
-        if isinstance(sc, dict) and sc:
-            out = dict(sc)
-            if "height" not in out and ("height_um" in out or "row_height" in out):
-                out["height"] = out.get("height_um") if out.get("height_um") is not None else out.get("row_height")
-            if "width" not in out and ("width_um" in out or "site_width" in out):
-                out["width"] = out.get("width_um") if out.get("width_um") is not None else out.get("site_width")
-            return out
-        return {
-            "name": cls.get(pdk_name, "site", default="unithd"),
-            "double_height_site": cls.get(pdk_name, "site_double", default="unithddbl"),
-            "width": 0.460,
-            "height": 2.720,
-            "double_height": 5.440,
-            "mfg_grid": 0.005,
-            "dbu": 1000,
-        }
+        pdk_id, ssa = cls._require_pdk_ssa(pdk_name)
+        sc = ssa.get("site_config")
+        if not isinstance(sc, dict) or not sc:
+            raise PDKConfigError(f"PDK '{pdk_id}' is missing required 'ssa.site_config' block.")
+        out = dict(sc)
+        name = out.get("name") or out.get("site_name") or out.get("site")
+        width = out.get("width") if out.get("width") is not None else out.get("width_um")
+        height = out.get("height") if out.get("height") is not None else out.get("height_um")
+        if not name or width is None or height is None:
+            raise PDKConfigError(
+                f"PDK '{pdk_id}' 'ssa.site_config' must define 'name', 'width', and 'height'."
+            )
+        out["name"] = str(name)
+        out["width"] = float(width)
+        out["width_um"] = float(width)
+        out["height"] = float(height)
+        out["height_um"] = float(height)
+        grid = ssa.get("grid") if isinstance(ssa.get("grid"), dict) else {}
+        if "mfg_grid" not in out and "manufacturing_grid_um" in grid:
+            out["mfg_grid"] = float(grid["manufacturing_grid_um"])
+        if "dbu" not in out and "dbu_per_micron" in grid:
+            out["dbu"] = int(grid["dbu_per_micron"])
+        return out
+
+    @classmethod
+    def get_power_pin_rules(cls, pdk_name: Optional[str] = None) -> dict:
+        """Returns PG pin regex rules for standard cells, wells, and macros."""
+        pdk_id, ssa = cls._require_pdk_ssa(pdk_name)
+        pp = ssa.get("power_pins")
+        if not isinstance(pp, dict) or not pp:
+            raise PDKConfigError(f"PDK '{pdk_id}' is missing required 'ssa.power_pins' block.")
+        required_keys = (
+            "std_power_regex", "std_ground_regex",
+            "well_power_regex", "well_ground_regex",
+            "macro_pg_power_regex", "macro_pg_ground_regex",
+        )
+        missing = [k for k in required_keys if not pp.get(k)]
+        if missing:
+            raise PDKConfigError(f"PDK '{pdk_id}' 'ssa.power_pins' missing required keys: {missing}")
+        return dict(pp)
 
     @classmethod
     def get_pdn_defaults(cls, pdk_name: Optional[str] = None) -> dict:
         """Returns declarative PDN defaults (ring, followpins, stripes, connections, tap_distance) for the PDK."""
-        cls._ensure_initialized()
-        raw = cls._get_raw_alias_dict(pdk_name)
-        pdn_def = dict(raw.get("pdn_defaults") or {})
+        pdk_id, ssa = cls._require_pdk_ssa(pdk_name)
+        pdn_def = ssa.get("pdn_defaults")
+        if not isinstance(pdn_def, dict) or not pdn_def:
+            raise PDKConfigError(f"PDK '{pdk_id}' is missing required 'ssa.pdn_defaults' block.")
         ic = cls.get_interconnect(pdk_name)
-        pdn_def.setdefault("ring_v_layer", ic.get("ring_v_layer"))
-        pdn_def.setdefault("ring_h_layer", ic.get("ring_h_layer"))
-        pdn_def.setdefault("rail_layer", ic.get("rail_layer"))
-        pdn_def.setdefault("rail_width", ic.get("rail_width", 0.48))
-        pdn_def.setdefault("v_layer", ic.get("v_stripe_layer"))
-        pdn_def.setdefault("h_layer", ic.get("h_stripe_layer"))
-        pdn_def.setdefault("trunk_layer", ic.get("trunk_layer"))
-        pdn_def.setdefault("ring_width", 5.0)
-        pdn_def.setdefault("ring_v_width", pdn_def["ring_width"])
-        pdn_def.setdefault("ring_h_width", pdn_def["ring_width"])
-        pdn_def.setdefault("ring_spacing", 2.0)
-        pdn_def.setdefault("ring_core_offset", 5.0)
-        pdn_def.setdefault("v_width", 1.6)
-        pdn_def.setdefault("v_pitch", 27.2)
-        pdn_def.setdefault("h_width", 1.6)
-        pdn_def.setdefault("h_pitch", 54.4)
-        pdn_def.setdefault("trunk_width", 3.2)
-        if "tap_distance" not in pdn_def:
-            site = raw.get("site") or raw.get("site_config") or {}
-            pdn_def["tap_distance"] = float(site.get("tap_dist") or cls.get(pdk_name, "tap_dist", default=14.0) or 14.0)
-        return pdn_def
+        out = dict(pdn_def)
+        out.setdefault("ring_v_layer", ic["ring_v_layer"])
+        out.setdefault("ring_h_layer", ic["ring_h_layer"])
+        out.setdefault("rail_layer", ic["rail_layer"])
+        out.setdefault("rail_width", ic["rail_width"])
+        out.setdefault("v_layer", ic["v_stripe_layer"])
+        out.setdefault("h_layer", ic["h_stripe_layer"])
+        out.setdefault("trunk_layer", ic["trunk_layer"])
+        if "ring_width" in out:
+            out.setdefault("ring_v_width", out["ring_width"])
+            out.setdefault("ring_h_width", out["ring_width"])
+        if "tap_distance" not in out:
+            site = ssa.get("site") or ssa.get("site_config") or {}
+            td = site.get("tap_dist") or ssa.get("tap_dist")
+            if td is not None:
+                out["tap_distance"] = float(td)
+        required_keys = (
+            "ring_v_layer", "ring_h_layer", "rail_layer", "rail_width",
+            "v_layer", "h_layer", "trunk_layer",
+            "ring_width", "ring_v_width", "ring_h_width",
+            "ring_spacing", "ring_core_offset",
+            "v_width", "v_pitch", "h_width", "h_pitch",
+            "trunk_width",
+        )
+        missing = [k for k in required_keys if out.get(k) is None or out.get(k) == ""]
+        if missing:
+            raise PDKConfigError(f"PDK '{pdk_id}' 'ssa.pdn_defaults' missing required keys: {missing}")
+        return out
+
+    @classmethod
+    def get_padring_config(cls, pdk_name: Optional[str] = None) -> Optional[dict]:
+        """Returns optional IO padring capability dict for the PDK, or None if unsupported."""
+        _, ssa = cls._require_pdk_ssa(pdk_name)
+        pr = ssa.get("padring")
+        return dict(pr) if isinstance(pr, dict) and pr else None
+
+    @classmethod
+    def get_power_switch_config(cls, pdk_name: Optional[str] = None) -> Optional[dict]:
+        """Returns optional UPF power-switch capability dict for the PDK, or None if unsupported."""
+        _, ssa = cls._require_pdk_ssa(pdk_name)
+        ps = ssa.get("power_switches")
+        return dict(ps) if isinstance(ps, dict) and ps else None
+
+    @classmethod
+    def get_level_shifter_config(cls, pdk_name: Optional[str] = None) -> Optional[dict]:
+        """Returns optional UPF level-shifter capability dict for the PDK, or None if unsupported."""
+        _, ssa = cls._require_pdk_ssa(pdk_name)
+        ls = ssa.get("level_shifters")
+        return dict(ls) if isinstance(ls, dict) and ls else None
+
+    @classmethod
+    def has_capability(cls, capability: str, pdk_name: Optional[str] = None) -> bool:
+        """Returns True if the PDK manifest defines the given optional capability block."""
+        _, ssa = cls._require_pdk_ssa(pdk_name)
+        val = ssa.get(capability)
+        return isinstance(val, dict) and bool(val)
+
+    @classmethod
+    def require_capability(cls, capability: str, pdk_name: Optional[str] = None) -> dict:
+        """Returns the optional capability dict or raises PDKCapabilityError if unsupported."""
+        pdk_id, ssa = cls._require_pdk_ssa(pdk_name)
+        val = ssa.get(capability)
+        if not isinstance(val, dict) or not val:
+            raise PDKCapabilityError(
+                f"PDK '{pdk_id}' does not support capability '{capability}'."
+            )
+        return dict(val)
 
     @classmethod
     def get_io_pad_config(cls, pdk_name: Optional[str] = None) -> dict:
         """Returns IO bond-pad masters, dimensions, and pin patterns for the PDK."""
-        cls._ensure_initialized()
-        io_cfg = cls._get_raw_alias_dict(pdk_name).get("io_pads")
+        _, ssa = cls._require_pdk_ssa(pdk_name)
+        io_cfg = ssa.get("io_pads")
         if isinstance(io_cfg, dict) and io_cfg:
             return dict(io_cfg)
+        pr = ssa.get("padring")
+        if isinstance(pr, dict) and pr:
+            masters = pr.get("masters") or {}
+            out = dict(pr)
+            out.setdefault("corner", masters.get("corner", ""))
+            out.setdefault("gpio", masters.get("sig_bi") or masters.get("sig_in", ""))
+            out.setdefault("vdd_core", masters.get("pwr_core", ""))
+            out.setdefault("vss_core", masters.get("gnd_core", ""))
+            out.setdefault("vdd_io", masters.get("pwr_io", ""))
+            out.setdefault("vss_io", masters.get("gnd_io", ""))
+            out.setdefault("fillers", masters.get("fillers", []))
+            return out
         return {}
 
     @classmethod
     def get_power_cell_config(cls, pdk_name: Optional[str] = None) -> dict:
         """Returns power switch, level shifter, and isolation cell metadata for the PDK."""
-        cls._ensure_initialized()
-        pc = cls._get_raw_alias_dict(pdk_name).get("power_cells")
+        _, ssa = cls._require_pdk_ssa(pdk_name)
+        pc = ssa.get("power_cells")
         if isinstance(pc, dict) and pc:
             return dict(pc)
+        cells = ssa.get("cells") or {}
+        ps = ssa.get("power_switches") or {}
         return {
-            "power_switch": {"master": cls.get(pdk_name, "power_switch", default="POWER_SWITCH")},
-            "level_shifters": {"default": cls.get(pdk_name, "level_shifter", default=""), "fallbacks": []},
-            "isolation_cells": {"default": ""},
+            "power_switch": {"master": ps.get("master", "")},
+            "level_shifters": dict(cells.get("level_shifters") or {}),
+            "isolation_cells": dict(cells.get("isolation_cells") or {}),
         }
 
     @classmethod

@@ -2,13 +2,13 @@
 # Silis Foundation Git Ignore Rules
 # ==============================================================================
 
-# Local environments, tests & temporary projects
+# Local environments & temporary projects
 .env/
 test/
-tests/
 testprojects/
 testing/
-test_*.py
+third-party/**/tests/
+third-party/**/test_*.py
 projects/
 reports/
 results/

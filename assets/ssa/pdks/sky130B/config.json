@@ -58,7 +58,9 @@
       "height": 2.72,
       "double_height": 5.44,
       "mfg_grid": 0.005,
-      "dbu": 1000
+      "dbu": 1000,
+      "site_name": "unithd",
+      "double_site_name": "unithddbl"
     },
     "metal_stack": [
       {
@@ -113,9 +115,44 @@
         "met1": 0.2,
         "met2": 0.15,
         "met3": 0.15
-      }
+      },
+      "min_routing_layer": "met1",
+      "max_routing_layer": "met5"
     },
-    "pdn_defaults": {},
+    "pdn_defaults": {
+      "rail_layer": "met1",
+      "rail_width": 0.48,
+      "ring_v_layer": "met4",
+      "ring_h_layer": "met5",
+      "ring_width": 5.0,
+      "ring_v_width": 5.0,
+      "ring_h_width": 5.0,
+      "ring_spacing": 2.0,
+      "ring_core_offset": 5.0,
+      "v_layer": "met4",
+      "v_width": 1.6,
+      "v_pitch": 27.2,
+      "v_offset": 13.6,
+      "v_spacing": 0.0,
+      "h_layer": "met5",
+      "h_width": 1.6,
+      "h_pitch": 54.4,
+      "h_offset": 27.2,
+      "h_spacing": 0.0,
+      "trunk_width": 3.2,
+      "macro_halo": 2.0,
+      "row_cut_halo": 10.0,
+      "domain_ring_width": 2.0,
+      "domain_ring_spacing": 2.0,
+      "domain_ring_offset": 2.0,
+      "domain_min_width": 40.0,
+      "macro_connect_layers": [
+        [
+          "met4",
+          "met5"
+        ]
+      ]
+    },
     "cells": {
       "tapcells": {
         "default": "sky130_fd_sc_hd__tapvpwrvgnd_1",
@@ -224,6 +261,98 @@
         "default": "sky130_fd_sc_hd__lpflow_inputiso0p_1",
         "clamp_0": "sky130_fd_sc_hd__lpflow_inputiso0p_1",
         "clamp_1": "sky130_fd_sc_hd__lpflow_inputiso1p_1"
+      }
+    },
+    "grid": {
+      "dbu_per_micron": 1000,
+      "manufacturing_grid_um": 0.005
+    },
+    "power_pins": {
+      "std_power_regex": "^VPWR$|^VDD$",
+      "std_ground_regex": "^VGND$|^VSS$",
+      "well_power_regex": "^VPB$",
+      "well_ground_regex": "^VNB$",
+      "macro_pg_power_regex": "^vccd1$|^VPWR$|^VDD$",
+      "macro_pg_ground_regex": "^vssd1$|^VGND$|^VSS$"
+    },
+    "padring": {
+      "site_name": "IO_SITE",
+      "site_w": 1.0,
+      "site_h": 200.0,
+      "corner_site_name": "IO_CSITE",
+      "corner_w": 200.0,
+      "corner_h": 204.0,
+      "corner_offset": 216.0,
+      "pad_width": 82.0,
+      "pad_pitch": 84.0,
+      "pad_snap_um": 1.0,
+      "pin_center_offset": 40.0,
+      "pin_inner_offset": 210.0,
+      "edge_dual_pwr_threshold": 1200.0,
+      "rotations": {
+        "horizontal": "R180",
+        "vertical": "R180",
+        "corner": "R180"
+      },
+      "masters": {
+        "corner": "sky130_ef_io__corner_pad",
+        "sig_in": "sky130_ef_io__gpiov2_pad_wrapped",
+        "sig_out": "sky130_ef_io__gpiov2_pad_wrapped",
+        "sig_bi": "sky130_ef_io__gpiov2_pad_wrapped",
+        "pwr_core": "sky130_ef_io__vccd_lvc_clamped_pad",
+        "gnd_core": "sky130_ef_io__vssd_lvc_clamped_pad",
+        "pwr_io": "sky130_ef_io__vddio_hvc_clamped_pad",
+        "gnd_io": "sky130_ef_io__vssio_hvc_clamped_pad",
+        "fillers": [
+          "sky130_ef_io__com_bus_slice_20um",
+          "sky130_ef_io__com_bus_slice_10um",
+          "sky130_ef_io__com_bus_slice_5um",
+          "sky130_ef_io__com_bus_slice_1um"
+        ]
+      },
+      "pins": {
+        "sig_in_pin": "IN",
+        "sig_out_pin": "OUT",
+        "pwr_master_regex": "vccd",
+        "gnd_master_regex": "vssd",
+        "pwr_pin_regex": "^P_CORE$|^VCCD$|^DRN_LVC[12]$|^OGC_LVC$|^VCCHIB$|^VDDA$",
+        "gnd_pin_regex": "^G_CORE$|^VSSD$|^AMUXBUS_A$|^VSSA$|^VSSIO_Q$",
+        "io_pwr_pin_regex": "^VDDIO$|^VDDIO_Q$|^VSWITCH$",
+        "io_gnd_pin_regex": "^VSSIO$|^VSSIO_Q$",
+        "min_pad_pin_um": 2.0,
+        "trunk_overhang_um": 0.4
+      }
+    },
+    "power_switches": {
+      "master": "POWER_SWITCH",
+      "site_name": "unithddbl",
+      "width_um": 4.6,
+      "height_um": 5.44,
+      "site_count": 10,
+      "pins": {
+        "always_on": "VDDG",
+        "switched": "VPWR",
+        "ground": "VGND",
+        "sleep": "SLEEP",
+        "sleep_out": "SLEEP_OUT"
+      },
+      "feeder_half_width_um": 0.45,
+      "feeder_clearance_um": 0.9
+    },
+    "level_shifters": {
+      "site_name": "unithvdbl",
+      "masters": {
+        "hl": "sky130_fd_sc_hvl__lsbufhv2hv_hl_1",
+        "lh": "sky130_fd_sc_hvl__lsbufhv2hv_lh_1",
+        "hv2lv": "sky130_fd_sc_hvl__lsbufhv2lv_1",
+        "lv2hv": "sky130_fd_sc_hvl__lsbuflv2hv_1"
+      },
+      "pins": {
+        "in_pin": "A",
+        "out_pin": "X",
+        "pwr_pin": "VPWR",
+        "low_pwr_pin": "LVPWR|LOWHVPWR",
+        "gnd_pin": "VGND"
       }
     }
   },
