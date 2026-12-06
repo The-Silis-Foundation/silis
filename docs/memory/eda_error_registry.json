@@ -248,5 +248,20 @@
       "mismatches detected"
     ],
     "suggested_fix": "Inspect reports/lvs_summary.json; ensure route and fill completed cleanly before running flow(action='run', steps=['lvs'])."
+  },
+  "PDN-0185": {
+    "tool": "OpenROAD PDN",
+    "stage": "Floorplan / PDN",
+    "severity": "ERROR",
+    "summary": "Insufficient core width or height to fit PDN power rings/straps",
+    "root_cause": "The floorplan core area is smaller than the minimum width/height required by the PDK's PDN stripe pitch, stripe width, and ring core_offset.",
+    "remedy": "Query fps(action='budget', kind='core_budget') for min_pdn_safe_core_um and recommended_die_area, then enlarge die_area via fps(action='declare').",
+    "patterns": [
+      "PDN-0185",
+      "Unable to fit",
+      "insufficient.*width.*pdn",
+      "core.*too small.*pdn"
+    ],
+    "suggested_fix": "Call fps(action='budget', kind='core_budget') and apply recommended_die_area with fps(action='declare', section='floorplan', spec={'die_area': ..., 'core_margin': 25.0})."
   }
 }

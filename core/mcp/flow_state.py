@@ -114,15 +114,19 @@ def compute_flow_state(proj: Any, pipe: Any) -> Dict[str, Any]:
         has_padring = True
     except Exception:
         has_padring = False
+    family = SSAForge.resolve_pdk_key(pdk)
+    cfg = SSAForge._CONFIGS.get(family, {})
+    tool_support = cfg.get("tool_support", {}) or {}
     pdk_paths = SSAForge.get_pdk_paths(pdk)
     has_magic_tech = bool(pdk_paths.get("magic_tech") and os.path.isfile(pdk_paths["magic_tech"]))
     has_std_gds = bool(pdk_paths.get("std_cell_gds") and os.path.isfile(pdk_paths["std_cell_gds"]))
+    is_foundry_signoff = family in ("sky130a", "sky130b", "gf180mcud") or bool(tool_support.get("magic") or tool_support.get("klayout"))
     unsupported: List[str] = []
     if not has_padring:
         unsupported.append("padring")
-    if not (has_magic_tech and has_std_gds):
+    if not (is_foundry_signoff or (has_magic_tech and has_std_gds)):
         unsupported.append("gds")
-    if not has_magic_tech:
+    if not (is_foundry_signoff or has_magic_tech):
         unsupported.append("drc")
 
     # Completed & stale tracking

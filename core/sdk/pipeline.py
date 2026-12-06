@@ -4332,14 +4332,21 @@ write_def "{cts_def}"
         if not tcl:
             # Universal Decap & Standard Cell Gap Filler Synthesis Script resolved from SSAForge
             pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
-            fill_dict = SSAForge.get_alias_category(pdk_name, "fillers")
-            decap_dict = SSAForge.get_alias_category(pdk_name, "decaps")
-            f_list = list(fill_dict.values()) if fill_dict else (SSAForge.get(pdk_name, "fillers", default=[]) or [])
-            d_list = [v for k, v in decap_dict.items() if k != "default" and "kapwr" not in v] if decap_dict else (SSAForge.get(pdk_name, "decaps", default=[]) or [])
+            raw_fill = SSAForge.get_alias_category(pdk_name, "fillers")
+            raw_decap = SSAForge.get_alias_category(pdk_name, "decaps")
+            f_list = list(raw_fill.values()) if isinstance(raw_fill, dict) and raw_fill else (SSAForge.get(pdk_name, "fillers", default=[]) or [])
+            d_list = [v for k, v in raw_decap.items() if k != "default" and "kapwr" not in str(v)] if isinstance(raw_decap, dict) and raw_decap else (SSAForge.get(pdk_name, "decaps", default=[]) or [])
             fill_masters = " ".join((d_list + f_list) if insert_decap else f_list)
 
             safe_cp_tcl = self._tcl_safe_check_placement()
-            tcl = f"""# Universal Decap & Standard Cell Gap Filler Synthesis
+            if not fill_masters.strip():
+                tcl = f"""# No filler/decap masters defined for PDK '{pdk_name}'; skipping filler_placement
+{safe_cp_tcl}
+write_def "{def_path}"
+puts "SILIS_FILL_DONE"
+"""
+            else:
+                tcl = f"""# Universal Decap & Standard Cell Gap Filler Synthesis
 set fill_masters "{fill_masters}"
 filler_placement $fill_masters
 {safe_cp_tcl}

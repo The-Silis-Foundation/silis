@@ -256,7 +256,12 @@ class SSAForge:
         cls._ensure_initialized()
         family = cls.resolve_pdk_key(pdk_name)
         cfg = cls._CONFIGS.get(family, {})
-        return dict(cfg.get("cells", {}).get(category, {}))
+        raw = cfg.get("cells", {}).get(category, {})
+        if isinstance(raw, dict):
+            return dict(raw)
+        if isinstance(raw, (list, tuple)):
+            return {f"cell_{i}": str(v) for i, v in enumerate(raw) if v}
+        return {}
 
     @classmethod
     def resolve_tool_bin(cls, tool_name: str) -> Optional[str]:

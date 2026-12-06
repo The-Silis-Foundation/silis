@@ -389,7 +389,12 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
         all_pass = True
         for chk in checks:
             sig = chk["signal"]
-            expect = chk["expect"]
+            if "expect" in chk and chk["expect"] is not None:
+                expect = chk["expect"]
+            elif "value" in chk and chk["value"] is not None:
+                expect = chk["value"]
+            else:
+                raise ValueError("wave_assert check requires 'expect' (or 'value').")
             sk = _resolve_sig(tracker, sig)
             w = tracker.name_widths.get(sk, 1)
             if chk.get("at_time") is not None:

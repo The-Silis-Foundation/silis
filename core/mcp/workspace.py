@@ -24,18 +24,36 @@ _IGNORE_DIRS = frozenset({"obj_dir", "__pycache__", ".git", ".pytest_cache", ".m
 _ARTIFACT_DIRS = frozenset({"results", "reports", "netlist", "checkpoints"})
 
 
+def _strip_subdir_prefix(raw_path: str, prefix: str) -> str:
+    if raw_path is None:
+        return ""
+    s = str(raw_path).strip()
+    if os.path.isabs(s) or not prefix:
+        return s
+    norm_s = s.replace("\\", "/")
+    norm_p = prefix.strip("/").replace("\\", "/")
+    while norm_p and norm_s.startswith(norm_p + "/"):
+        norm_s = norm_s[len(norm_p) + 1:]
+    return norm_s
+
+
 def jail_path(proj_root: str, raw_path: str, subdir: str = "", allow_root: bool = False) -> str:
-    """Resolve raw_path strictly inside proj_root[/subdir], rejecting .., abs paths, and symlink escapes."""
+    """Resolve raw_path strictly inside proj_root[/subdir], rejecting .., outside abs paths, and symlink escapes."""
     if raw_path is None:
         raw_path = ""
     raw_str = str(raw_path).strip()
+    root_real = os.path.realpath(proj_root)
     if os.path.isabs(raw_str):
-        raise ValueError(f"Path jail violation: absolute path '{raw_path}' is not allowed; use workspace-relative path.")
+        target = os.path.realpath(raw_str)
+        if os.path.commonpath([root_real, target]) != root_real:
+            raise ValueError(f"Path jail violation: absolute path '{raw_path}' resolves outside project root.")
+        if not allow_root and target == root_real:
+            raise ValueError("Path jail violation: target cannot be the project root directory itself.")
+        return target
     norm_rel = os.path.normpath(raw_str) if raw_str else "."
     if norm_rel == ".." or norm_rel.startswith(".." + os.sep) or (os.sep + ".." + os.sep) in norm_rel:
         raise ValueError(f"Path jail violation: '{raw_path}' escapes project root.")
 
-    root_real = os.path.realpath(proj_root)
     base_dir = os.path.realpath(os.path.join(root_real, subdir)) if subdir else root_real
     if os.path.commonpath([root_real, base_dir]) != root_real:
         raise ValueError(f"Path jail violation: base '{subdir}' escapes project root.")
@@ -150,7 +168,7 @@ def _collect_workspace_files(
 # ---------------------------------------------------------------------------
 
 def handle_define_rtl(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    filename = args["filename"]
+    filename = _strip_subdir_prefix(args["filename"], "rtl")
     content = args["content"]
     subdir = (args.get("subdir") or "").strip()
     rel_sub = os.path.join("rtl", subdir) if subdir else "rtl"
@@ -211,7 +229,7 @@ def handle_define_rtl(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
 
 
 def handle_define_tb(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    filename = args["filename"]
+    filename = _strip_subdir_prefix(args["filename"], "tb")
     content = args["content"]
     subdir = (args.get("subdir") or "").strip()
     rel_sub = os.path.join("tb", subdir) if subdir else "tb"
@@ -253,7 +271,7 @@ def handle_define_tb(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any
 
 
 def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    filename = args.get("filename") or f"{proj.top_module}.sdc"
+    filename = _strip_subdir_prefix(args.get("filename") or f"{proj.top_module}.sdc", "constr")
     dest = jail_path(proj.root_dir, filename, subdir="constr")
 
     raw_content = args.get("content")
@@ -314,16 +332,18 @@ def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
     if bool(args.get("validate_ports", True)):
         known_ports = set(extract_top_ports(proj, proj.top_module))
         if known_ports:
-            for m in re.finditer(r"get_ports\s+(?:\{([^}]+)\}|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))", sdc_text):
-                p = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-                if p and not p.startswith("[") and "*" not in p and p not in known_ports:
-                    port_warnings.append(f"SDC references port '{p}' not found on top module '{proj.top_module}' (known: {sorted(known_ports)[:15]}).")
+            for m in re.finditer(r"get_ports\s+(?:\{([^}]+)\}|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*(?:\[[0-9:]+\])?))", sdc_text):
+                raw_grp = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+                for tok in raw_grp.split():
+                    p = re.sub(r"\[[0-9:]+\]$", "", tok.strip())
+                    if p and not p.startswith("[") and "*" not in p and p not in known_ports:
+                        port_warnings.append(f"SDC references port '{p}' not found on top module '{proj.top_module}' (known: {sorted(known_ports)[:15]}).")
 
     _refresh_ide_workspace(ctx)
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
-        "sdc_path": dest,
+        "sdc_path": wmeta["rel_path"],
         "file": wmeta,
         "port_warnings": port_warnings,
         "gui_view": gv,
@@ -333,7 +353,7 @@ def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
 def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     from core.pdkmanagers.pdk.manager import SSAForge, PDKCapabilityError, PDKConfigError
 
-    filename = args.get("filename") or f"{proj.top_module}.upf"
+    filename = _strip_subdir_prefix(args.get("filename") or f"{proj.top_module}.upf", "power")
     dest = jail_path(proj.root_dir, filename, subdir="power")
     pdk_n = getattr(proj, "pdk", None) or SSAForge.DEFAULT_PDK
 
@@ -408,7 +428,7 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
-        "upf_path": dest,
+        "upf_path": wmeta["rel_path"],
         "file": wmeta,
         "instance_warnings": inst_warnings,
         "gui_view": gv,
@@ -416,7 +436,7 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
 
 
 def handle_write_pin_config(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    filename = args.get("filename") or "pin_order.cfg"
+    filename = _strip_subdir_prefix(args.get("filename") or "pin_order.cfg", "io")
     dest = jail_path(proj.root_dir, filename, subdir="io")
 
     raw_content = args.get("content")
@@ -484,7 +504,7 @@ def handle_write_pin_config(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
-        "pin_order_file": dest,
+        "pin_order_file": wmeta["rel_path"],
         "file": wmeta,
         "directive_warnings": directive_warnings,
         "port_warnings": port_warnings,

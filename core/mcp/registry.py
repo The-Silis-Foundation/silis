@@ -310,18 +310,22 @@ class SilisMCPContext:
             prev_pipe = self._pipeline
 
         def _init_on_main():
-            new_pipe = Pipeline(proj, headless=True)
-            if prev_pipe is not None:
-                try:
-                    prev_pipe.close()
-                except Exception:
-                    pass
-            return new_pipe
+            return Pipeline(proj, headless=True)
 
         pipe = self._dispatcher.call(_init_on_main, timeout=20.0)
         with self._lock:
             self._project = proj
             self._pipeline = pipe
+        if prev_pipe is not None and prev_pipe is not pipe:
+            def _close_prev():
+                try:
+                    prev_pipe.close()
+                except Exception:
+                    pass
+            try:
+                self._dispatcher.call(_close_prev, timeout=5.0)
+            except Exception:
+                pass
         return proj, pipe
 
     def _require_project(self):
@@ -413,6 +417,12 @@ class SilisMCPContext:
             except Exception as exc:
                 qor.setdefault("qor_error", f"{type(exc).__name__}: {exc}")
         gui_timeout = self._last_gui_sync_timeout and gui_view is None
+        try:
+            fs_val = compute_flow_state(proj, pipe)
+        except Exception as fs_exc:
+            import sys, traceback
+            traceback.print_exc(file=sys.stderr)
+            fs_val = {"pdk": getattr(proj, "pdk", None) if proj else None, "phase": "error", "error": str(fs_exc), "unsupported_for_pdk": []}
         env: Dict[str, Any] = {
             "ok": True,
             "design_rev": rev,
@@ -420,7 +430,7 @@ class SilisMCPContext:
             "duration_s": round(time.time() - t0, 3),
             "gui_view": gui_view or (getattr(self.ide, "_agent_view_state", None) if self.ide else None),
             "qor": qor,
-            "flow_state": compute_flow_state(proj, pipe),
+            "flow_state": fs_val,
         }
         if gui_timeout:
             env["gui_sync_timeout"] = True
@@ -444,6 +454,12 @@ class SilisMCPContext:
             rev = self._design_rev
             proj = self._project
             pipe = self._pipeline
+        try:
+            fs_val = compute_flow_state(proj, pipe)
+        except Exception as fs_exc:
+            import sys, traceback
+            traceback.print_exc(file=sys.stderr)
+            fs_val = {"pdk": getattr(proj, "pdk", None) if proj else None, "phase": "error", "error": str(fs_exc), "unsupported_for_pdk": []}
         return {
             "ok": ok,
             "tool": tool,
@@ -453,7 +469,7 @@ class SilisMCPContext:
             "data": data if data is not None else {},
             "warnings": list(warnings or []),
             "error": error,
-            "flow_state": compute_flow_state(proj, pipe),
+            "flow_state": fs_val,
             "gui_view": gui_view or (getattr(self.ide, "_agent_view_state", None) if self.ide else None),
         }
 
@@ -495,6 +511,8 @@ class SilisMCPContext:
                 return _text_content(res, is_error=True)
             return _text_content(res)
         except Exception as exc:
+            import sys, traceback
+            traceback.print_exc(file=sys.stderr)
             err_msg = str(exc)
             decoded = decode_eda_error(err_msg)
             if name in _CANONICAL_SET:
@@ -668,34 +686,68 @@ class SilisMCPContext:
             except OSError:
                 os.chdir(os.path.expanduser("~"))
             import uuid as _uuid
-            if self._project is not None:
+            raw_loc = args.get("loc") or args.get("location") or args.get("path")
+            if not raw_loc:
+                safe_base = os.path.join(os.path.expanduser("~"), "silis_projects")
+                os.makedirs(safe_base, exist_ok=True)
+                raw_loc = os.path.join(safe_base, str(args["name"]))
+            _cur_root = self._project.root_dir if self._project is not None else None
+            _cur_lock = None
+            if _cur_root:
                 _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
-                self.jobs.acquire_project_lock(self._project.root_dir, _cur_lock, "project_manage_create")
-                self.jobs.release_project_lock(self._project.root_dir, _cur_lock)
-            proj = Project.create(
-                name=args["name"],
-                top=args.get("top") or args.get("top_module"),
-                pdk=args.get("pdk", "sky130A"),
-                loc=args.get("loc") or args.get("location") or args.get("path"),
-                rtl=args.get("rtl"),
-                tb=args.get("tb"),
-                sdc=args.get("sdc"),
-                macros=args.get("macros"),
-            )
-            if not args.get("rtl"):
-                _stub_v = os.path.join(proj.rtl_dir, f"{proj.top_module}.v")
-                if os.path.isfile(_stub_v):
-                    try:
-                        os.remove(_stub_v)
+                self.jobs.acquire_project_lock(_cur_root, _cur_lock, "project_manage_create")
+            try:
+                proj = Project.create(
+                    name=args["name"],
+                    top=args.get("top") or args.get("top_module"),
+                    pdk=args.get("pdk", "sky130A"),
+                    loc=raw_loc,
+                    rtl=args.get("rtl"),
+                    tb=args.get("tb"),
+                    sdc=args.get("sdc"),
+                    macros=args.get("macros"),
+                )
+                if not bool(args.get("scaffold_template", False)):
+                    changed = False
+                    if not args.get("rtl"):
+                        _stub_v = os.path.join(proj.rtl_dir, f"{proj.top_module}.v")
+                        if os.path.isfile(_stub_v):
+                            try:
+                                os.remove(_stub_v)
+                            except Exception:
+                                pass
                         if _stub_v in proj.rtl_files:
                             proj.rtl_files.remove(_stub_v)
-                            proj.save()
-                    except Exception:
-                        pass
-            with self._lock:
-                self._bind_project(proj.root_dir)
-            self._sync_ide_project(proj.root_dir, proj.pdk)
-            return self._envelope("project_create", t0, {"project": proj.to_dict()})
+                            changed = True
+                    if not args.get("tb"):
+                        _stub_tb = os.path.join(proj.tb_dir, f"tb_{proj.top_module}.v")
+                        if os.path.isfile(_stub_tb):
+                            try:
+                                os.remove(_stub_tb)
+                            except Exception:
+                                pass
+                        if _stub_tb in proj.tb_files:
+                            proj.tb_files.remove(_stub_tb)
+                            changed = True
+                    if not args.get("sdc"):
+                        _stub_sdc = os.path.join(proj.constr_dir, f"{proj.top_module}.sdc")
+                        if os.path.isfile(_stub_sdc):
+                            try:
+                                os.remove(_stub_sdc)
+                            except Exception:
+                                pass
+                        if _stub_sdc in proj.sdc_files:
+                            proj.sdc_files.remove(_stub_sdc)
+                            changed = True
+                    if changed:
+                        proj.save()
+                with self._lock:
+                    self._bind_project(proj.root_dir)
+                self._sync_ide_project(proj.root_dir, proj.pdk)
+                return self._envelope("project_create", t0, {"project": proj.to_dict()})
+            finally:
+                if _cur_root and _cur_lock:
+                    self.jobs.release_project_lock(_cur_root, _cur_lock)
         if action == "load":
             import uuid as _uuid
             if self._project is not None:
@@ -1930,9 +1982,15 @@ class SilisMCPContext:
         elif act == "sync":
             res = self._t_pdk_sync({})
         elif act == "install":
-            res = self._t_pdk_install({"pdk_name": args["pdk_name"], "set_default": bool(args.get("set_default", False))})
+            pdk_arg = args.get("pdk_name") or args.get("pdk")
+            if not pdk_arg:
+                raise ValueError("pdk(action='install') requires 'pdk_name'.")
+            res = self._t_pdk_install({"pdk_name": pdk_arg, "set_default": bool(args.get("set_default", False))})
         elif act == "verify":
-            res = self._t_pdk_verify({"pdk_name": args["pdk_name"], "shallow": bool(args.get("shallow", False))})
+            pdk_arg = args.get("pdk_name") or args.get("pdk")
+            if not pdk_arg:
+                raise ValueError("pdk(action='verify') requires 'pdk_name'.")
+            res = self._t_pdk_verify({"pdk_name": pdk_arg, "shallow": bool(args.get("shallow", False))})
         else:
             raise ValueError(f"Unsupported pdk action '{act}'.")
         return self._canonical_envelope("pdk", act, t0, data=res)
@@ -2058,7 +2116,25 @@ class SilisMCPContext:
         import uuid as _uuid
         if act in ("declare", "write_tcl", "emit_tcl"):
             _lock_owner = f"sync_fps_{_uuid.uuid4().hex[:8]}"
-            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"fps_{act}")
+            try:
+                self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"fps_{act}")
+            except RuntimeError as exc:
+                import re as _re
+                m_jid = _re.search(r"job_id=([^)\s]+)", str(exc))
+                active_jid = m_jid.group(1) if m_jid else None
+                return self._canonical_envelope(
+                    "fps",
+                    act,
+                    t0,
+                    data={"active_job_id": active_jid} if active_jid else {},
+                    ok=False,
+                    error={
+                        "code": "PROJECT_LOCKED",
+                        "message": str(exc),
+                        "active_job_id": active_jid,
+                        "hint": f"Wait for active job via flow(action='wait', job_id='{active_jid or '<job_id>'}') before mutating fps.",
+                    },
+                )
             try:
                 res = handle_fps(self, proj, pipe, args)
             finally:
@@ -2125,7 +2201,7 @@ class SilisMCPContext:
         act = args["action"]
         if act == "qor":
             res = self._t_inspect_qor({
-                "kind": args["kind"],
+                "kind": args.get("kind") or "signoff_summary",
                 "top_n": args.get("top_n", 10),
                 "threshold": args.get("threshold"),
                 "net": args.get("net"),
@@ -2194,7 +2270,7 @@ class SilisMCPContext:
             # --- 10 Canonical Tools (exposed in tools/list) ---
             "pdk": ("Manage Silicon PDKs via SSA: list, sync, install, or verify PDK installations.", _obj({
                 "action": {"type": "string", "enum": ["list", "sync", "install", "verify"]},
-                "pdk_name": {"type": "string"}, "remote": {"type": "boolean"},
+                "pdk_name": {"type": "string"}, "pdk": {"type": "string"}, "remote": {"type": "boolean"},
                 "set_default": {"type": "boolean"}, "shallow": {"type": "boolean"},
             }, ["action"]), self._c_pdk),
             "project": ("Manage Silis ASIC projects and DB checkpoints (list, create, open, register, checkpoint_save, checkpoint_restore, checkpoint_list).", _obj({
@@ -2202,6 +2278,7 @@ class SilisMCPContext:
                 "name": {"type": "string"}, "path": {"type": "string"},
                 "top": {"type": "string"}, "top_module": {"type": "string"},
                 "pdk": {"type": "string"}, "loc": {"type": "string"}, "location": {"type": "string"},
+                "scaffold_template": {"type": "boolean"},
                 "rtl": {"type": "array", "items": {"type": "string"}},
                 "tb": {"type": "array", "items": {"type": "string"}},
                 "sdc": {"type": "array", "items": {"type": "string"}},
@@ -2289,7 +2366,11 @@ class SilisMCPContext:
                 "context_signals": {"type": "array", "items": {"type": "string"}},
                 "context_cycles": {"type": "integer"},
                 "max_rows": {"type": "integer"}, "changes_only": {"type": "boolean"},
-                "checks": {"type": "array", "items": {"type": "object"}},
+                "checks": {
+                    "type": "array",
+                    "description": "Assertions for wave_assert: each item has 'signal', 'expect' (or alias 'value'), and 'at_time' or 'after_edge'.",
+                    "items": {"type": "object"},
+                },
             }, ["action"]), self._c_rtl_verify),
             "fps": (
                 "Declarative Floorplan Synthesis (FullFlowConfig + silis_fp.tcl): declare full/tab spec, inspect config, emit_tcl, "

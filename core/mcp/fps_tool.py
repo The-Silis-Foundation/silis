@@ -138,7 +138,24 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
         if kind == "density":
             return ctx._t_enquire_density(args)
         if kind == "core_budget":
-            return ctx._t_enquire_core_budget(args)
+            res = ctx._t_enquire_core_budget(args)
+            from core.sdk.flow_schema import PDNSpec
+            pdn_def = PDNSpec().resolve_defaults(pdk)
+            max_pitch = max([float(getattr(s, "pitch", 0.0) or 0.0) for s in (pdn_def.stripes or [])] or [30.0])
+            max_width = max([float(getattr(s, "width", 0.0) or 0.0) for s in (pdn_def.stripes or [])] or [1.6])
+            ring_off = (
+                float(getattr(pdn_def.ring, "core_offset", 0.0) or 2.0)
+                + float(getattr(pdn_def.ring, "width", 0.0) or 1.6)
+                + float(getattr(pdn_def.ring, "spacing", 0.0) or 1.6)
+            )
+            min_pdn_safe = round(max(60.0, max_pitch + 2.0 * max_width + 2.0 * ring_off), 2)
+            budget_d = res.get("budget") if isinstance(res.get("budget"), dict) else res
+            req_core_w = float(budget_d.get("recommended_core_w", 0.0) or 0.0)
+            req_core_h = float(budget_d.get("recommended_core_h", 0.0) or 0.0)
+            safe_side = round(max(min_pdn_safe, req_core_w, req_core_h) + 50.0, 2)
+            budget_d["min_pdn_safe_core_um"] = min_pdn_safe
+            budget_d["recommended_die_area"] = [0.0, 0.0, safe_side, safe_side]
+            return res
         if kind == "domain_util":
             return ctx._t_enquire_power_domain(args)
         if kind == "fence_region":
