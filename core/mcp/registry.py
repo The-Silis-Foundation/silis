@@ -26,10 +26,12 @@ from .jobs import MCPJobManager, decode_eda_error
 if QObject is not object and pyqtSignal is not None:
     class _GuiDispatcher(QObject):
         _invoke_sig = pyqtSignal(object, object, object)
+        _post_sig = pyqtSignal(object)
 
         def __init__(self, parent: Optional[QObject] = None):
             super().__init__(parent)
             self._invoke_sig.connect(self._on_invoke, Qt.ConnectionType.QueuedConnection)
+            self._post_sig.connect(self._on_post, Qt.ConnectionType.QueuedConnection)
 
         def _on_invoke(self, fn: Any, done_ev: Any, out_box: Any) -> None:
             try:
@@ -38,6 +40,22 @@ if QObject is not object and pyqtSignal is not None:
                 out_box["error"] = exc
             finally:
                 done_ev.set()
+
+        def _on_post(self, fn: Any) -> None:
+            try:
+                fn()
+            except Exception:
+                pass
+
+        def post(self, fn: Callable[[], Any]) -> None:
+            app = QApplication.instance() if QApplication else None
+            if app is None or (QThread and QThread.currentThread() == app.thread()):
+                try:
+                    fn()
+                except Exception:
+                    pass
+                return
+            self._post_sig.emit(fn)
 
         def call(self, fn: Callable[[], Any], timeout: float = 15.0) -> Any:
             app = QApplication.instance() if QApplication else None
@@ -58,6 +76,12 @@ else:
         def __init__(self, parent: Any = None):
             pass
 
+        def post(self, fn: Callable[[], Any]) -> None:
+            try:
+                fn()
+            except Exception:
+                pass
+
         def call(self, fn: Callable[[], Any], timeout: float = 15.0) -> Any:
             return fn()
 
@@ -68,6 +92,81 @@ def _text_content(payload: Any, is_error: bool = False) -> Dict[str, Any]:
     if is_error:
         out["isError"] = True
     return out
+
+
+_SENSITIVE_READ_PREFIXES = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    os.path.realpath(os.path.expanduser("~/.ssh")),
+    os.path.realpath(os.path.expanduser("~/.aws")),
+    os.path.realpath(os.path.expanduser("~/.gnupg")),
+)
+
+
+def _check_read_path_safe(raw_path: str) -> str:
+    real = os.path.realpath(os.path.expanduser(str(raw_path)))
+    for prefix in _SENSITIVE_READ_PREFIXES:
+        try:
+            if os.path.commonpath([prefix, real]) == prefix:
+                raise ValueError(f"Path jail violation: reading '{raw_path}' inside restricted path '{prefix}' is forbidden.")
+        except ValueError as exc:
+            if "Path jail violation" in str(exc):
+                raise
+    return real
+
+
+def _harvest_stage_log(proj: Any, step_name: str, tail_n: int = 40) -> Tuple[Optional[str], List[str]]:
+    if proj is None or not getattr(proj, "reports_dir", None):
+        return None, []
+    rdir = proj.reports_dir
+    s = (step_name or "").lower().strip()
+    cand_map = {
+        "synth": ["synthesis.log"],
+        "synthesis": ["synthesis.log"],
+        "fps": ["floorplan.log"],
+        "floorplan": ["floorplan.log"],
+        "fp": ["floorplan.log"],
+        "place": ["place.log"],
+        "cts": ["cts.log"],
+        "clock": ["cts.log"],
+        "route": ["route.log"],
+        "routing": ["route.log"],
+        "fill": ["fill.rpt", "fill.log"],
+        "decap": ["fill.rpt", "fill.log"],
+        "density": ["fill.rpt", "fill.log"],
+        "gds": ["gds.log", "drc.rpt"],
+        "drc": ["drc.rpt"],
+        "lvs": ["lvs.rpt"],
+        "sta": ["timing.rpt"],
+        "pat": ["timing.rpt"],
+        "antenna": ["antenna.rpt"],
+    }
+    for fname in cand_map.get(s, [f"{s}.log", f"{s}.rpt"]):
+        p = os.path.join(rdir, fname)
+        if os.path.isfile(p) and os.path.getsize(p) > 0:
+            try:
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    lines = [ln.rstrip() for ln in f if ln.strip()]
+                return p, lines[-tail_n:]
+            except Exception:
+                return p, []
+    return None, []
+
+
+def _jail_write_path(proj_root: str, raw_filename: str, subdir: str = "") -> str:
+    if not raw_filename or os.path.isabs(raw_filename):
+        raise ValueError(f"Path jail violation: filename '{raw_filename}' must be a relative path inside project_dir.")
+    norm_rel = os.path.normpath(str(raw_filename))
+    if norm_rel == ".." or norm_rel.startswith(".." + os.sep) or os.sep + ".." + os.sep in norm_rel:
+        raise ValueError(f"Path jail violation: '{raw_filename}' escapes project_dir.")
+    root_real = os.path.realpath(proj_root)
+    base_dir = os.path.realpath(os.path.join(root_real, subdir)) if subdir else root_real
+    dest = os.path.realpath(os.path.join(base_dir, norm_rel))
+    if os.path.commonpath([base_dir, dest]) != base_dir or dest == base_dir:
+        raise ValueError(f"Path jail violation: '{dest}' escapes '{base_dir}'.")
+    return dest
 
 
 class SilisMCPContext:
@@ -86,6 +185,7 @@ class SilisMCPContext:
         self._project = None
         self._pipeline = None
         self._bind_error: Optional[str] = None
+        self._last_gui_sync_timeout: bool = False
 
         self.jobs = MCPJobManager(progress_cb=self._on_job_progress)
 
@@ -120,8 +220,16 @@ class SilisMCPContext:
     def _run_gui(self, fn: Callable[[], Any], wait: bool = True) -> Any:
         if self.ide is None:
             return None
+        if not wait:
+            self._dispatcher.post(fn)
+            return None
         try:
-            return self._dispatcher.call(fn, timeout=15.0 if wait else 2.0)
+            res = self._dispatcher.call(fn, timeout=15.0)
+            self._last_gui_sync_timeout = False
+            return res
+        except TimeoutError:
+            self._last_gui_sync_timeout = True
+            return None
         except Exception:
             return None
 
@@ -138,41 +246,53 @@ class SilisMCPContext:
         fn: Callable[[Callable[[float, str], None], threading.Event], Dict[str, Any]],
         wait_seconds: float = 15.0,
     ) -> Dict[str, Any]:
+        with self._lock:
+            proj_dir = getattr(self._project, "root_dir", None) if self._project is not None else None
         app = QApplication.instance() if QApplication else None
         if app is not None and QThread is not None and QThread.currentThread() == app.thread():
-            cancel_ev = threading.Event()
-            t_start = time.time()
-            res = fn(lambda _pct, _msg: None, cancel_ev)
-            return {
-                "job_id": f"sync_{name}",
-                "name": name,
-                "status": "DONE",
-                "progress_pct": 100.0,
-                "message": "Completed",
-                "duration_s": round(time.time() - t_start, 3),
-                "result": res,
-                "error": None,
-                "error_decoded": None,
-                "log_tail": [],
-            }
-        proj_dir = getattr(self._project, "root_dir", None) if self._project is not None else None
+            import uuid as _uuid
+            sync_owner = f"sync_{name}_{_uuid.uuid4().hex[:8]}"
+            self.jobs.acquire_project_lock(proj_dir, sync_owner, name)
+            try:
+                cancel_ev = threading.Event()
+                t_start = time.time()
+                res = fn(lambda _pct, _msg, **_kw: None, cancel_ev)
+                return {
+                    "job_id": sync_owner,
+                    "name": name,
+                    "status": "DONE",
+                    "progress_pct": 100.0,
+                    "message": "Completed",
+                    "duration_s": round(time.time() - t_start, 3),
+                    "result": res,
+                    "error": None,
+                    "error_decoded": None,
+                    "log_tail": [],
+                }
+            finally:
+                self.jobs.release_project_lock(proj_dir, sync_owner)
         return self.jobs.submit(name, fn, wait_seconds=wait_seconds, project_dir=proj_dir)
 
     def _bind_project(self, path_or_name: str):
         from core.sdk.project import Project
         from core.sdk.pipeline import Pipeline
         proj = Project.load(path_or_name)
-        prev_pipe = self._pipeline
+        with self._lock:
+            prev_pipe = self._pipeline
+
         def _init_on_main():
+            new_pipe = Pipeline(proj, headless=True)
             if prev_pipe is not None:
                 try:
                     prev_pipe.close()
                 except Exception:
                     pass
-            return Pipeline(proj, headless=True)
+            return new_pipe
+
         pipe = self._dispatcher.call(_init_on_main, timeout=20.0)
-        self._project = proj
-        self._pipeline = pipe
+        with self._lock:
+            self._project = proj
+            self._pipeline = pipe
         return proj, pipe
 
     def _require_project(self):
@@ -227,10 +347,12 @@ class SilisMCPContext:
         with self._lock:
             self._design_rev += 1
             rev = self._design_rev
+            proj = self._project
+            pipe = self._pipeline
         qor: Dict[str, Any] = {}
-        if self._project is not None:
+        if proj is not None and pipe is not None:
             try:
-                gate = self._pipeline.inspect_signoff_gate()
+                gate = pipe.inspect_signoff_gate()
                 raw_gates = gate.get("gates", {})
                 all_gates = ["DRC", "LVS", "ANTENNA", "STA", "DFT", "GLS"]
                 completed = [g for g in all_gates if raw_gates.get(g, {}).get("status", "NOT_RUN") != "NOT_RUN"]
@@ -255,12 +377,13 @@ class SilisMCPContext:
             except Exception as exc:
                 qor["qor_error"] = f"{type(exc).__name__}: {exc}"
             try:
-                fp = self._project.get_floorplan()
+                fp = proj.get_floorplan()
                 if fp and fp.die_width > 0:
                     qor["die_wh"] = [fp.die_width, fp.die_height]
                     qor["macro_count"] = len(fp.get_macros())
             except Exception as exc:
                 qor.setdefault("qor_error", f"{type(exc).__name__}: {exc}")
+        gui_timeout = self._last_gui_sync_timeout and gui_view is None
         env: Dict[str, Any] = {
             "ok": True,
             "design_rev": rev,
@@ -269,6 +392,8 @@ class SilisMCPContext:
             "gui_view": gui_view or (getattr(self.ide, "_agent_view_state", None) if self.ide else None),
             "qor": qor,
         }
+        if gui_timeout:
+            env["gui_sync_timeout"] = True
         if extra:
             env.update(extra)
         return env
@@ -297,7 +422,7 @@ class SilisMCPContext:
             res = handler(args)
             if isinstance(res, dict) and "__mcp_content__" in res:
                 return {"content": res["__mcp_content__"]}
-            if isinstance(res, dict) and str(res.get("status", "")).upper() == "FAILED":
+            if isinstance(res, dict) and (res.get("ok") is False or str(res.get("status", "")).upper() == "FAILED"):
                 res.setdefault("ok", False)
                 return _text_content(res, is_error=True)
             return _text_content(res)
@@ -515,17 +640,19 @@ class SilisMCPContext:
                 written: List[str] = []
                 if content is not None and filename:
                     subdir = {"rtl": "rtl", "tb": "tb", "sdc": "constr", "upf": "power", "io_config": "io"}.get(kind, "rtl")
-                    dest_dir = os.path.realpath(os.path.join(proj.root_dir, subdir))
-                    os.makedirs(dest_dir, exist_ok=True)
-                    dest = os.path.realpath(os.path.join(dest_dir, os.path.basename(filename)))
-                    if os.path.commonpath([os.path.realpath(proj.root_dir), dest]) != os.path.realpath(proj.root_dir):
-                        raise ValueError(f"Path jail violation: '{dest}' escapes project_dir.")
+                    dest = _jail_write_path(proj.root_dir, filename, subdir=subdir)
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
                     tmp = dest + ".tmp"
                     with open(tmp, "w", encoding="utf-8") as f:
                         f.write(content)
                     os.replace(tmp, dest)
                     paths = list(paths) + [dest]
                     written.append(dest)
+                if paths:
+                    paths = [_check_read_path_safe(p) for p in paths]
+                for extra_key in ("lef", "lib", "gds"):
+                    if args.get(extra_key):
+                        _check_read_path_safe(args[extra_key])
                 if kind == "rtl" and paths:
                     proj.add_rtl(*paths)
                 elif kind == "tb" and paths:
@@ -590,7 +717,7 @@ class SilisMCPContext:
         _lock_owner = f"sync_sdc_{_uuid.uuid4().hex[:8]}"
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "sdc_configure")
         try:
-            out_path = os.path.join(proj.constr_dir, args.get("filename") or f"{proj.top_module}.sdc")
+            out_path = _jail_write_path(proj.root_dir, args.get("filename") or f"{proj.top_module}.sdc", subdir="constr")
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             sdc.write(out_path)
             proj.add_sdc(out_path)
@@ -624,7 +751,7 @@ class SilisMCPContext:
                 lambda: pipe.simulate(
                     trace_format=args.get("trace_format", "vcd"),
                     coverage=bool(args.get("coverage", True)),
-                    timeout_sec=float(args.get("timeout_sec", 60.0)),
+                    timeout_sec=max(5.0, min(600.0, float(args.get("timeout_sec", 60.0)))),
                 )
             )
             vcds = proj.get_vcd_files()
@@ -645,14 +772,19 @@ class SilisMCPContext:
 
         def _run(prog, cancel):
             prog(15.0, f"Synthesizing '{proj.top_module}' via Yosys")
-            rpt = self._run_qt_backend(
-                lambda: pipe.synth(
-                    corner=args.get("corner", "tt"),
-                    mcmm=args.get("mcmm"),
-                    dft=bool(args.get("dft", False)),
-                    flatten=bool(args.get("flatten", False)),
+            try:
+                rpt = self._run_qt_backend(
+                    lambda: pipe.synth(
+                        corner=args.get("corner", "tt"),
+                        mcmm=args.get("mcmm"),
+                        dft=bool(args.get("dft", False)),
+                        flatten=bool(args.get("flatten", False)),
+                    )
                 )
-            )
+            finally:
+                lp, tail = _harvest_stage_log(proj, "synth")
+                if lp or tail:
+                    prog(95.0, "Synthesis log captured", log_path=lp, raw_lines=tail)
             gv = self._route_gui(0, "log")
             return self._envelope("rtl_synth", t0, {"synthesis": {"is_clean": rpt.is_clean, "summary": rpt.summary()}}, gui_view=gv)
 
@@ -661,7 +793,8 @@ class SilisMCPContext:
     def _t_frontend_view(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
         target = args.get("target", "editor")
-        gv = self._route_gui(0, target, artifact_path=args.get("file_path"))
+        fpath = _check_read_path_safe(args["file_path"]) if args.get("file_path") else None
+        gv = self._route_gui(0, target, artifact_path=fpath)
         return self._envelope("frontend_view", t0, gui_view=gv)
 
     def _t_enquire_density(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -783,6 +916,17 @@ class SilisMCPContext:
 
         fp.verify_legal_placement()
         fp.save_session()
+        _fp_kw: Dict[str, Any] = {}
+        if args.get("site") is not None:
+            _fp_kw["site"] = str(args["site"])
+        if args.get("macro_halo") is not None:
+            _mh = float(args["macro_halo"])
+            _fp_kw["macro_halo"] = (_mh, _mh)
+        if args.get("macro_channel") is not None:
+            _mc = float(args["macro_channel"])
+            _fp_kw["macro_channel"] = (_mc, _mc)
+        if args.get("auto_macro_placer") is not None:
+            _fp_kw["auto_macro_placer"] = "auto" if bool(args["auto_macro_placer"]) else None
         pipe.spec_floorplan(
             die_area=[0.0, 0.0, fp.die_width, fp.die_height],
             core_margin=(fp.margins.left, fp.margins.right, fp.margins.bottom, fp.margins.top),
@@ -808,7 +952,10 @@ class SilisMCPContext:
             ],
             blockages=list(getattr(fp, "blockages", [])),
             power_domains=proj.get_power_domains() if hasattr(proj, "get_power_domains") else None,
+            **_fp_kw,
         )
+        if args.get("routing_blockages") is not None:
+            pipe._spec_fps.setdefault("floorplan", {})["routing_blockages"] = list(args["routing_blockages"])
         preview_def = os.path.join(proj.results_dir, ".fps_preview.def")
         fp.export_def(preview_def)
 
@@ -836,6 +983,19 @@ class SilisMCPContext:
             try:
                 if pipe._normalize_iopins_mode(mode) == "chip":
                     SSAForge.require_capability("padring", _pdk_n)
+                _io_kw: Dict[str, Any] = {}
+                if args.get("pin_target") is not None:
+                    _io_kw["pin_target"] = str(args["pin_target"])
+                if args.get("hor_layers") is not None:
+                    _io_kw["hor_layers"] = str(args["hor_layers"])
+                if args.get("ver_layers") is not None:
+                    _io_kw["ver_layers"] = str(args["ver_layers"])
+                if args.get("corner_avoidance") is not None:
+                    _io_kw["corner_avoidance"] = float(args["corner_avoidance"])
+                if args.get("min_distance") is not None:
+                    _io_kw["min_distance"] = float(args["min_distance"])
+                if args.get("pin_order_file") is not None:
+                    _io_kw["pin_order_file"] = _check_read_path_safe(args["pin_order_file"])
                 pipe.spec_iopins(
                     mode=mode,
                     pad_strategy=args.get("pad_strategy", "single"),
@@ -844,7 +1004,10 @@ class SilisMCPContext:
                     supply_pairs_per_edge=args.get("supply_pairs_per_edge"),
                     edge_assignments=args.get("edge_assignments"),
                     pin_constraints=args.get("pin_constraints"),
+                    **_io_kw,
                 )
+                if args.get("explicit_pin_coords") is not None:
+                    pipe._spec_fps.setdefault("iopins", {})["explicit_pin_coords"] = dict(args["explicit_pin_coords"])
             except PDKCapabilityError as e:
                 return {"ok": False, "tool": "io_configure", "error_code": "PDK_CAPABILITY_UNSUPPORTED", "pdk": _pdk_n, "capability": "padring", "error": str(e)}
             except PDKConfigError as e:
@@ -1023,11 +1186,21 @@ class SilisMCPContext:
             dom_taps = dict(prev_taps.get("domain_tapcells") or {})
             if args.get("domain_tapcells"):
                 dom_taps.update({str(k): str(v) for k, v in dict(args["domain_tapcells"]).items()})
-            if args.get("tap_distance") is not None or args.get("tapcell_master") is not None or args.get("domain_tapcells") is not None:
+            if (
+                args.get("tap_distance") is not None
+                or args.get("tapcell_master") is not None
+                or args.get("domain_tapcells") is not None
+                or args.get("endcap_cpp") is not None
+                or args.get("endcap_master") is not None
+            ):
                 _td = _opt_f("tap_distance") if args.get("tap_distance") is not None else prev_taps.get("distance")
+                _ec_cpp = int(args["endcap_cpp"]) if args.get("endcap_cpp") is not None else prev_taps.get("endcap_cpp")
+                _ec_master = args.get("endcap_master") if args.get("endcap_master") is not None else prev_taps.get("endcap_master")
                 pipe.spec_tapcells(
                     distance=_td,
                     tapcell_master=args.get("tapcell_master") if args.get("tapcell_master") is not None else prev_taps.get("tapcell_master"),
+                    endcap_cpp=_ec_cpp,
+                    endcap_master=_ec_master,
                     domain_tapcells=dom_taps,
                 )
             return self._envelope("pdn_configure", t0, {
@@ -1107,43 +1280,48 @@ class SilisMCPContext:
                     break
                 prog((idx / n) * 100.0, f"Running step '{step}'")
                 s_opts = dict(step_options.get(step, {}) or step_options.get(step.lower(), {}) or {})
-                if step.lower() == "export_macro":
-                    pkg = pipe.export_macro(macro_name=args.get("macro_name") or proj.top_module)
-                    extra["export_macro"] = pkg
-                elif step.lower() == "compile_openram":
-                    pkg = pipe.compile_openram(
-                        word_size=int(args.get("word_size", 32)),
-                        num_words=int(args.get("num_words", 128)),
-                        write_size=int(args.get("write_size", 8)),
-                        num_rw_ports=int(args.get("num_rw_ports", 1)),
-                        num_r_ports=int(args.get("num_r_ports", 0)),
-                        num_w_ports=int(args.get("num_w_ports", 0)),
-                        macro_name=args.get("macro_name"),
-                    )
-                    extra["openram"] = pkg
-                elif step.lower() == "fps":
-                    self._run_qt_backend(lambda: pipe.run_fps())
-                elif step.lower() in ("sta", "pat"):
-                    self._run_qt_backend(lambda: pipe.signoff("pat"))
-                elif step.lower() in ("drc", "antenna"):
-                    self._run_qt_backend(lambda s=step.lower(): pipe.signoff(s))
-                elif step.lower() == "dft":
-                    self._run_qt_backend(lambda kw=s_opts: pipe.dft(**kw))
-                elif step.lower() == "lvs":
-                    self._run_qt_backend(lambda: pipe.lvs())
-                elif step.lower() == "gls":
-                    self._run_qt_backend(lambda: pipe.gls())
-                elif step.lower() == "tapeout":
-                    self._run_qt_backend(lambda: pipe.tapeout())
-                elif step.lower() == "signoff_all":
-                    for s_gate in ("pat", "drc", "antenna"):
-                        self._run_qt_backend(lambda sg=s_gate: pipe.signoff(sg))
-                    self._run_qt_backend(lambda: pipe.dft())
-                    self._run_qt_backend(lambda: pipe.lvs())
-                    self._run_qt_backend(lambda: pipe.gls())
-                    self._run_qt_backend(lambda: pipe.tapeout())
-                else:
-                    self._run_qt_backend(lambda s=step: pipe.run_step(s))
+                try:
+                    if step.lower() == "export_macro":
+                        pkg = pipe.export_macro(macro_name=args.get("macro_name") or proj.top_module)
+                        extra["export_macro"] = pkg
+                    elif step.lower() == "compile_openram":
+                        pkg = pipe.compile_openram(
+                            word_size=int(args.get("word_size", 32)),
+                            num_words=int(args.get("num_words", 128)),
+                            write_size=int(args.get("write_size", 8)),
+                            num_rw_ports=int(args.get("num_rw_ports", 1)),
+                            num_r_ports=int(args.get("num_r_ports", 0)),
+                            num_w_ports=int(args.get("num_w_ports", 0)),
+                            macro_name=args.get("macro_name"),
+                        )
+                        extra["openram"] = pkg
+                    elif step.lower() == "fps":
+                        self._run_qt_backend(lambda: pipe.run_fps())
+                    elif step.lower() in ("sta", "pat"):
+                        self._run_qt_backend(lambda: pipe.signoff("pat"))
+                    elif step.lower() in ("drc", "antenna"):
+                        self._run_qt_backend(lambda s=step.lower(): pipe.signoff(s))
+                    elif step.lower() == "dft":
+                        self._run_qt_backend(lambda kw=s_opts: pipe.dft(**kw))
+                    elif step.lower() == "lvs":
+                        self._run_qt_backend(lambda: pipe.lvs())
+                    elif step.lower() == "gls":
+                        self._run_qt_backend(lambda: pipe.gls())
+                    elif step.lower() == "tapeout":
+                        self._run_qt_backend(lambda: pipe.tapeout())
+                    elif step.lower() == "signoff_all":
+                        for s_gate in ("pat", "drc", "antenna"):
+                            self._run_qt_backend(lambda sg=s_gate: pipe.signoff(sg))
+                        self._run_qt_backend(lambda: pipe.dft())
+                        self._run_qt_backend(lambda: pipe.lvs())
+                        self._run_qt_backend(lambda: pipe.gls())
+                        self._run_qt_backend(lambda: pipe.tapeout())
+                    else:
+                        self._run_qt_backend(lambda s=step: pipe.run_step(s))
+                finally:
+                    lp, tail = _harvest_stage_log(proj, step)
+                    if lp or tail:
+                        prog(((idx + 1) / n) * 100.0, f"Finished step '{step}'", log_path=lp, raw_lines=tail)
                 gv = _route_for_step(step)
             if self.ide is not None:
                 self._run_gui(lambda: setattr(self.ide, "_mcp_job_active", False), wait=False)
@@ -1161,9 +1339,12 @@ class SilisMCPContext:
     def _t_job_control(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action = args.get("action", "status")
         qor_gates: Dict[str, Any] = {}
-        if self._project is not None:
+        with self._lock:
+            proj = self._project
+            pipe = self._pipeline
+        if proj is not None and pipe is not None:
             try:
-                gate = self._pipeline.inspect_signoff_gate()
+                gate = pipe.inspect_signoff_gate()
                 raw_gates = gate.get("gates", {})
                 all_gates = ["DRC", "LVS", "ANTENNA", "STA", "DFT", "GLS"]
                 completed = [g for g in all_gates if raw_gates.get(g, {}).get("status", "NOT_RUN") != "NOT_RUN"]
@@ -1368,7 +1549,7 @@ class SilisMCPContext:
         else:
             raise RuntimeError("No floorplan die or DEF geometry available for headless snapshot.")
 
-        max_w = max(256, int(args.get("max_width", 1280)))
+        max_w = max(256, min(4096, int(args.get("max_width", 1280))))
         dx = max(1e-3, die[2] - die[0])
         dy = max(1e-3, die[3] - die[1])
         h_px = max(256, min(max_w, int(round(max_w * (dy / dx)))))
@@ -1434,7 +1615,7 @@ class SilisMCPContext:
                     heatmap=args.get("heatmap"),
                     zoom_box=args.get("zoom_box"),
                     overlays=args.get("overlays"),
-                    max_width=int(args.get("max_width", 1280)),
+                    max_width=max(256, min(4096, int(args.get("max_width", 1280)))),
                 )
             )
         if not snap or "data_b64" not in snap or "mime_type" not in snap:
@@ -1462,7 +1643,7 @@ class SilisMCPContext:
         if world is None:
             tab_l = tab.lower()
             world = 0 if tab_l in ("editor", "log", "logs", "terminal", "waveform", "waves", "schematic", "schem") else 1
-        art = args.get("artifact_path")
+        art = _check_read_path_safe(args["artifact_path"]) if args.get("artifact_path") else None
         if not art and proj and int(world) == 1:
             art = proj.get_gds() if (tab.lower() in ("gds3d", "3d", "gds")) else proj.get_def()
         gv = self._route_gui(
@@ -1482,12 +1663,37 @@ class SilisMCPContext:
                 s["required"] = req
             return s
 
-        return {
+        _pins_schema = {
+            "oneOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ],
+            "description": "Port name or list of port names",
+        }
+        _box_or_num_schema = {
+            "oneOf": [
+                {"type": "number"},
+                {"type": "array", "items": {"type": "number"}},
+                {"type": "object"},
+            ]
+        }
+        _flow_step_enum = [
+            "synthesis", "synth", "init", "floorplan", "fp", "fps", "tapcells",
+            "pdn", "iopins", "io_pins", "pins", "place", "cts", "clock",
+            "route", "routing", "gds", "stream", "fill", "decap", "density",
+            "signoff", "pat", "sta", "drc", "antenna", "dft", "atpg", "scan",
+            "lvs", "gls", "sdf", "tapeout", "manifest",
+            "signoff_all", "compile_openram", "export_macro",
+        ]
+
+        tools = {
             "project_manage": ("List, load, create, register, or summarize Silis ASIC projects and sync IDE.", _obj({
                 "action": {"type": "string", "enum": ["list", "load", "create", "register", "summary"]},
-                "name": {"type": "string"}, "path": {"type": "string"}, "top": {"type": "string"},
-                "pdk": {"type": "string"}, "loc": {"type": "string"},
+                "name": {"type": "string"}, "path": {"type": "string"},
+                "top": {"type": "string"}, "top_module": {"type": "string"},
+                "pdk": {"type": "string"}, "loc": {"type": "string"}, "location": {"type": "string"},
                 "rtl": {"type": "array", "items": {"type": "string"}},
+                "tb": {"type": "array", "items": {"type": "string"}},
                 "sdc": {"type": "array", "items": {"type": "string"}},
                 "macros": {"type": "array", "items": {"type": "string"}},
             }, ["action"]), self._t_project_manage),
@@ -1497,19 +1703,20 @@ class SilisMCPContext:
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "filename": {"type": "string"}, "content": {"type": "string"}, "macro_name": {"type": "string"},
                 "lef": {"type": "string"}, "lib": {"type": "string"}, "gds": {"type": "string"},
-            }), self._t_sources_manage),
+            }, ["action"]), self._t_sources_manage),
             "sdc_configure": ("Synthesize and validate IEEE 1497 SDC constraints against the netlist.", _obj({
                 "design_name": {"type": "string"}, "filename": {"type": "string"},
                 "clocks": {"type": "array", "items": _obj({"name": {"type": "string"}, "period": {"type": "number"}, "pin": {"type": "string"}, "waveform": {"type": "array", "items": {"type": "number"}}, "uncertainty": {"type": "number"}, "transition": {"type": "number"}}, ["name", "period"])},
-                "inputs": {"type": "array", "items": _obj({"delay": {"type": "number"}, "pins": {}, "clock": {"type": "string"}}, ["delay", "pins"])},
-                "outputs": {"type": "array", "items": _obj({"delay": {"type": "number"}, "pins": {}, "clock": {"type": "string"}}, ["delay", "pins"])},
+                "inputs": {"type": "array", "items": _obj({"delay": {"type": "number"}, "pins": _pins_schema, "clock": {"type": "string"}}, ["delay", "pins"])},
+                "outputs": {"type": "array", "items": _obj({"delay": {"type": "number"}, "pins": _pins_schema, "clock": {"type": "string"}}, ["delay", "pins"])},
                 "false_paths": {"type": "array", "items": {"type": "object"}},
                 "multicycle_paths": {"type": "array", "items": {"type": "object"}},
                 "validate_netlist": {"type": "boolean"},
             }), self._t_sdc_configure),
             "rtl_lint": ("Run Verilator lint and route GUI to frontend Log view.", _obj({}), self._t_rtl_lint),
             "rtl_simulate": ("Simulate RTL/TB to FST/VCD and load waveforms in SignalPeeker.", _obj({
-                "trace_format": {"type": "string"}, "coverage": {"type": "boolean"}, "timeout_sec": {"type": "number"},
+                "trace_format": {"type": "string"}, "coverage": {"type": "boolean"},
+                "timeout_sec": {"type": "number"}, "wait_seconds": {"type": "number"},
             }), self._t_rtl_simulate),
             "rtl_synth": ("Run Yosys synthesis silently (no modal) on RTL files already added via sources_manage(action='add', kind='rtl', ...), and update frontend Log/Schematic. Equivalent to flow_run(steps=['synth']).", _obj({
                 "corner": {"type": "string"}, "mcmm": {"type": "array", "items": {"type": "string"}},
@@ -1521,20 +1728,23 @@ class SilisMCPContext:
             }, ["target"]), self._t_frontend_view),
             "enquire_density": ("Enquire module utilization, required area, suggested box, and pad-limited die.", _obj({
                 "module_or_region": {"type": "string"}, "target_density": {"type": "number"},
-                "area": {}, "aspect_ratio": {"type": "number"}, "num_pads": {"type": "integer"},
+                "area": _box_or_num_schema, "aspect_ratio": {"type": "number"}, "num_pads": {"type": "integer"},
             }), self._t_enquire_density),
             "spatial_inspect": ("Inspect empty cavities, macro pin COG/dominant face, channel tracks, or macro affinity.", _obj({
                 "query": {"type": "string", "enum": ["empty_cavities", "macro_pins", "channel_metrics", "macro_affinity"]},
                 "min_w": {"type": "number"}, "min_h": {"type": "number"},
-                "inst_or_master": {"type": "string"}, "inst_a": {}, "inst_b": {}, "min_channel_gap": {"type": "number"},
+                "inst_or_master": {"type": "string"},
+                "inst_a": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}]},
+                "inst_b": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}]},
+                "min_channel_gap": {"type": "number"},
             }, ["query"]), self._t_spatial_inspect),
             "floorplan_patch": ("Stage die/margin/macro/region/blockage mutations into FloorplanSpec. Only generates a floorplan preview (.fps_preview.def) and does NOT run placement (call flow_run(steps=['fps', 'place']) to execute fps/place). (`action='inspect'` reads `_spec_fps`, `dry_run=True` checks collisions, `dry_run=False` saves session + preview DEF).", _obj({
                 "action": {"type": "string", "enum": ["patch", "inspect"]},
                 "dry_run": {"type": "boolean"}, "die_width": {"type": "number"}, "die_height": {"type": "number"},
-                "margins": {}, "site": {"type": "string"}, "macro_halo": {"type": "number"},
+                "margins": _box_or_num_schema, "site": {"type": "string"}, "macro_halo": {"type": "number"},
                 "macro_channel": {"type": "number"}, "auto_macro_placer": {"type": "boolean"},
-                "macros": {"type": "array", "items": _obj({"name": {"type": "string"}, "master": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "orient": {"type": "string"}, "halo": {}}, ["name", "x", "y"])},
-                "regions": {"type": "array", "items": _obj({"name": {"type": "string"}, "module": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}}, "halo": {}}, ["name", "box"])},
+                "macros": {"type": "array", "items": _obj({"name": {"type": "string"}, "master": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "orient": {"type": "string"}, "halo": _box_or_num_schema}, ["name", "x", "y"])},
+                "regions": {"type": "array", "items": _obj({"name": {"type": "string"}, "module": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}}, "halo": _box_or_num_schema}, ["name", "box"])},
                 "blockages": {"type": "array", "items": _obj({"box": {"type": "array", "items": {"type": "number"}}, "soft": {"type": "boolean"}, "max_density": {"type": "number"}, "name": {"type": "string"}, "layers": {"type": "array", "items": {"type": "string"}}}, ["box"])},
                 "routing_blockages": {"type": "array", "items": _obj({"box": {"type": "array", "items": {"type": "number"}}, "layers": {"type": "array", "items": {"type": "string"}}}, ["box", "layers"])},
                 "auto_place": {"type": "boolean"},
@@ -1546,7 +1756,6 @@ class SilisMCPContext:
                 "pin_target": {"type": "string"}, "hor_layers": {"type": "string"}, "ver_layers": {"type": "string"},
                 "corner_avoidance": {"type": "number"}, "min_distance": {"type": "number"}, "pin_order_file": {"type": "string"},
                 "explicit_pin_coords": {"type": "object"},
-                "execute": {"type": "boolean"}, "wait_seconds": {"type": "number"},
             }), self._t_io_configure),
             "power_intent": ("Configure IEEE 1801 UPF domains, isolation, level shifters, power switches, per-domain tapcells (aliases: tap1, tap2, sw1, ls_lh, ls_hl), and PST.", _obj({
                 "domains": {"type": "array", "items": _obj({
@@ -1575,10 +1784,9 @@ class SilisMCPContext:
                 "connect_pairs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
                 "enable_trunks": {"type": "boolean"}, "trunk_layer": {"type": "string"}, "trunk_width": {"type": "number"},
                 "domain_pdn": {"type": "object"}, "macro_pdn": {"type": "object"},
-                "tapcells": {"type": "boolean"}, "tap_distance": {"type": "number"},
+                "tap_distance": {"type": "number"},
                 "tapcell_master": {"type": "string"}, "domain_tapcells": {"type": "object"},
                 "endcap_cpp": {"type": "integer"}, "endcap_master": {"type": "string"},
-                "execute": {"type": "boolean"}, "wait_seconds": {"type": "number"},
             }), self._t_pdn_configure),
             "pdk_list": ("List locally installed PDKs or remote PDKs from silis-pdk-configs.", _obj({
                 "remote": {"type": "boolean"},
@@ -1593,7 +1801,8 @@ class SilisMCPContext:
                 "set_default": {"type": "boolean"},
             }, ["pdk_name"]), self._t_pdk_install),
             "flow_run": ("Execute PnR & signoff stages (`synth`, `fps`, `place`, `cts`, `route`, `fill`, `gds`, `sta`, `drc`, `antenna`, `dft`, `lvs`, `gls`, `tapeout`, `signoff_all`, `compile_openram`, `export_macro`).", _obj({
-                "steps": {"type": "array", "items": {"type": "string"}}, "wait_seconds": {"type": "number"},
+                "steps": {"type": "array", "items": {"type": "string", "enum": _flow_step_enum}},
+                "wait_seconds": {"type": "number"},
                 "step_options": {"type": "object"},
                 "macro_name": {"type": "string"}, "word_size": {"type": "integer"}, "num_words": {"type": "integer"},
                 "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"}, "num_r_ports": {"type": "integer"},
@@ -1616,7 +1825,8 @@ class SilisMCPContext:
                 "target_density": {"type": "number"},
             }), self._t_enquire_power_domain),
             "enquire_fence_or_region": ("Enquire floorplan fence/region utilization, site capacity, and suggested box.", _obj({
-                "name_or_box": {}, "modules": {"type": "array", "items": {"type": "string"}}, "target_density": {"type": "number"},
+                "name_or_box": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}]},
+                "modules": {"type": "array", "items": {"type": "string"}}, "target_density": {"type": "number"},
             }, ["name_or_box"]), self._t_enquire_fence_or_region),
             "inspect_hierarchy_and_netlist": ("Inspect netlist hierarchy, seq/comb counts, SRAM macros, and clock ports.", _obj({
                 "depth": {"type": "integer"}, "top_module": {"type": "string"},
@@ -1634,9 +1844,6 @@ class SilisMCPContext:
             "decode_eda_error": ("Decode OpenROAD/Yosys/KLayout error codes using eda_error_registry.json.", _obj({
                 "code_or_log_line": {"type": "string"},
             }, ["code_or_log_line"]), self._t_decode_eda_error),
-            "execute_sdk_python": ("Execute Python directly against live proj/fp/pipe/pnet SDK objects (assign `result`).", _obj({
-                "code": {"type": "string"}, "refresh_gui": {"type": "boolean"},
-            }, ["code"]), self._t_execute_sdk_python),
             "get_gui_snapshot": ("Capture live Qt6/OpenGL PNG snapshot with calibrated micron bbox and optional CAD overlays.", _obj({
                 "view": {"type": "string"}, "heatmap": {"type": "string"},
                 "zoom_box": {"type": "array", "items": {"type": "number"}},
@@ -1647,3 +1854,10 @@ class SilisMCPContext:
                 "heatmap": {"type": "string"}, "search_instance": {"type": "string"}, "layer_visibility": {"type": "object"},
             }), self._t_gui_focus),
         }
+        if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") == "1":
+            tools["execute_sdk_python"] = (
+                "Execute Python directly against live proj/fp/pipe/pnet SDK objects (assign `result`).",
+                _obj({"code": {"type": "string"}, "refresh_gui": {"type": "boolean"}}, ["code"]),
+                self._t_execute_sdk_python,
+            )
+        return tools

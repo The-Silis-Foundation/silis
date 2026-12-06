@@ -6,18 +6,25 @@ and optional stdio-to-HTTP bridge for legacy stdio MCP clients.
 
 import os
 import sys
+import hmac
 import json
 import time
 import uuid
 import queue
+import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 import threading
 
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-03-26", "2024-11-05")
+MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
+SESSION_IDLE_TTL_S = 7200.0
+MAX_SESSIONS = 256
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class _MCPSession:
@@ -26,6 +33,7 @@ class _MCPSession:
         self.events: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=256)
         self.initialized = False
         self.created_at = time.time()
+        self.last_seen = self.created_at
 
     def push_notification(self, method: str, params: Dict[str, Any]) -> None:
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -48,14 +56,26 @@ class _MCPSession:
 def _is_local_origin(value: Optional[str]) -> bool:
     if not value:
         return True
-    v = value.lower().strip()
-    return (
-        v.startswith("http://127.0.0.1")
-        or v.startswith("http://localhost")
-        or v.startswith("https://127.0.0.1")
-        or v.startswith("https://localhost")
-        or v.startswith("file://")
-    )
+    try:
+        parsed = urllib.parse.urlparse(value.strip())
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _LOCAL_HOSTS
+
+
+def _is_allowed_host(host_header: Optional[str], extra_hosts: Optional[Set[str]] = None) -> bool:
+    if not host_header:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(f"http://{host_header.strip()}")
+        host = (parsed.hostname or "").lower()
+    except Exception:
+        return False
+    allowed = _LOCAL_HOSTS if not extra_hosts else (_LOCAL_HOSTS | extra_hosts)
+    return host in allowed
 
 
 class SilisMCPServer:
@@ -79,6 +99,7 @@ class SilisMCPServer:
         self.server_version = server_version
         self._sessions: Dict[str, _MCPSession] = {}
         self._sess_lock = threading.RLock()
+        self._allowed_hosts: Set[str] = set()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -91,31 +112,59 @@ class SilisMCPServer:
         for s in sessions:
             s.push_notification(method, params)
 
-    def _get_or_create_session(self, sid: Optional[str]) -> _MCPSession:
+    def _evict_sessions_locked(self, now: Optional[float] = None) -> None:
+        now_t = now if now is not None else time.time()
+        expired = [k for k, s in self._sessions.items() if (now_t - s.last_seen) > SESSION_IDLE_TTL_S]
+        for k in expired:
+            sess = self._sessions.pop(k, None)
+            if sess:
+                sess.close()
+        if len(self._sessions) > MAX_SESSIONS:
+            by_age = sorted(self._sessions.items(), key=lambda kv: kv[1].last_seen)
+            for k, sess in by_age[: len(self._sessions) - MAX_SESSIONS]:
+                self._sessions.pop(k, None)
+                sess.close()
+
+    def _get_session(self, sid: Optional[str], allow_create: bool = True) -> Optional[_MCPSession]:
+        now_t = time.time()
         with self._sess_lock:
-            if sid and sid in self._sessions:
-                return self._sessions[sid]
-            new_id = sid or uuid.uuid4().hex
+            self._evict_sessions_locked(now_t)
+            if sid:
+                sess = self._sessions.get(sid)
+                if sess is not None:
+                    sess.last_seen = now_t
+                return sess
+            if not allow_create:
+                return None
+            new_id = uuid.uuid4().hex
             s = _MCPSession(new_id)
             self._sessions[new_id] = s
             return s
 
     def _dispatch_rpc(self, msg: Dict[str, Any], session: _MCPSession) -> Optional[Dict[str, Any]]:
+        has_id = "id" in msg
         rpc_id = msg.get("id")
         method = msg.get("method", "")
         params = msg.get("params") or {}
 
-        # JSON-RPC Notification (no id)
-        if rpc_id is None:
+        # JSON-RPC Notification (omitted id); explicit "id": null is a Request (Invalid Request)
+        if not has_id:
             if method == "notifications/initialized":
                 session.initialized = True
             return None
+        if rpc_id is None:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: 'id' must not be null"},
+            }
 
         try:
             if method == "initialize":
-                req_ver = params.get("protocolVersion") or MCP_PROTOCOL_VERSION
+                req_ver = params.get("protocolVersion")
+                neg_ver = req_ver if req_ver in SUPPORTED_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSION
                 result = {
-                    "protocolVersion": req_ver,
+                    "protocolVersion": neg_ver,
                     "capabilities": {
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
@@ -189,12 +238,17 @@ class SilisMCPServer:
             def _check_security(self) -> bool:
                 origin = self.headers.get("Origin")
                 if origin and not _is_local_origin(origin):
-                    self.send_error(403, "Forbidden cross-origin request")
+                    self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden cross-origin request"}})
+                    return False
+                host_hdr = self.headers.get("Host")
+                if host_hdr and not _is_allowed_host(host_hdr, mcp_srv._allowed_hosts):
+                    self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden Host header"}})
                     return False
                 if mcp_srv.token:
                     auth = self.headers.get("Authorization", "")
-                    if auth != f"Bearer {mcp_srv.token}":
-                        self.send_error(401, "Unauthorized")
+                    expected = f"Bearer {mcp_srv.token}"
+                    if not hmac.compare_digest(auth.encode("utf-8"), expected.encode("utf-8")):
+                        self._send_json(401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}})
                         return False
                 return True
 
@@ -212,6 +266,8 @@ class SilisMCPServer:
                     self.wfile.write(raw)
 
             def do_OPTIONS(self) -> None:
+                if not self._check_security():
+                    return
                 self.send_response(204)
                 self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
                 self.send_header("Content-Length", "0")
@@ -224,11 +280,14 @@ class SilisMCPServer:
                     self._send_json(200, {"status": "ok", "server": mcp_srv.server_name, "port": mcp_srv.port})
                     return
                 if not self.path.startswith("/mcp"):
-                    self.send_error(404, "Not Found")
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 
                 sid = self.headers.get("Mcp-Session-Id")
-                session = mcp_srv._get_or_create_session(sid)
+                session = mcp_srv._get_session(sid, allow_create=(sid is None))
+                if session is None:
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Session not found or terminated"}})
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -256,12 +315,19 @@ class SilisMCPServer:
             def do_DELETE(self) -> None:
                 if not self._check_security():
                     return
+                if not self.path.startswith("/mcp"):
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
+                    return
                 sid = self.headers.get("Mcp-Session-Id")
-                if sid:
-                    with mcp_srv._sess_lock:
-                        sess = mcp_srv._sessions.pop(sid, None)
-                    if sess:
-                        sess.close()
+                if not sid:
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Missing Mcp-Session-Id"}})
+                    return
+                with mcp_srv._sess_lock:
+                    sess = mcp_srv._sessions.pop(sid, None)
+                if sess is None:
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Session not found"}})
+                    return
+                sess.close()
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -270,10 +336,21 @@ class SilisMCPServer:
                 if not self._check_security():
                     return
                 if not self.path.startswith("/mcp"):
-                    self.send_error(404, "Not Found")
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 
-                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw_len = self.headers.get("Content-Length", "0") or "0"
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Content-Length"}})
+                    return
+                if length < 0:
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Negative Content-Length"}})
+                    return
+                if length > MAX_PAYLOAD_BYTES:
+                    self._send_json(413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Payload Too Large"}})
+                    return
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 try:
                     payload = json.loads(raw.decode("utf-8"))
@@ -282,16 +359,24 @@ class SilisMCPServer:
                     return
 
                 sid = self.headers.get("Mcp-Session-Id")
-                session = mcp_srv._get_or_create_session(sid)
+                session = mcp_srv._get_session(sid, allow_create=(sid is None))
+                if session is None:
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Session not found or terminated"}})
+                    return
                 resp_headers = {"Mcp-Session-Id": session.session_id}
 
                 if isinstance(payload, list):
+                    if not payload:
+                        self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: empty batch"}})
+                        return
                     responses = []
                     for item in payload:
                         if isinstance(item, dict):
                             r = mcp_srv._dispatch_rpc(item, session)
                             if r is not None:
                                 responses.append(r)
+                        else:
+                            responses.append({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
                     if not responses:
                         self.send_response(202)
                         for k, v in resp_headers.items():

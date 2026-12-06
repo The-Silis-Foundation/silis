@@ -133,10 +133,15 @@ END {macro_name}
 END LIBRARY
 """)
 
-    # 3. Copy/Generate GDSII
+    # 3. Copy/Generate GDSII (purge any stale GDS when current run produced none)
     dest_gds = os.path.join(macro_cache_base, f"{macro_name}.gds")
-    if os.path.isfile(gds_path):
+    if gds_path and os.path.isfile(gds_path):
         shutil.copy2(gds_path, dest_gds)
+    elif os.path.isfile(dest_gds):
+        try:
+            os.remove(dest_gds)
+        except OSError:
+            pass
 
     # 4. Generate Verilog Stub and Gate Simulation Model
     dest_v = os.path.join(macro_cache_base, f"{macro_name}.v")
@@ -186,14 +191,14 @@ END LIBRARY
     with open(dest_spice, "w") as f_sp:
         f_sp.write(f"* SPICE netlist for {macro_name}\n.subckt {macro_name}\n.ends {macro_name}\n")
 
-    # 6. Copy Magic Tech
+    # 6. Copy Magic Tech via SSAForge (gracefully skip if unavailable for this PDK)
     dest_tech = os.path.join(macro_cache_base, f"{macro_name}.magic.tech")
-    magic_tech_source = os.path.join(silis_home, "pdks", "volare", "sky130", "versions", "0fe599b2afb6708d281543108caf8310912f54af", "sky130A", "libs.tech", "magic", "sky130A.tech")
-    if os.path.isfile(magic_tech_source):
+    magic_tech_source = pdk_paths.get("magic_tech", "") or ""
+    if magic_tech_source and os.path.isfile(magic_tech_source):
         shutil.copy2(magic_tech_source, dest_tech)
     else:
         with open(dest_tech, "w") as f_t:
-            f_t.write("tech sky130A\n")
+            f_t.write(f"tech {canon_pdk}\n")
 
     # 7. SDC Constraints
     dest_sdc = os.path.join(macro_cache_base, f"{macro_name}.sdc")

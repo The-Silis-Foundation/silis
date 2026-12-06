@@ -38,7 +38,19 @@ def decode_eda_error(code_or_log_line: str) -> Dict[str, Any]:
 
     for key, info in data.items():
         ku = key.upper()
-        if ku in tokens or any(tok in ku or ku in tok for tok in tokens if len(tok) >= 4):
+        matched_code = ku in tokens or any(tok in ku or ku in tok for tok in tokens if len(tok) >= 4)
+        matched_pat = False
+        if not matched_code:
+            for pat in info.get("patterns", []) or []:
+                try:
+                    if re.search(pat, raw, re.IGNORECASE):
+                        matched_pat = True
+                        break
+                except re.error:
+                    if str(pat).lower() in raw.lower():
+                        matched_pat = True
+                        break
+        if matched_code or matched_pat:
             matches.append({
                 "code": key,
                 "tool": info.get("tool", "Unknown"),
@@ -47,6 +59,7 @@ def decode_eda_error(code_or_log_line: str) -> Dict[str, Any]:
                 "summary": info.get("summary", ""),
                 "root_cause": info.get("root_cause", ""),
                 "remedy": info.get("remedy", ""),
+                "suggested_fix": info.get("suggested_fix", ""),
             })
 
     return {
@@ -100,6 +113,27 @@ class MCPJobManager:
             if existing and existing.get("owner_id") == owner_id:
                 self._active_project_locks.pop(norm, None)
 
+    def _trim_jobs_locked(self, max_finished: int = 100) -> None:
+        finished_ids = [
+            jid for jid, r in self._jobs.items()
+            if r.get("status") in ("DONE", "FAILED", "CANCELLED")
+        ]
+        excess = len(finished_ids) - max_finished
+        for jid in finished_ids[:max(0, excess)]:
+            self._jobs.pop(jid, None)
+
+    def append_log(self, job_id: str, lines: List[str], log_path: Optional[str] = None) -> None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if not rec:
+                return
+            if log_path:
+                rec["log_path"] = log_path
+            if lines:
+                rec["log_tail"].extend(str(ln).rstrip() for ln in lines if str(ln).strip())
+                if len(rec["log_tail"]) > 100:
+                    rec["log_tail"] = rec["log_tail"][-100:]
+
     def submit(
         self,
         name: str,
@@ -126,23 +160,29 @@ class MCPJobManager:
             "result": None,
             "error": None,
             "error_decoded": None,
+            "log_path": None,
             "log_tail": [],
             "_done_ev": done_ev,
             "_cancel_ev": cancel_ev,
         }
         with self._lock:
             self._jobs[job_id] = rec
+            self._trim_jobs_locked(100)
 
-        def _update_progress(pct: Optional[float], msg: str):
+        def _update_progress(pct: Optional[float], msg: str, log_path: Optional[str] = None, raw_lines: Optional[List[str]] = None):
             with self._lock:
+                if log_path:
+                    rec["log_path"] = log_path
                 elapsed = round(time.time() - rec["started_at"], 1)
                 rec["progress_pct"] = round(float(pct), 1) if (pct is not None and float(pct) > 0.0) else None
                 rec["message"] = f"{msg} ({elapsed:.0f}s)" if (msg and rec["progress_pct"] is None) else str(msg)
-                if msg:
+                if raw_lines:
+                    rec["log_tail"].extend(str(ln).rstrip() for ln in raw_lines if str(ln).strip())
+                elif msg:
                     pct_lbl = f"[{rec['progress_pct']:.0f}%]" if rec["progress_pct"] is not None else "[...]"
                     rec["log_tail"].append(f"{pct_lbl} {msg}")
-                    if len(rec["log_tail"]) > 100:
-                        rec["log_tail"] = rec["log_tail"][-100:]
+                if len(rec["log_tail"]) > 100:
+                    rec["log_tail"] = rec["log_tail"][-100:]
             if self._progress_cb:
                 try:
                     self._progress_cb(job_id, pct, msg)
@@ -150,52 +190,53 @@ class MCPJobManager:
                     pass
 
         def _worker():
-            with self._flow_lock:
-                if cancel_ev.is_set():
+            try:
+                with self._flow_lock:
+                    if cancel_ev.is_set():
+                        with self._lock:
+                            rec["status"] = "CANCELLED"
+                            rec["finished_at"] = time.time()
+                        return
                     with self._lock:
-                        rec["status"] = "CANCELLED"
-                        rec["finished_at"] = time.time()
-                    done_ev.set()
-                    return
-                with self._lock:
-                    rec["status"] = "RUNNING"
-                _update_progress(0.0, f"Started {name}")
-                try:
-                    res = fn(_update_progress, cancel_ev)
-                    self.release_project_lock(norm_proj, job_id)
-                    with self._lock:
-                        rec["status"] = "CANCELLED" if cancel_ev.is_set() else "DONE"
-                        rec["progress_pct"] = 100.0 if rec["status"] == "DONE" else rec["progress_pct"]
-                        rec["result"] = res
-                        rec["finished_at"] = time.time()
-                        fin_pct = rec["progress_pct"]
-                        fin_st = rec["status"]
-                    if self._progress_cb:
-                        try:
-                            self._progress_cb(job_id, fin_pct, f"{name} {fin_st}")
-                        except Exception:
-                            pass
-                except Exception as exc:
-                    err_txt = str(exc)
-                    is_internal = isinstance(exc, (NameError, AttributeError, TypeError, ImportError, KeyError))
-                    self.release_project_lock(norm_proj, job_id)
-                    with self._lock:
-                        rec["status"] = "FAILED"
-                        rec["error"] = f"{type(exc).__name__}: {err_txt}"
-                        rec["error_decoded"] = decode_eda_error(err_txt)
-                        if is_internal:
-                            rec["internal_sdk_error"] = True
-                            rec["retryable"] = False
-                        rec["finished_at"] = time.time()
-                        pct = rec["progress_pct"]
-                    if self._progress_cb:
-                        try:
-                            self._progress_cb(job_id, pct, f"ERROR: {type(exc).__name__}: {err_txt}")
-                        except Exception:
-                            pass
-                finally:
-                    self.release_project_lock(norm_proj, job_id)
-                    done_ev.set()
+                        rec["status"] = "RUNNING"
+                    _update_progress(0.0, f"Started {name}")
+                    try:
+                        res = fn(_update_progress, cancel_ev)
+                        self.release_project_lock(norm_proj, job_id)
+                        with self._lock:
+                            rec["status"] = "CANCELLED" if cancel_ev.is_set() else "DONE"
+                            rec["progress_pct"] = 100.0 if rec["status"] == "DONE" else rec["progress_pct"]
+                            rec["result"] = res
+                            rec["finished_at"] = time.time()
+                            fin_pct = rec["progress_pct"]
+                            fin_st = rec["status"]
+                        if self._progress_cb:
+                            try:
+                                self._progress_cb(job_id, fin_pct, f"{name} {fin_st}")
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        err_txt = str(exc)
+                        is_internal = isinstance(exc, (NameError, AttributeError, TypeError, ImportError, KeyError))
+                        self.release_project_lock(norm_proj, job_id)
+                        with self._lock:
+                            tail_txt = "\n".join(rec["log_tail"])
+                            rec["status"] = "FAILED"
+                            rec["error"] = f"{type(exc).__name__}: {err_txt}"
+                            rec["error_decoded"] = decode_eda_error(f"{tail_txt}\n{err_txt}".strip())
+                            if is_internal:
+                                rec["internal_sdk_error"] = True
+                                rec["retryable"] = False
+                            rec["finished_at"] = time.time()
+                            pct = rec["progress_pct"]
+                        if self._progress_cb:
+                            try:
+                                self._progress_cb(job_id, pct, f"ERROR: {type(exc).__name__}: {err_txt}")
+                            except Exception:
+                                pass
+            finally:
+                self.release_project_lock(norm_proj, job_id)
+                done_ev.set()
 
         th = threading.Thread(target=_worker, name=f"silis_mcp_{job_id}", daemon=True)
         th.start()
@@ -220,6 +261,7 @@ class MCPJobManager:
                 "result": rec["result"],
                 "error": rec["error"],
                 "error_decoded": rec["error_decoded"],
+                "log_path": rec.get("log_path"),
                 "log_tail": rec["log_tail"][-max(1, int(tail_lines)):],
             }
 
