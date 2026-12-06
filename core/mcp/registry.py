@@ -358,15 +358,15 @@ class SilisMCPContext:
         target_pdk = pdk_id or (getattr(self._project, "pdk", None) if self._project is not None else None)
         def _do():
             if hasattr(self.ide, "open_project"):
-                cur = os.path.abspath(getattr(self.ide, "cwd", "") or "")
-                if cur != os.path.abspath(proj_root):
+                cur = os.path.realpath(getattr(self.ide, "cwd", "") or "")
+                if cur != os.path.realpath(proj_root):
                     self.ide.open_project(proj_root)
             if target_pdk and hasattr(self.ide, "set_active_pdk"):
                 cur_pdk = getattr(self.ide, "active_pdk", None)
                 cur_name = cur_pdk.get("name") if isinstance(cur_pdk, dict) else (str(cur_pdk) if cur_pdk else "")
                 if str(cur_name).lower() != str(target_pdk).lower():
                     self.ide.set_active_pdk(target_pdk)
-        self._run_gui(_do)
+        self._run_gui(_do, wait=False)
 
     def _route_gui(
         self,
@@ -379,16 +379,19 @@ class SilisMCPContext:
     ) -> Optional[Dict[str, Any]]:
         if self.ide is None or not hasattr(self.ide, "route_agent_context"):
             return None
-        return self._run_gui(
-            lambda: self.ide.route_agent_context(
-                world=world,
-                subview=subview,
-                artifact_path=artifact_path,
-                heatmap=heatmap,
-                search_instance=search_instance,
-                layer_visibility=layer_visibility,
-            )
+        kw = dict(
+            world=world,
+            subview=subview,
+            artifact_path=artifact_path,
+            heatmap=heatmap,
+            search_instance=search_instance,
+            layer_visibility=layer_visibility,
         )
+        if hasattr(self.ide, "schedule_route_agent_context"):
+            self._run_gui(lambda: self.ide.schedule_route_agent_context(**kw), wait=False)
+        else:
+            self._run_gui(lambda: self.ide.route_agent_context(**kw), wait=False)
+        return dict(getattr(self.ide, "_agent_view_state", None) or {"world": int(world), "subview": subview or "scheduled"})
 
     def _envelope(self, stage: str, t0: float, extra: Optional[Dict[str, Any]] = None, gui_view: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         with self._lock:
@@ -2352,6 +2355,7 @@ class SilisMCPContext:
                 "language": {"type": "string", "enum": ["auto", "verilog", "sv", "vhdl"]},
                 "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"},
                 "lint": {"type": "boolean"}, "lint_strict": {"type": "boolean"},
+                "auto_format": {"type": "boolean"},
                 "defines": {"type": "object"}, "include_dirs": {"type": "array", "items": {"type": "string"}},
                 "overwrite": {"type": "boolean"}, "return_ast_summary": {"type": "boolean"},
                 "check_dump": {"type": "boolean"}, "check_finish": {"type": "boolean"},
@@ -2610,6 +2614,7 @@ class SilisMCPContext:
                 "language": {"type": "string", "enum": ["auto", "verilog", "sv", "vhdl"]},
                 "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"},
                 "lint": {"type": "boolean"}, "lint_strict": {"type": "boolean"},
+                "auto_format": {"type": "boolean"},
                 "defines": {"type": "object"}, "include_dirs": {"type": "array", "items": {"type": "string"}},
                 "overwrite": {"type": "boolean"}, "return_ast_summary": {"type": "boolean"},
             }, ["filename", "content"]), self._t_define_rtl),

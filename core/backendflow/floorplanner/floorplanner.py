@@ -1963,7 +1963,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self.btn_hud_accept = QPushButton("Accept & Lock")
         self.btn_hud_accept.clicked.connect(self.accept_autoplace_preview)
         self.btn_hud_close = QPushButton("X")
-        self.btn_hud_close.setFixedWidth(24)
+        self.btn_hud_close.setMinimumWidth(28)
         self.btn_hud_close.clicked.connect(lambda: self.toggle_hud_visibility(False))
 
         h_row1.addWidget(self.btn_hud_reroll)
@@ -1981,12 +1981,12 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sld_r2m = QSlider(Qt.Orientation.Horizontal)
         self.sld_r2m.setRange(0, 300)
         self.sld_r2m.setValue(100)
-        self.sld_r2m.setFixedWidth(70)
+        self.sld_r2m.setMinimumWidth(70)
         self.sp_r2m = QDoubleSpinBox()
         self.sp_r2m.setRange(0.0, 3.0)
         self.sp_r2m.setValue(1.0)
         self.sp_r2m.setSingleStep(0.1)
-        self.sp_r2m.setFixedWidth(50)
+        self.sp_r2m.setMinimumWidth(56)
         self.sld_r2m.valueChanged.connect(lambda v: (self.sp_r2m.blockSignals(True), self.sp_r2m.setValue(v / 100.0), self.sp_r2m.blockSignals(False), self._autoplace_debounce_timer.start()))
         self.sp_r2m.valueChanged.connect(lambda v: (self.sld_r2m.blockSignals(True), self.sld_r2m.setValue(int(v * 100)), self.sld_r2m.blockSignals(False), self._autoplace_debounce_timer.start()))
         h_row2.addWidget(self.sld_r2m)
@@ -1996,12 +1996,12 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sld_r2r = QSlider(Qt.Orientation.Horizontal)
         self.sld_r2r.setRange(0, 300)
         self.sld_r2r.setValue(100)
-        self.sld_r2r.setFixedWidth(70)
+        self.sld_r2r.setMinimumWidth(70)
         self.sp_r2r = QDoubleSpinBox()
         self.sp_r2r.setRange(0.0, 3.0)
         self.sp_r2r.setValue(1.0)
         self.sp_r2r.setSingleStep(0.1)
-        self.sp_r2r.setFixedWidth(50)
+        self.sp_r2r.setMinimumWidth(56)
         self.sld_r2r.valueChanged.connect(lambda v: (self.sp_r2r.blockSignals(True), self.sp_r2r.setValue(v / 100.0), self.sp_r2r.blockSignals(False), self._autoplace_debounce_timer.start()))
         self.sp_r2r.valueChanged.connect(lambda v: (self.sld_r2r.blockSignals(True), self.sld_r2r.setValue(int(v * 100)), self.sld_r2r.blockSignals(False), self._autoplace_debounce_timer.start()))
         h_row2.addWidget(self.sld_r2r)
@@ -2011,12 +2011,12 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sld_r2io = QSlider(Qt.Orientation.Horizontal)
         self.sld_r2io.setRange(0, 300)
         self.sld_r2io.setValue(100)
-        self.sld_r2io.setFixedWidth(70)
+        self.sld_r2io.setMinimumWidth(70)
         self.sp_r2io = QDoubleSpinBox()
         self.sp_r2io.setRange(0.0, 3.0)
         self.sp_r2io.setValue(1.0)
         self.sp_r2io.setSingleStep(0.1)
-        self.sp_r2io.setFixedWidth(50)
+        self.sp_r2io.setMinimumWidth(56)
         self.sld_r2io.valueChanged.connect(lambda v: (self.sp_r2io.blockSignals(True), self.sp_r2io.setValue(v / 100.0), self.sp_r2io.blockSignals(False), self._autoplace_debounce_timer.start()))
         self.sp_r2io.valueChanged.connect(lambda v: (self.sld_r2io.blockSignals(True), self.sld_r2io.setValue(int(v * 100)), self.sld_r2io.blockSignals(False), self._autoplace_debounce_timer.start()))
         h_row2.addWidget(self.sld_r2io)
@@ -2026,7 +2026,7 @@ class InteractiveFloorplannerWidget(QDialog):
         self.sp_autoplace_seed = QSpinBox()
         self.sp_autoplace_seed.setRange(1, 99999)
         self.sp_autoplace_seed.setValue(42)
-        self.sp_autoplace_seed.setFixedWidth(60)
+        self.sp_autoplace_seed.setMinimumWidth(68)
         self.sp_autoplace_seed.valueChanged.connect(lambda _: self._autoplace_debounce_timer.start())
         h_row2.addWidget(self.sp_autoplace_seed)
 
@@ -2061,12 +2061,14 @@ class InteractiveFloorplannerWidget(QDialog):
         self.inspector_tabs.addTab(self.tab_io, "I/O & Pads")
         self.inspector_tabs.addTab(self.tab_tcl, "Execution & Live TCL")
 
+        self.main_splitter.setChildrenCollapsible(False)
+        self.inspector_tabs.setMinimumWidth(360)
         self.main_splitter.addWidget(self.canvas_container)
         self.main_splitter.addWidget(self.inspector_tabs)
 
-        self.main_splitter.setStretchFactor(0, 6)
-        self.main_splitter.setStretchFactor(1, 4)
-        self.main_splitter.setSizes([900, 600])
+        self.main_splitter.setStretchFactor(0, 62)
+        self.main_splitter.setStretchFactor(1, 38)
+        self.main_splitter.setSizes([900, 560])
 
     def _setup_keyboard_shortcuts(self):
         for seq, fn in [
@@ -2284,6 +2286,14 @@ class InteractiveFloorplannerWidget(QDialog):
                 json.dump(state, f, indent=2)
             os.replace(tmp_path, path)
 
+    def reload_from_session(self):
+        """Reload .silis_fp_session.json and refresh canvas + inspector fields without recreating the dialog."""
+        self.load_session()
+        if hasattr(self, "scene") and self.scene is not None:
+            self.scene.update()
+        if hasattr(self, "view") and self.view is not None and self.view.viewport() is not None:
+            self.view.viewport().update()
+
     def load_session(self):
         proj_root, base = self._get_project_context()
         session_file = os.path.join(proj_root, ".silis_fp_session.json")
@@ -2472,6 +2482,8 @@ class InteractiveFloorplannerWidget(QDialog):
         scroll.setWidgetResizable(True)
         w = QWidget()
         lay = QVBoxLayout(w)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
 
         # Die & Core Boundaries Quick Actions Card
         gb_bounds = QGroupBox("Die & Core Boundaries")

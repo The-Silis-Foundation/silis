@@ -125,11 +125,71 @@ def _detect_lang(filename: str, language: str = "auto") -> str:
 def _refresh_ide_workspace(ctx: Any) -> None:
     if ctx is None or getattr(ctx, "ide", None) is None:
         return
+    if hasattr(ctx.ide, "schedule_workspace_scan"):
+        ctx._run_gui(lambda: ctx.ide.schedule_workspace_scan(), wait=False)
+        return
     def _scan():
         exp = getattr(ctx.ide, "explorer_panel", None)
         if exp is not None and hasattr(exp, "scan_workspace"):
             exp.scan_workspace()
     ctx._run_gui(_scan, wait=False)
+
+
+def _read_prev_text_safe(abs_path: str) -> str:
+    if not abs_path or not os.path.isfile(abs_path):
+        return ""
+    try:
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+def _compute_diff_meta(old_text: str, new_text: str, tool_name: str) -> Dict[str, Any]:
+    old_lines = (old_text or "").splitlines()
+    new_lines = (new_text or "").splitlines()
+    added_lines: List[int] = []
+    modified_lines: List[int] = []
+    added_count = 0
+    removed_count = 0
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "insert":
+            added_count += (j2 - j1)
+            added_lines.extend(range(j1 + 1, j2 + 1))
+        elif tag == "delete":
+            removed_count += (i2 - i1)
+        elif tag == "replace":
+            added_count += (j2 - j1)
+            removed_count += (i2 - i1)
+            modified_lines.extend(range(j1 + 1, j2 + 1))
+    return {
+        "tool": tool_name,
+        "added_lines": added_lines[:250],
+        "modified_lines": modified_lines[:250],
+        "added_count": added_count,
+        "removed_count": removed_count,
+        "summary": f"MCP · {tool_name} · +{added_count} / -{removed_count}",
+    }
+
+
+def _notify_ide_file_edit(ctx: Any, abs_path: str, new_text: str, diff_meta: Dict[str, Any]) -> None:
+    if ctx is None or getattr(ctx, "ide", None) is None:
+        return
+    if hasattr(ctx.ide, "on_mcp_file_edited"):
+        ctx._run_gui(lambda: ctx.ide.on_mcp_file_edited(abs_path, new_text, diff_meta), wait=False)
+    else:
+        _refresh_ide_workspace(ctx)
+
+
+def _normalize_subdir(raw_subdir: str, default_dir: str) -> str:
+    s = (raw_subdir or "").strip().replace("\\", "/").strip("/")
+    d = default_dir.strip("/")
+    if not s or s == d:
+        return ""
+    while s.startswith(d + "/"):
+        s = s[len(d) + 1:]
+    return s
 
 
 def _collect_workspace_files(
@@ -174,13 +234,18 @@ def handle_define_rtl(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
         from .security import sanitize_defines, validate_remote_hdl
         validate_remote_hdl(content, filename=filename)
         sanitize_defines(args.get("defines"))
-    subdir = (args.get("subdir") or "").strip()
+    lang = _detect_lang(filename, args.get("language", "auto"))
+    if bool(args.get("auto_format", True)) and lang in ("verilog", "sv"):
+        from .verilog_fmt import format_verilog
+        content = format_verilog(content)
+    subdir = _normalize_subdir(args.get("subdir") or "", "rtl")
     rel_sub = os.path.join("rtl", subdir) if subdir else "rtl"
     dest = jail_path(proj.root_dir, filename, subdir=rel_sub)
     overwrite = bool(args.get("overwrite", True))
+    prev_txt = _read_prev_text_safe(dest)
 
     wmeta = atomic_write_text(proj.root_dir, dest, content, overwrite=overwrite)
-    lang = _detect_lang(filename, args.get("language", "auto"))
+    diff_meta = _compute_diff_meta(prev_txt, content, "define_rtl")
 
     if bool(args.get("register", True)):
         proj.add_rtl(dest)
@@ -218,7 +283,7 @@ def handle_define_rtl(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
     if bool(args.get("return_ast_summary", False)):
         ast_summary = read_ast([(wmeta["rel_path"], dest)], max_depth=2, fmt="tree")
 
-    _refresh_ide_workspace(ctx)
+    _notify_ide_file_edit(ctx, dest, content, diff_meta)
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -239,11 +304,16 @@ def handle_define_tb(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any
         from .security import sanitize_defines, validate_remote_hdl
         validate_remote_hdl(content, filename=filename)
         sanitize_defines(args.get("defines"))
-    subdir = (args.get("subdir") or "").strip()
+    lang = _detect_lang(filename, args.get("language", "auto"))
+    if bool(args.get("auto_format", True)) and lang in ("verilog", "sv"):
+        from .verilog_fmt import format_verilog
+        content = format_verilog(content)
+    subdir = _normalize_subdir(args.get("subdir") or "", "tb")
     rel_sub = os.path.join("tb", subdir) if subdir else "tb"
     dest = jail_path(proj.root_dir, filename, subdir=rel_sub)
+    prev_txt = _read_prev_text_safe(dest)
     wmeta = atomic_write_text(proj.root_dir, dest, content, overwrite=bool(args.get("overwrite", True)))
-    lang = _detect_lang(filename, args.get("language", "auto"))
+    diff_meta = _compute_diff_meta(prev_txt, content, "define_tb")
 
     if bool(args.get("register", True)):
         proj.add_tb(dest)
@@ -265,7 +335,7 @@ def handle_define_tb(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any
             cwd=proj.root_dir,
         )
 
-    _refresh_ide_workspace(ctx)
+    _notify_ide_file_edit(ctx, dest, content, diff_meta)
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -335,7 +405,9 @@ def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
         if extra_lines:
             sdc_text = sdc_text.rstrip() + "\n" + "\n".join(extra_lines) + "\n"
 
+    prev_sdc = _read_prev_text_safe(dest)
     wmeta = atomic_write_text(proj.root_dir, dest, sdc_text, overwrite=bool(args.get("overwrite", True)))
+    diff_sdc = _compute_diff_meta(prev_sdc, sdc_text, "define_sdc")
     if bool(args.get("set_primary", True)):
         proj.add_sdc(dest)
 
@@ -350,7 +422,7 @@ def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
                     if p and not p.startswith("[") and "*" not in p and p not in known_ports:
                         port_warnings.append(f"SDC references port '{p}' not found on top module '{proj.top_module}' (known: {sorted(known_ports)[:15]}).")
 
-    _refresh_ide_workspace(ctx)
+    _notify_ide_file_edit(ctx, dest, sdc_text, diff_sdc)
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -377,6 +449,7 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
         except (PDKCapabilityError, PDKConfigError) as exc:
             return {"ok": False, "tool": "write_upf", "error_code": "PDK_CAPABILITY_UNSUPPORTED", "pdk": pdk_n, "error": str(exc)}
 
+    prev_upf = _read_prev_text_safe(dest)
     raw_content = args.get("content")
     if raw_content is not None:
         upf_text = str(raw_content)
@@ -438,7 +511,7 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
                     if leaf != "." and "*" not in leaf and leaf not in known_insts:
                         inst_warnings.append(f"UPF element '{tok}' not found among RTL instances ({sorted(known_insts)[:12]}).")
 
-    _refresh_ide_workspace(ctx)
+    _notify_ide_file_edit(ctx, dest, upf_text, _compute_diff_meta(prev_upf, upf_text, "write_upf"))
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -503,6 +576,7 @@ def handle_write_pin_config(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]
                 if "*" not in p and p not in known_ports and base_p not in known_ports:
                     port_warnings.append(f"Pin '{p}' not found on top module '{proj.top_module}' (known: {sorted(known_ports)[:15]}).")
 
+    prev_pin = _read_prev_text_safe(dest)
     wmeta = atomic_write_text(proj.root_dir, dest, cfg_text, overwrite=bool(args.get("overwrite", True)))
     proj.import_io_config(dest, copy=False)
     if bool(args.get("stage_into_io", True)):
@@ -514,7 +588,7 @@ def handle_write_pin_config(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]
             prev_io["min_distance"] = float(args["min_distance"])
         pipe._spec_fps.setdefault("iopins", {}).update(prev_io)
 
-    _refresh_ide_workspace(ctx)
+    _notify_ide_file_edit(ctx, dest, cfg_text, _compute_diff_meta(prev_pin, cfg_text, "write_pin_config"))
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -611,7 +685,7 @@ def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str
                 from .security import validate_remote_hdl
                 validate_remote_hdl(new_full, filename=args["path"])
         wmeta = atomic_write_text(proj.root_dir, target, new_full, overwrite=True)
-        _refresh_ide_workspace(ctx)
+        _notify_ide_file_edit(ctx, target, new_full, _compute_diff_meta(old_full, new_full, "workspace.patch"))
         return {"ok": True, "action": "patch", "dry_run": False, "diff": diff_txt, "file": wmeta}
 
     if action == "search":

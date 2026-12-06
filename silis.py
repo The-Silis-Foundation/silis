@@ -1116,6 +1116,18 @@ class SilisIDE(QMainWindow):
         self.sim_spinner_idx = 0
         self.sim_spinner_label = "UVM RUNNING"
         self.sim_spinner_timer.timeout.connect(self._step_sim_spinner)
+
+        # Debounced MCP UI coalescing timers (prevent main-thread storms)
+        self._ws_scan_timer = QTimer(self)
+        self._ws_scan_timer.setSingleShot(True)
+        self._ws_scan_timer.setInterval(250)
+        self._ws_scan_timer.timeout.connect(self._run_scheduled_workspace_scan)
+
+        self._route_gui_timer = QTimer(self)
+        self._route_gui_timer.setSingleShot(True)
+        self._route_gui_timer.setInterval(150)
+        self._route_gui_timer.timeout.connect(self._flush_route_agent_context)
+        self._pending_route_args = None
         
         self.log_system(f"Silis Initialized. CWD: {self.cwd}")
         self.check_dependencies()
@@ -1467,6 +1479,38 @@ class SilisIDE(QMainWindow):
         elif index == 0 and hasattr(self, 'tab_synth') and self.tab_synth:
             self.tab_synth.update_dashboard()
 
+    def schedule_workspace_scan(self):
+        if hasattr(self, "_ws_scan_timer"):
+            self._ws_scan_timer.start()
+
+    def _run_scheduled_workspace_scan(self):
+        if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "explorer_panel"):
+            self.tab_compile.explorer_panel.scan_workspace()
+
+    def schedule_route_agent_context(self, **kwargs):
+        self._pending_route_args = dict(kwargs)
+        if hasattr(self, "_route_gui_timer"):
+            self._route_gui_timer.start()
+        else:
+            self.route_agent_context(**kwargs)
+
+    def _flush_route_agent_context(self):
+        kw = self._pending_route_args
+        self._pending_route_args = None
+        if isinstance(kw, dict):
+            self.route_agent_context(**kw)
+
+    def on_mcp_file_edited(self, abs_path, new_text, diff_meta=None):
+        if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "editor"):
+            ed = self.tab_compile.editor
+            if hasattr(ed, "apply_mcp_file_edit"):
+                ed.apply_mcp_file_edit(abs_path, new_text, diff_meta)
+            else:
+                ed.open_file(abs_path)
+            self.current_file = abs_path
+            self.lbl_proj.setText(os.path.basename(abs_path))
+        self.schedule_workspace_scan()
+
     def route_agent_context(self, world, subview="", artifact_path=None, heatmap=None, search_instance=None, layer_visibility=None):
         """
         Switches SilisIDE between Frontend (world=0) and Backend (world=1) views cleanly
@@ -1554,15 +1598,30 @@ class SilisIDE(QMainWindow):
                                 break
                     if art and os.path.isfile(art) and not art.lower().endswith(".gds"):
                         bw._active_def_path = art
-                        # Keep both Instance Viewer (fast_peeker) and Layer Viewer (layer_panel) synchronized
+                        try:
+                            mtime_ns = os.stat(art).st_mtime_ns
+                        except OSError:
+                            mtime_ns = None
+                        cache_key = (os.path.realpath(art), mtime_ns)
+                        # Load fast_peeker only when DEF changed on disk
                         if hasattr(bw, "fast_peeker"):
-                            bw.fast_peeker.load_def_file(art)
+                            if getattr(bw, "_fast_peeker_cache", None) != cache_key:
+                                bw.fast_peeker.load_def_file(art)
+                                bw._fast_peeker_cache = cache_key
                             if heatmap and hasattr(bw.fast_peeker, "set_heatmap_mode"):
                                 bw.fast_peeker.set_heatmap_mode(heatmap)
+                        # Load layer_panel ONLY when explicitly targeting layers or already visible
                         if hasattr(bw, "layer_panel"):
-                            bw.layer_panel.load_layout_from_opendb(art)
-                            if layer_visibility and hasattr(bw.layer_panel, "set_layer_visibility"):
-                                bw.layer_panel.set_layer_visibility(layer_visibility)
+                            lp = bw.layer_panel
+                            need_lp = (sub == "layers") or (hasattr(lp, "isVisible") and lp.isVisible())
+                            if need_lp and getattr(bw, "_layer_panel_cache", None) != cache_key:
+                                if hasattr(lp, "load_def_async"):
+                                    lp.load_def_async(art)
+                                else:
+                                    lp.load_layout_from_opendb(art)
+                                bw._layer_panel_cache = cache_key
+                            if layer_visibility and hasattr(lp, "set_layer_visibility"):
+                                lp.set_layer_visibility(layer_visibility)
                     elif heatmap and hasattr(bw, "fast_peeker") and hasattr(bw.fast_peeker, "set_heatmap_mode"):
                         bw.fast_peeker.set_heatmap_mode(heatmap)
                     if search_instance and hasattr(bw, "fast_peeker") and hasattr(bw.fast_peeker, "on_search_instance"):

@@ -896,6 +896,67 @@ class VSCodeEditorTabs(QTabWidget):
         if line is not None:
             self.goto_line(path, line, col)
 
+    def apply_mcp_file_edit(self, path, new_text, diff_meta=None):
+        """
+        Open or reload `path` in-place from an MCP write, preserving undo history
+        and rendering Cursor-style diff highlights + banner in Monaco.
+        """
+        import base64 as _b64
+        norm_path = os.path.realpath(path)
+        meta = dict(diff_meta or {})
+        added = [int(x) for x in (meta.get("added_lines") or [])]
+        modified = [int(x) for x in (meta.get("modified_lines") or [])]
+        tool_lbl = str(meta.get("tool") or "mcp")
+        a_cnt = int(meta.get("added_count", len(added)))
+        d_cnt = int(meta.get("removed_count", 0))
+        summary = str(meta.get("summary") or f"MCP · {tool_lbl} · +{a_cnt} / -{d_cnt}")
+
+        # Match existing tab by realpath
+        matched_key = None
+        for k in list(self.files.keys()):
+            if os.path.realpath(k) == norm_path:
+                matched_key = k
+                break
+
+        was_open = matched_key is not None
+        if not was_open:
+            self.open_file(norm_path)
+            matched_key = norm_path
+        else:
+            self.setCurrentWidget(self.files[matched_key])
+
+        ed_widget = self.files.get(matched_key)
+        if ed_widget is None:
+            return
+
+        b64_txt = _b64.b64encode(str(new_text).encode("utf-8")).decode("ascii")
+        js = (
+            f"if (window.applyMcpEdit) {{ "
+            f"window.applyMcpEdit({json.dumps(b64_txt)}, {json.dumps(added)}, {json.dumps(modified)}, {json.dumps(summary)}); "
+            f"}}"
+        )
+        inner = getattr(ed_widget, "editor", None)
+        core = getattr(inner, "core", None) if inner is not None else None
+        if core is not None and hasattr(core, "loadFinished"):
+            # If the QWebEngineView hasn't finished loading yet, defer run_js until loadFinished
+            if not was_open:
+                def _on_loaded(_ok, _w=ed_widget, _js=js):
+                    try:
+                        core.loadFinished.disconnect(_on_loaded)
+                    except Exception:
+                        pass
+                    if _ok and hasattr(_w, "run_js"):
+                        _w.run_js(_js)
+                try:
+                    core.loadFinished.connect(_on_loaded)
+                except Exception:
+                    ed_widget.run_js(js)
+                return
+        if hasattr(ed_widget, "run_js"):
+            ed_widget.run_js(js)
+        elif hasattr(ed_widget, "setPlainText"):
+            ed_widget.setPlainText(new_text)
+
     def goto_line(self, path, line, col=None):
         if path not in self.files:
             return

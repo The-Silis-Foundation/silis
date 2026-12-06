@@ -17,9 +17,53 @@
             border-left: 3px solid #4a9cff !important;
             transition: background 1.5s ease-out;
         }
+        /* Cursor-style live MCP diff highlights */
+        .silis-mcp-added-line {
+            background: rgba(46, 160, 67, 0.18) !important;
+            border-left: 3px solid #3fb950 !important;
+        }
+        .silis-mcp-modified-line {
+            background: rgba(56, 139, 253, 0.18) !important;
+            border-left: 3px solid #58a6ff !important;
+        }
+        #silis-mcp-banner {
+            display: none;
+            position: fixed;
+            top: 10px;
+            right: 22px;
+            z-index: 9999;
+            align-items: center;
+            gap: 10px;
+            padding: 5px 10px;
+            border-radius: 6px;
+            background: rgba(24, 28, 34, 0.94);
+            border: 1px solid #30363d;
+            color: #e6edf3;
+            font-family: system-ui, -apple-system, sans-serif;
+            font-size: 12px;
+            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+            pointer-events: auto;
+        }
+        #silis-mcp-banner .mcp-keep-btn {
+            background: #238636;
+            color: #ffffff;
+            border: 0;
+            border-radius: 4px;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        #silis-mcp-banner .mcp-keep-btn:hover {
+            background: #2ea043;
+        }
     </style>
 </head>
 <body>
+    <div id="silis-mcp-banner">
+        <span id="silis-mcp-summary"></span>
+        <button type="button" class="mcp-keep-btn" onclick="window.clearMcpHighlights()">Keep</button>
+    </div>
     <div id="container"></div>
     <script>
         // All values below are injected at runtime by Python — do NOT hardcode any of these.
@@ -32,6 +76,94 @@
 
         var _docText = '';
         var _editorReady = false;
+        var _mcpDecorations = [];
+        var _pendingMcpEdit = null;
+        var _applyingMcpEdit = false;
+
+        function _decodeB64Utf8(b64) {
+            try {
+                return decodeURIComponent(escape(atob(b64)));
+            } catch(e) {
+                try {
+                    return atob(b64);
+                } catch(e2) {
+                    return b64;
+                }
+            }
+        }
+
+        window.clearMcpHighlights = function() {
+            if (editor && _editorReady) {
+                _mcpDecorations = editor.deltaDecorations(_mcpDecorations, []);
+            }
+            var banner = document.getElementById('silis-mcp-banner');
+            if (banner) banner.style.display = 'none';
+        };
+
+        window.applyMcpEdit = function(b64Text, addedLines, modifiedLines, summary) {
+            var newText = _decodeB64Utf8(b64Text);
+            _docText = newText;
+            if (!(editor && _editorReady)) {
+                _pendingMcpEdit = {
+                    b64Text: b64Text,
+                    addedLines: addedLines || [],
+                    modifiedLines: modifiedLines || [],
+                    summary: summary || 'MCP edit'
+                };
+                return;
+            }
+            _pendingMcpEdit = null;
+            var added = Array.isArray(addedLines) ? addedLines : [];
+            var modified = Array.isArray(modifiedLines) ? modifiedLines : [];
+            var firstLine = 1;
+            if (added.length > 0) firstLine = parseInt(added[0], 10) || 1;
+            else if (modified.length > 0) firstLine = parseInt(modified[0], 10) || 1;
+
+            _applyingMcpEdit = true;
+            try {
+                var model = editor.getModel();
+                if (model) {
+                    var maxLine = Math.max(1, newText.split('\n').length);
+                    var safeLine = Math.min(Math.max(1, firstLine), maxLine);
+                    editor.executeEdits(
+                        'silis-mcp',
+                        [{ range: model.getFullModelRange(), text: newText, forceMoveMarkers: true }],
+                        [new monaco.Selection(safeLine, 1, safeLine, 1)]
+                    );
+                } else {
+                    editor.setValue(newText);
+                }
+                var decs = [];
+                for (var i = 0; i < added.length; i++) {
+                    var ln = parseInt(added[i], 10);
+                    if (ln >= 1) {
+                        decs.push({
+                            range: new monaco.Range(ln, 1, ln, 1),
+                            options: { isWholeLine: true, className: 'silis-mcp-added-line' }
+                        });
+                    }
+                }
+                for (var j = 0; j < modified.length; j++) {
+                    var mln = parseInt(modified[j], 10);
+                    if (mln >= 1) {
+                        decs.push({
+                            range: new monaco.Range(mln, 1, mln, 1),
+                            options: { isWholeLine: true, className: 'silis-mcp-modified-line' }
+                        });
+                    }
+                }
+                _mcpDecorations = editor.deltaDecorations(_mcpDecorations, decs);
+                editor.revealLineInCenter(firstLine);
+                var banner = document.getElementById('silis-mcp-banner');
+                var sumEl = document.getElementById('silis-mcp-summary');
+                if (banner && sumEl) {
+                    sumEl.textContent = summary || 'MCP edit';
+                    banner.style.display = 'flex';
+                }
+            } finally {
+                _applyingMcpEdit = false;
+            }
+        };
 
         // Immediately available fallbacks so getText/setText never throw or return blank prematurely
         window.setText = function(b64) {
@@ -261,7 +393,11 @@
                 }
 
                 // Sync text if setText was called during initialization
-                if (_docText && editor.getValue() !== _docText) {
+                if (_pendingMcpEdit) {
+                    var pm = _pendingMcpEdit;
+                    _pendingMcpEdit = null;
+                    window.applyMcpEdit(pm.b64Text, pm.addedLines, pm.modifiedLines, pm.summary);
+                } else if (_docText && editor.getValue() !== _docText) {
                     editor.setValue(_docText);
                 }
 
@@ -315,6 +451,9 @@
                 // Continuously keep _docText in sync with user edits & notify dirty state
                 editor.onDidChangeModelContent(function() {
                     _docText = editor.getValue();
+                    if (!_applyingMcpEdit) {
+                        window.clearMcpHighlights();
+                    }
                     notifyDocEdited();
                 });
             });

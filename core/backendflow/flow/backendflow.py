@@ -551,16 +551,18 @@ class BackendWidget(QWidget):
         dlg.setWindowTitle("Backend Flow Stage Settings")
         dlg.resize(540, 420)
         lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
         tabs = QTabWidget(dlg)
 
         # Tab 1: Place
-        t_place = QWidget(); fl_p = QFormLayout(t_place)
+        t_place = QWidget(); fl_p = QFormLayout(t_place); fl_p.setContentsMargins(12, 12, 12, 12); fl_p.setSpacing(8)
         sp_place_dens = QDoubleSpinBox(); sp_place_dens.setRange(0.05, 0.99); sp_place_dens.setSingleStep(0.05); sp_place_dens.setValue(float(getattr(spec, "place_density", 0.60) or 0.60))
         fl_p.addRow("Target Density:", sp_place_dens)
         tabs.addTab(t_place, "Place")
 
         # Tab 2: CTS & Clock NDR
-        t_cts = QWidget(); fl_c = QFormLayout(t_cts)
+        t_cts = QWidget(); fl_c = QFormLayout(t_cts); fl_c.setContentsMargins(12, 12, 12, 12); fl_c.setSpacing(8)
         ed_ndr = QLineEdit(str(getattr(spec, "ndr_rule", "") or ""))
         cmb_clk_min = QComboBox(); cmb_clk_min.addItems(mstack)
         if getattr(spec, "clock_min_layer", None) in mstack: cmb_clk_min.setCurrentText(spec.clock_min_layer)
@@ -572,7 +574,7 @@ class BackendWidget(QWidget):
         tabs.addTab(t_cts, "CTS & Clock NDR")
 
         # Tab 3: Route & Layers
-        t_route = QWidget(); fl_r = QFormLayout(t_route)
+        t_route = QWidget(); fl_r = QFormLayout(t_route); fl_r.setContentsMargins(12, 12, 12, 12); fl_r.setSpacing(8)
         cmb_rt_bot = QComboBox(); cmb_rt_bot.addItems(mstack)
         if getattr(spec, "bottom_layer", None) in mstack: cmb_rt_bot.setCurrentText(spec.bottom_layer)
         cmb_rt_top = QComboBox(); cmb_rt_top.addItems(mstack)
@@ -584,13 +586,13 @@ class BackendWidget(QWidget):
         tabs.addTab(t_route, "Route & Layers")
 
         # Tab 4: Fill
-        t_fill = QWidget(); fl_f = QFormLayout(t_fill)
+        t_fill = QWidget(); fl_f = QFormLayout(t_fill); fl_f.setContentsMargins(12, 12, 12, 12); fl_f.setSpacing(8)
         chk_fill = QCheckBox("Enable Filler & Decap Insertion"); chk_fill.setChecked(bool(getattr(spec, "enable_fill", True)))
         fl_f.addRow(chk_fill)
         tabs.addTab(t_fill, "Fill")
 
         # Tab 5: DFT
-        t_dft = QWidget(); fl_d = QFormLayout(t_dft)
+        t_dft = QWidget(); fl_d = QFormLayout(t_dft); fl_d.setContentsMargins(12, 12, 12, 12); fl_d.setSpacing(8)
         chk_dft = QCheckBox("Enable Scan Chain / DFT"); chk_dft.setChecked(bool(getattr(spec, "enable_dft", False)))
         fl_d.addRow(chk_dft)
         tabs.addTab(t_dft, "DFT")
