@@ -283,3 +283,14 @@ class MCPJobManager:
             if rec["status"] in ("PENDING", "RUNNING"):
                 rec["message"] = "Cancellation requested"
         return self.get_status(job_id)
+
+    def wait(self, job_id: str, timeout_s: float = 30.0, tail_lines: int = 30) -> Dict[str, Any]:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if not rec:
+                raise KeyError(f"Unknown job_id '{job_id}'")
+            done_ev = rec.get("_done_ev")
+        wait_t = max(1.0, min(180.0, float(timeout_s)))
+        if done_ev is not None:
+            done_ev.wait(timeout=wait_t)
+        return self.get_status(job_id, tail_lines=tail_lines)

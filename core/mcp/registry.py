@@ -21,6 +21,20 @@ except Exception:
     QApplication = None
 
 from .jobs import MCPJobManager, decode_eda_error
+from .flow_state import compute_flow_state
+from .workspace import (
+    handle_define_rtl,
+    handle_define_tb,
+    handle_define_sdc,
+    handle_write_upf,
+    handle_write_pin_config,
+    handle_workspace_file,
+    jail_path,
+)
+from .wave_verify import handle_rtl_verify
+
+
+_HIDDEN_ALIAS_TOOLS = frozenset({"sdc_configure", "rtl_synth", "rtl_simulate", "frontend_view"})
 
 
 if QObject is not object and pyqtSignal is not None:
@@ -391,6 +405,7 @@ class SilisMCPContext:
             "duration_s": round(time.time() - t0, 3),
             "gui_view": gui_view or (getattr(self.ide, "_agent_view_state", None) if self.ide else None),
             "qor": qor,
+            "flow_state": compute_flow_state(proj, pipe),
         }
         if gui_timeout:
             env["gui_sync_timeout"] = True
@@ -405,6 +420,7 @@ class SilisMCPContext:
         return [
             {"name": name, "description": desc, "inputSchema": schema}
             for name, (desc, schema, _) in self._tools.items()
+            if name not in _HIDDEN_ALIAS_TOOLS
         ]
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -1254,7 +1270,7 @@ class SilisMCPContext:
                 "No RTL files registered on project. Call sources_manage(action='add', kind='rtl', "
                 "filename='<name>.v', content=...) or paths=[...] before running flow_run(steps=['synth'])."
             )
-        wait_s = float(args.get("wait_seconds", 15.0))
+        wait_s = float(args.get("wait_seconds", 30.0))
 
         def _run(prog, cancel):
             n = len(steps)
@@ -1367,13 +1383,21 @@ class SilisMCPContext:
             except Exception:
                 pass
         if action == "list":
-            return {"ok": True, "jobs": self.jobs.list_jobs(), **qor_gates}
-        if action not in ("status", "cancel", "kill"):
-            raise ValueError(f"Unsupported job_control action '{action}'. Use 'status', 'list', or 'cancel'/'kill'.")
+            return {"ok": True, "jobs": self.jobs.list_jobs(), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
+        if action not in ("status", "wait", "cancel", "kill"):
+            raise ValueError(f"Unsupported job_control action '{action}'. Use 'status', 'wait', 'list', or 'cancel'/'kill'.")
         jid = args["job_id"]
         if action in ("cancel", "kill"):
-            return {"ok": True, "job": self.jobs.cancel(jid), **qor_gates}
-        return {"ok": True, "job": self.jobs.get_status(jid, tail_lines=int(args.get("tail_lines", 30))), **qor_gates}
+            return {"ok": True, "job": self.jobs.cancel(jid), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
+        if action == "wait":
+            timeout_s = max(1.0, min(180.0, float(args.get("timeout_s", 30.0))))
+            return {
+                "ok": True,
+                "job": self.jobs.wait(jid, timeout_s=timeout_s, tail_lines=int(args.get("tail_lines", 30))),
+                "flow_state": compute_flow_state(proj, pipe),
+                **qor_gates,
+            }
+        return {"ok": True, "job": self.jobs.get_status(jid, tail_lines=int(args.get("tail_lines", 30))), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
 
     def _t_checkpoint(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
@@ -1656,6 +1680,165 @@ class SilisMCPContext:
         )
         return self._envelope("gui_focus", t0, gui_view=gv)
 
+    def _t_define_rtl(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_rtl_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_rtl")
+        try:
+            res = handle_define_rtl(self, proj, args)
+            gv = res.pop("gui_view", None)
+            return self._envelope("define_rtl", t0, res, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_define_tb(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_tb_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_tb")
+        try:
+            res = handle_define_tb(self, proj, args)
+            gv = res.pop("gui_view", None)
+            return self._envelope("define_tb", t0, res, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_define_sdc(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_sdc_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_sdc")
+        try:
+            res = handle_define_sdc(self, proj, args)
+            gv = res.pop("gui_view", None)
+            return self._envelope("define_sdc", t0, res, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_write_upf(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_upf_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "write_upf")
+        try:
+            res = handle_write_upf(self, proj, pipe, args)
+            if not res.get("ok", True):
+                return res
+            gv = res.pop("gui_view", None)
+            return self._envelope("write_upf", t0, res, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_write_pin_config(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_pin_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "write_pin_config")
+        try:
+            res = handle_write_pin_config(self, proj, pipe, args)
+            gv = res.pop("gui_view", None)
+            return self._envelope("write_pin_config", t0, res, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _t_workspace_file(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        action = args.get("action", "")
+        if action in ("patch", "delete"):
+            import uuid as _uuid
+            _lock_owner = f"sync_ws_{_uuid.uuid4().hex[:8]}"
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_file_{action}")
+            try:
+                res = handle_workspace_file(self, proj, args)
+            finally:
+                self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+        else:
+            res = handle_workspace_file(self, proj, args)
+        return self._envelope(f"workspace_{action}", t0, res)
+
+    def _t_rtl_verify(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, pipe = self._require_project()
+        res = handle_rtl_verify(self, proj, pipe, args)
+        if args.get("action") == "simulate":
+            return res
+        gv = res.pop("gui_view", None)
+        return self._envelope(f"rtl_verify_{args.get('action')}", t0, res, gui_view=gv)
+
+    def _t_def_inspect(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        proj, _ = self._require_project()
+        from core.sdk.def_inspector import DefInspector
+        import re as _re
+
+        action = args["action"]
+        stage = (args.get("stage") or "auto").lower()
+        if args.get("def_path"):
+            def_p = jail_path(proj.root_dir, args["def_path"])
+        elif stage == "preview":
+            def_p = os.path.join(proj.results_dir, ".fps_preview.def")
+        elif stage == "auto":
+            def_p = proj.get_def()
+        else:
+            def_p = proj.get_def(stage=stage)
+        if not def_p or not os.path.isfile(def_p):
+            raise FileNotFoundError(f"No DEF file found for stage '{stage}'.")
+
+        upf_p = jail_path(proj.root_dir, args["upf_path"]) if args.get("upf_path") else proj.get_upf_file()
+        max_items = max(1, min(200, int(args.get("max_items", 25))))
+        halo_um = float(args.get("halo_um", 10.0))
+        chan_um = float(args.get("channel_tracks_um", 15.0))
+        insp = DefInspector(def_p, pdk_name=getattr(proj, "pdk", None))
+
+        def _cap_lists(obj: Any) -> Any:
+            if isinstance(obj, list):
+                return obj[:max_items]
+            if isinstance(obj, dict):
+                return {k: (_cap_lists(v) if k != "density_heatmap" else v[:10]) for k, v in obj.items()}
+            return obj
+
+        if action == "summary":
+            out = {"summary": insp.get_summary()}
+        elif action == "check":
+            out = {"check": _cap_lists(insp.check_collisions_and_drc(halo_um=halo_um, channel_tracks_um=chan_um))}
+        elif action == "pdn":
+            out = {"pdn": _cap_lists(insp.check_pdn_continuity_and_domains(upf_path=upf_p))}
+        elif action == "placement":
+            out = {"placement": _cap_lists(insp.audit_standard_cell_placement(upf_path=upf_p))}
+        elif action == "trace_electrons":
+            out = {"trace_electrons": _cap_lists(insp.trace_electrons(upf_path=upf_p))}
+        elif action == "verify_all":
+            out = {
+                "summary": insp.get_summary(),
+                "check": _cap_lists(insp.check_collisions_and_drc(halo_um=halo_um, channel_tracks_um=chan_um)),
+                "pdn": _cap_lists(insp.check_pdn_continuity_and_domains(upf_path=upf_p)),
+                "placement": _cap_lists(insp.audit_standard_cell_placement(upf_path=upf_p)),
+                "trace_electrons": _cap_lists(insp.trace_electrons(upf_path=upf_p)),
+            }
+        elif action == "map":
+            w = max(20, min(160, int(args.get("width", 64))))
+            h = max(10, min(80, int(args.get("height", 26))))
+            out = {"ascii_map": insp.render_ascii_floorplan(width_chars=w, height_chars=h)}
+        elif action == "components":
+            insts = insp.get_placed_instances(filter_macros=bool(args.get("macros_only", False)))
+            pat = args.get("pattern")
+            if pat:
+                rx = _re.compile(pat, _re.IGNORECASE)
+                insts = [i for i in insts if rx.search(i["name"]) or rx.search(i["master"])]
+            lim = max(1, min(200, int(args.get("limit", 50))))
+            out = {"total_matching": len(insts), "components": insts[:lim]}
+        else:
+            raise ValueError(f"Unsupported def_inspect action '{action}'.")
+
+        return self._envelope(f"def_inspect_{action}", t0, {"def_path": def_p, "max_items": max_items, **out})
+
     def _build_tools(self) -> Dict[str, Tuple[str, Dict[str, Any], Callable[[Dict[str, Any]], Any]]]:
         def _obj(props: Dict[str, Any], req: Optional[List[str]] = None) -> Dict[str, Any]:
             s: Dict[str, Any] = {"type": "object", "properties": props}
@@ -1808,10 +1991,115 @@ class SilisMCPContext:
                 "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"}, "num_r_ports": {"type": "integer"},
                 "num_w_ports": {"type": "integer"},
             }, ["steps"]), self._t_flow_run),
-            "job_control": ("Inspect, tail, list, or cancel/kill asynchronous EDA jobs.", _obj({
-                "action": {"type": "string", "enum": ["status", "list", "cancel", "kill"]},
+            "job_control": ("Inspect, wait on, tail, list, or cancel/kill asynchronous EDA jobs.", _obj({
+                "action": {"type": "string", "enum": ["status", "wait", "list", "cancel", "kill"]},
                 "job_id": {"type": "string"}, "tail_lines": {"type": "integer"},
+                "timeout_s": {"type": "number"},
             }, ["action"]), self._t_job_control),
+            "define_rtl": ("Write a Verilog/SV/VHDL source file under rtl/, register in silis.silisproj, and run inline Verilator lint.", _obj({
+                "filename": {"type": "string"}, "content": {"type": "string"},
+                "subdir": {"type": "string"},
+                "language": {"type": "string", "enum": ["auto", "verilog", "sv", "vhdl"]},
+                "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"},
+                "lint": {"type": "boolean"}, "lint_strict": {"type": "boolean"},
+                "defines": {"type": "object"}, "include_dirs": {"type": "array", "items": {"type": "string"}},
+                "overwrite": {"type": "boolean"}, "return_ast_summary": {"type": "boolean"},
+            }, ["filename", "content"]), self._t_define_rtl),
+            "define_tb": ("Write a testbench under tb/, register in silis.silisproj, check $dumpfile/$finish, and run lint.", _obj({
+                "filename": {"type": "string"}, "content": {"type": "string"},
+                "subdir": {"type": "string"},
+                "language": {"type": "string", "enum": ["auto", "verilog", "sv", "vhdl"]},
+                "register": {"type": "boolean"}, "lint": {"type": "boolean"},
+                "defines": {"type": "object"}, "check_dump": {"type": "boolean"},
+                "check_finish": {"type": "boolean"}, "overwrite": {"type": "boolean"},
+            }, ["filename", "content"]), self._t_define_tb),
+            "define_sdc": ("Write IEEE 1497 SDC constraints (raw content or structured clocks/delays) under constr/ and validate port names.", _obj({
+                "filename": {"type": "string"}, "content": {"type": "string"},
+                "clocks": {"type": "array", "items": _obj({
+                    "name": {"type": "string"}, "port": {"type": "string"}, "pin": {"type": "string"},
+                    "period_ns": {"type": "number"}, "period": {"type": "number"},
+                    "waveform": {"type": "array", "items": {"type": "number"}}, "uncertainty_ns": {"type": "number"},
+                }, ["name"])},
+                "clock_port": {"type": "string"}, "period_ns": {"type": "number"},
+                "input_delay_ns": {"type": "number"}, "output_delay_ns": {"type": "number"},
+                "false_paths": {"type": "array", "items": {"type": "object"}},
+                "max_fanout": {"type": "integer"}, "max_transition": {"type": "number"}, "load_pf": {"type": "number"},
+                "clock_groups": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                "validate_ports": {"type": "boolean"}, "set_primary": {"type": "boolean"}, "overwrite": {"type": "boolean"},
+            }), self._t_define_sdc),
+            "write_upf": ("Write IEEE 1801 UPF power intent under power/, validate PDK capabilities & instances, and stage domains.", _obj({
+                "filename": {"type": "string"}, "content": {"type": "string"},
+                "domains": {"type": "array", "items": {"type": "object"}},
+                "supplies": {"type": "object"}, "psts": {"type": "array", "items": {"type": "object"}},
+                "isolation": {"type": "array", "items": {"type": "object"}},
+                "level_shifters": {"type": "array", "items": {"type": "object"}},
+                "power_switches": {"type": "array", "items": {"type": "object"}},
+                "validate_pdk": {"type": "boolean"}, "validate_instances": {"type": "boolean"},
+                "stage_into_flow": {"type": "boolean"}, "overwrite": {"type": "boolean"},
+            }), self._t_write_upf),
+            "write_pin_config": (
+                "Write Silis pin_order.cfg under io/ using Silis directive syntax: edge headers '#NORTH', '#SOUTH', '#EAST', '#WEST' "
+                "(aliases '#N'/'#S'/'#E'/'#W') with one pin name or regex per line, plus optional '# @bus_sort', '# @min_distance <um>', "
+                "and '$pins' / pad entries. Validates against top-module ports and stages pin_order_file into IOSpec.",
+                _obj({
+                    "filename": {"type": "string"}, "content": {"type": "string"},
+                    "edges": {"type": "object", "description": "Dict mapping N/S/E/W to list of pin names"},
+                    "min_distance": {"type": "number"}, "bus_sort": {"type": "boolean"},
+                    "pad_entries": {"type": "array", "items": {"type": "string"}},
+                    "validate_directives": {"type": "boolean"}, "validate_against_ports": {"type": "boolean"},
+                    "stage_into_io": {"type": "boolean"}, "overwrite": {"type": "boolean"},
+                }), self._t_write_pin_config,
+            ),
+            "workspace_file": ("Shell-free jailed file operations: list, read, patch, search, stat, delete, read_ast, read_symbol.", _obj({
+                "action": {"type": "string", "enum": ["list", "read", "patch", "search", "stat", "delete", "read_ast", "read_symbol"]},
+                "path": {"type": "string"}, "subdir": {"type": "string"}, "glob": {"type": "string"},
+                "max_depth": {"type": "integer"}, "include_artifacts": {"type": "boolean"},
+                "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+                "max_lines": {"type": "integer"}, "with_line_numbers": {"type": "boolean"},
+                "old_text": {"type": "string"}, "new_text": {"type": "string"},
+                "edits": {"type": "array", "items": _obj({"old_text": {"type": "string"}, "new_text": {"type": "string"}}, ["old_text", "new_text"])},
+                "expected_sha256": {"type": "string"}, "replace_all": {"type": "boolean"}, "dry_run": {"type": "boolean"},
+                "pattern": {"type": "string"}, "regex": {"type": "boolean"}, "case_sensitive": {"type": "boolean"},
+                "context_lines": {"type": "integer"}, "max_hits": {"type": "integer"},
+                "module": {"type": "string"}, "filter_kinds": {"type": "array", "items": {"type": "string"}},
+                "format": {"type": "string", "enum": ["tree", "json"]},
+                "include_lines": {"type": "boolean"}, "include_ports": {"type": "boolean"},
+                "symbol": {"type": "string"},
+                "kind": {"type": "string", "enum": ["any", "module", "function", "task", "always", "instance", "typedef", "param", "package", "interface"]},
+            }, ["action"]), self._t_workspace_file),
+            "rtl_verify": ("Unified Verilator lint, simulation, and VCD/FST waveform debugger (wave_signals, wave_sample, wave_find, wave_window, wave_assert).", _obj({
+                "action": {"type": "string", "enum": ["lint", "simulate", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
+                "files": {"type": "array", "items": {"type": "string"}}, "strict": {"type": "boolean"},
+                "defines": {"type": "object"}, "top_tb": {"type": "string"},
+                "plusargs": {"type": "array", "items": {"type": "string"}},
+                "timeout_sec": {"type": "number"}, "wait_seconds": {"type": "number"},
+                "trace": {"type": "boolean"}, "coverage": {"type": "boolean"},
+                "wave_path": {"type": "string"}, "scope": {"type": "string"}, "pattern": {"type": "string"},
+                "max_signals": {"type": "integer"}, "signals": {"type": "array", "items": {"type": "string"}},
+                "at_time": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "times": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}},
+                "radix": {"type": "string", "enum": ["hex", "bin", "dec", "signed"]},
+                "signal": {"type": "string"}, "expr": {"type": "string"},
+                "edge": {"type": "string", "enum": ["any", "posedge", "negedge", "change"]},
+                "value": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                "t_start": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "t_end": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "occurrence": {"type": "string", "enum": ["first", "last", "all"]},
+                "limit": {"type": "integer"}, "clock": {"type": "string"},
+                "context_signals": {"type": "array", "items": {"type": "string"}},
+                "context_cycles": {"type": "integer"},
+                "max_rows": {"type": "integer"}, "changes_only": {"type": "boolean"},
+                "checks": {"type": "array", "items": {"type": "object"}},
+            }, ["action"]), self._t_rtl_verify),
+            "def_inspect": ("Deep physical DEF inspection via DefInspector (summary, check, pdn, placement, trace_electrons, verify_all, map, components).", _obj({
+                "action": {"type": "string", "enum": ["summary", "check", "pdn", "placement", "trace_electrons", "verify_all", "map", "components"]},
+                "stage": {"type": "string", "enum": ["auto", "preview", "floorplan", "placed", "cts", "routed", "filled"]},
+                "def_path": {"type": "string"}, "upf_path": {"type": "string"},
+                "halo_um": {"type": "number"}, "channel_tracks_um": {"type": "number"},
+                "pattern": {"type": "string"}, "macros_only": {"type": "boolean"},
+                "limit": {"type": "integer"}, "max_items": {"type": "integer"},
+                "width": {"type": "integer"}, "height": {"type": "integer"},
+            }, ["action"]), self._t_def_inspect),
             "checkpoint": ("Save, restore, stash, or undo physical design DB checkpoints.", _obj({
                 "action": {"type": "string", "enum": ["save", "restore", "stash", "undo"]},
                 "tag": {"type": "string"},

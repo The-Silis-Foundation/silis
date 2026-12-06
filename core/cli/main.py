@@ -275,7 +275,7 @@ def handle_cli(args_list):
     # Interactive Shell mode
     parser.add_argument("-i", "--shell", "--interactive", dest="interactive_shell", nargs="?", const="__DEFAULT__",
                         help="Launch interactive Silis TUI shell with tab autocomplete for all Silis & TCL commands")
-
+    parser.add_argument("--install-sdk", action="store_true", help="Install host Python SDK bridge and CLI symlink")
     parser.add_argument("-h", "--help", action="store_true", help="Show this help message")
 
     # Check if any known CLI command was passed
@@ -286,7 +286,7 @@ def handle_cli(args_list):
         "--export-stil", "--export-tb", "--run-fill", "--run-gds", "--run-lvs", "--run-gls",
         "--export-sdf", "--tapeout", "--run-tapeout", "--run-all", "--step",
         "--projects", "--list", "--register", "--unregister", "--mcp-bridge",
-        "-i", "--shell", "--interactive", "-h", "--help"
+        "--install-sdk", "-i", "--shell", "--interactive", "-h", "--help"
     ]
     if not any(arg in known_flags for arg in args_list):
         return False
@@ -294,12 +294,50 @@ def handle_cli(args_list):
 
     args, unknown = parser.parse_known_args(args_list)
 
+    if args.install_sdk:
+        from core.sdk_installer import install_host_sdk_bridge
+        install_host_sdk_bridge()
+        return True
+
     if args.mcp_bridge:
         from core.mcp.protocol import run_stdio_bridge
         sys.exit(run_stdio_bridge(args.mcp_bridge, token=args.mcp_token))
 
     if args.help:
-        parser.print_help()
+        print(
+            "Silis - ASIC Physical Design Studio, MCP Server, Python SDK & Headless Flow CLI\n\n"
+            "1. MCP Server & Python SDK:\n"
+            "  silis -mcp [-p PORT] [--mcp-token TOKEN] [PROJECT]   Start Streamable HTTP MCP server (default 127.0.0.1:8765)\n"
+            "  silis --mcp-bridge URL [--mcp-token TOKEN]           Stdio-to-HTTP JSON-RPC relay for stdio MCP clients\n"
+            "  silis --install-sdk                                  Install host Python SDK bridge (silis.pth) & CLI symlink\n"
+            "  silis <script.py>                                    Execute a Python SDK automation script\n\n"
+            "2. PDK Management (SSA):\n"
+            "  silis lspdk [--remote]                               List installed or remote SSA PDKs\n"
+            "  silis pdk list [--remote]                            List PDKs\n"
+            "  silis pdk info <pdk_id>                              Show PDK metadata\n"
+            "  silis pdk sync                                       Sync PDK manifests from silis-pdk-configs\n"
+            "  silis pdk verify <pdk_id> [--shallow]                Verify PDK LEF/Liberty/OpenROAD/Yosys setup\n"
+            "  silis pdk macros <pdk_id>                            List installed IP & OpenRAM macros for PDK\n"
+            "  silis pdk migrate [--dry-run | --apply]              Migrate legacy Volare PDKs to SSA layout\n"
+            "  silis pdk install <pdk_id> [--from-path DIR] [--set-default] [-y]\n"
+            "  silis pdk use <pdk_id>                               Set default active SSA PDK\n\n"
+            "3. Project & Headless Flow:\n"
+            "  silis --init [NAME] [--rtl ...] [--tb ...] [--sdc ...] [--pdk PDK] [--top TOP] [--macro ...]\n"
+            "  silis --projects | --list                            List registered projects\n"
+            "  silis --register PATH | --unregister TARGET ...      Manage project registry\n"
+            "  silis --step STEP [PROJECT]                          Run flow stage (synth, floorplan, place, cts, route, ...)\n"
+            "  silis --run-synth | --run-init | --run-floorplan | --run-tapcells | --run-pdn | --run-iopins [PROJECT]\n"
+            "  silis --run-place | --run-cts | --run-route | --run-fill | --run-gds [PROJECT]\n"
+            "  silis --run-sta | --run-pat | --run-drc | --run-antenna | --run-dft | --run-lvs | --run-gls [PROJECT]\n"
+            "  silis --tapeout | --run-tapeout | --run-all [PROJECT]\n"
+            "  Floorplan/TCL/DFT overrides:\n"
+            "    --die-area 'x1 y1 x2 y2'  --core-margin UM  --fence SPEC  --region SPEC  --blockage SPEC\n"
+            "    --tcl [PATH]  --dft  --export-stil PATH  --export-tb PATH  --export-sdf [PATH]\n\n"
+            "4. Interactive Shell & GUI:\n"
+            "  silis -i | --shell | --interactive [PROJECT]         Launch interactive ASIC shell (REPL)\n"
+            "  silis [PROJECT] [--backend | --bend]                 Launch Silis Studio GUI\n"
+            "  silis -h | --help                                    Show this help message\n"
+        )
         try:
             sys.stdout.flush()
         except Exception:

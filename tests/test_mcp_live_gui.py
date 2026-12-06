@@ -187,7 +187,7 @@ class TestSilisMCPLiveGUI(unittest.TestCase):
         _, _, tools_res = _rpc(self.mcp_url, "tools/list", req_id=2)
         tool_names = {t["name"] for t in tools_res["result"]["tools"]}
         for required in (
-            "project_manage", "sources_manage", "sdc_configure", "floorplan_patch",
+            "project_manage", "sources_manage", "define_sdc", "floorplan_patch",
             "power_intent", "enquire_core_budget", "enquire_power_domain_utilization",
             "enquire_fence_or_region", "inspect_hierarchy_and_netlist", "inspect_qor",
             "get_gui_snapshot", "gui_focus", "decode_eda_error", "flow_run", "job_control",
