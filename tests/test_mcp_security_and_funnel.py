@@ -450,6 +450,212 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_07_persistent_oauth_reconnect_refresh_and_revoke(self):
+        import base64
+        import hashlib
+        import http.client
+        import json
+        import re
+        import stat
+        import urllib.parse
+        from mcp.oauth import LocalOAuth2Provider, list_oauth_clients, revoke_oauth_clients
+        from mcp.protocol import SilisMCPServer
+        from mcp.registry import SilisMCPContext
+
+        with tempfile.TemporaryDirectory(prefix="silis_3d_oauth_") as td:
+            state_file = os.path.join(td, "mcp_oauth_state.json")
+            issuer = "https://reconnect-test.tailnet.ts.net"
+            redir = "https://chatgpt.com/connector_platform_oauth_redirect"
+            verifier = "reconnect_pkce_verifier_string_0123456789"
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+            ctx1 = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx1)
+            oauth1 = LocalOAuth2Provider(issuer=issuer, pin="ABCD-2345", state_path=state_file)
+            srv1 = SilisMCPServer(context=ctx1, port=0, oauth_provider=oauth1)
+            port1 = srv1.start()
+            try:
+                c_reg = http.client.HTTPConnection("127.0.0.1", port1, timeout=5)
+                c_reg.request(
+                    "POST",
+                    "/oauth/register",
+                    body=json.dumps({"client_name": "ChatGPT-Persist", "redirect_uris": [redir]}),
+                    headers={"Content-Type": "application/json"},
+                )
+                reg = json.loads(c_reg.getresponse().read().decode())
+                c_reg.close()
+                cid = reg["client_id"]
+
+                q = urllib.parse.urlencode({
+                    "client_id": cid, "redirect_uri": redir, "response_type": "code",
+                    "code_challenge": challenge, "code_challenge_method": "S256",
+                    "resource": f"{issuer}/mcp",
+                })
+                cg = http.client.HTTPConnection("127.0.0.1", port1, timeout=5)
+                cg.request("GET", f"/oauth/authorize?{q}")
+                page = cg.getresponse().read().decode()
+                cg.close()
+                csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', page).group(1)
+
+                cp = http.client.HTTPConnection("127.0.0.1", port1, timeout=5)
+                cp.request(
+                    "POST",
+                    "/oauth/authorize",
+                    body=urllib.parse.urlencode({
+                        "client_id": cid, "redirect_uri": redir, "code_challenge": challenge,
+                        "code_challenge_method": "S256", "pin": "ABCD-2345", "accept_risk": "on",
+                        "csrf_token": csrf, "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                rp = cp.getresponse()
+                self.assertEqual(rp.status, 302)
+                code = urllib.parse.parse_qs(urllib.parse.urlparse(rp.getheader("Location")).query)["code"][0]
+                cp.close()
+
+                ct = http.client.HTTPConnection("127.0.0.1", port1, timeout=5)
+                ct.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "authorization_code", "code": code, "client_id": cid,
+                        "redirect_uri": redir, "code_verifier": verifier, "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                tok_resp = json.loads(ct.getresponse().read().decode())
+                ct.close()
+                access_tok = tok_resp["access_token"]
+                refresh_tok = tok_resp["refresh_token"]
+                self.assertEqual(tok_resp["expires_in"], 86400)
+            finally:
+                srv1.stop()
+
+            # Verify 0o600 permissions and zero plaintext tokens on disk
+            self.assertTrue(os.path.isfile(state_file))
+            self.assertEqual(stat.S_IMODE(os.stat(state_file).st_mode), 0o600)
+            raw_disk = open(state_file, "r", encoding="utf-8").read()
+            self.assertNotIn(access_tok, raw_disk)
+            self.assertNotIn(refresh_tok, raw_disk)
+            self.assertIn(hashlib.sha256(access_tok.encode()).hexdigest(), raw_disk)
+            self.assertIn(hashlib.sha256(refresh_tok.encode()).hexdigest(), raw_disk)
+            self.assertEqual(len(list_oauth_clients(state_file)), 1)
+
+            # Simulated server restart: brand new LocalOAuth2Provider + SilisMCPServer
+            ctx2 = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx2)
+            oauth2 = LocalOAuth2Provider(issuer=issuer, state_path=state_file)
+            self.assertIn("refresh_token", oauth2.authorization_server_metadata()["grant_types_supported"])
+            srv2 = SilisMCPServer(context=ctx2, port=0, oauth_provider=oauth2)
+            port2 = srv2.start()
+            try:
+                # Old access_token succeeds immediately on restarted server
+                cm = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+                cm.request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {access_tok}"},
+                )
+                rm = cm.getresponse()
+                self.assertEqual(rm.status, 200)
+                cm.close()
+
+                # Refresh token exchanges for new access_token & rotates refresh_token
+                cr = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+                cr.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "refresh_token", "refresh_token": refresh_tok,
+                        "client_id": cid, "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                rr = cr.getresponse()
+                self.assertEqual(rr.status, 200)
+                refreshed = json.loads(rr.read().decode())
+                cr.close()
+                self.assertNotEqual(refreshed["access_token"], access_tok)
+                self.assertNotEqual(refreshed["refresh_token"], refresh_tok)
+
+                # Replay of old refresh_token is rejected (400)
+                cr2 = http.client.HTTPConnection("127.0.0.1", port2, timeout=5)
+                cr2.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "refresh_token", "refresh_token": refresh_tok,
+                        "client_id": cid, "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                self.assertEqual(cr2.getresponse().status, 400)
+                cr2.close()
+            finally:
+                srv2.stop()
+
+            # Revoke wipes state and fresh server rejects old token (401)
+            self.assertEqual(revoke_oauth_clients(state_file), 1)
+            self.assertFalse(os.path.exists(state_file))
+            ctx3 = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx3)
+            oauth3 = LocalOAuth2Provider(issuer=issuer, state_path=state_file)
+            srv3 = SilisMCPServer(context=ctx3, port=0, oauth_provider=oauth3)
+            port3 = srv3.start()
+            try:
+                cm3 = http.client.HTTPConnection("127.0.0.1", port3, timeout=5)
+                cm3.request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {refreshed['access_token']}"},
+                )
+                self.assertEqual(cm3.getresponse().status, 401)
+                cm3.close()
+            finally:
+                srv3.stop()
+
+    def test_08_idempotent_tailscale_restart_no_sudo(self):
+        import json
+        from unittest import mock
+        from mcp.tunnel import TailscaleFunnel
+
+        calls = []
+
+        def _fake_run(cmd, **_kw):
+            calls.append(list(cmd))
+            m = mock.MagicMock()
+            if cmd[1:3] == ["status", "--json"]:
+                m.returncode = 0
+                m.stdout = json.dumps({"BackendState": "Running", "Self": {"DNSName": "readybox.tailnet.ts.net."}})
+                m.stderr = ""
+            elif cmd[1:3] == ["funnel", "status"]:
+                m.returncode = 0
+                m.stdout = "https://readybox.tailnet.ts.net\n"
+                m.stderr = ""
+            elif cmd[1:3] == ["debug", "prefs"]:
+                m.returncode = 1
+                m.stdout = ""
+                m.stderr = "permission denied"
+            else:
+                m.returncode = 0
+                m.stdout = ""
+                m.stderr = ""
+            return m
+
+        with tempfile.TemporaryDirectory(prefix="silis_3d_ts_") as td:
+            ts_state = os.path.join(td, "tailscale_state.json")
+            with mock.patch("mcp.tunnel.shutil.which", return_value="/usr/bin/tailscale"), \
+                 mock.patch("mcp.tunnel.subprocess.run", side_effect=_fake_run):
+                tun = TailscaleFunnel(8765, timeout_s=5.0, headless=True, state_path=ts_state)
+                url = tun.prepare()
+                self.assertEqual(url, "https://readybox.tailnet.ts.net")
+                self.assertTrue(os.path.isfile(ts_state))
+
+        self.assertFalse(any("sudo" in c for c in calls), f"Unexpected sudo call: {calls}")
+        self.assertFalse(any("up" in c or "set" in c for c in calls), f"Unexpected up/set call: {calls}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,8 @@ import base64
 import hashlib
 import hmac
 import html
+import json
+import os
 import re
 import secrets
 import sys
@@ -20,10 +22,46 @@ from .security import validate_ai_redirect_uri
 
 
 _PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # Unambiguous uppercase alphanumeric
-_PIN_TTL_S = 600.0        # 10 minutes
-_LOCKOUT_TTL_S = 300.0    # 5 minutes
-_TOKEN_TTL_S = 14400.0    # 4 hours
+_PIN_TTL_S = 600.0          # 10 minutes
+_LOCKOUT_TTL_S = 300.0      # 5 minutes
+_TOKEN_TTL_S = 86400.0      # 24 hours
+_REFRESH_TTL_S = 2592000.0  # 30 days
 _SILIS_REPO_URL = "https://github.com/The-Silis-Foundation/silis"
+
+
+def default_oauth_state_path(state_path: Optional[str] = None) -> str:
+    if state_path:
+        return os.path.abspath(os.path.expanduser(state_path))
+    silis_home = os.environ.get("SILIS_HOME", "").strip()
+    base = os.path.abspath(os.path.expanduser(silis_home)) if silis_home else os.path.expanduser("~/.silis")
+    return os.path.join(base, "mcp_oauth_state.json")
+
+
+def _sha256_hex(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def list_oauth_clients(state_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    path = default_oauth_state_path(state_path)
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        clients = data.get("clients") or {}
+        if isinstance(clients, dict):
+            return list(clients.values())
+    except Exception:
+        pass
+    return []
+
+
+def revoke_oauth_clients(state_path: Optional[str] = None) -> int:
+    path = default_oauth_state_path(state_path)
+    count = len(list_oauth_clients(path))
+    if os.path.isfile(path):
+        os.remove(path)
+    return count
 
 
 def _generate_pairing_code() -> Tuple[str, str]:
@@ -41,10 +79,12 @@ class LocalOAuth2Provider:
         issuer: str,
         pin: Optional[str] = None,
         allowed_ai_hosts: Optional[Iterable[str]] = None,
+        state_path: Optional[str] = None,
     ):
         self.issuer = issuer.rstrip("/")
         self.expected_resource = f"{self.issuer}/mcp"
         self.allowed_ai_hosts = list(allowed_ai_hosts or [])
+        self.state_path = default_oauth_state_path(state_path)
 
         norm_pin = _normalize_code(pin or "")
         if len(norm_pin) >= 6:
@@ -64,7 +104,99 @@ class LocalOAuth2Provider:
         self._clients: Dict[str, Dict[str, Any]] = {}
         self._csrf_tokens: Dict[str, float] = {}
         self._codes: Dict[str, Dict[str, Any]] = {}
-        self._tokens: Dict[str, Dict[str, Any]] = {}  # access_token -> {expires_at, aud}
+        self._tokens: Dict[str, Dict[str, Any]] = {}          # sha256(access_token) -> metadata
+        self._refresh_tokens: Dict[str, Dict[str, Any]] = {}  # sha256(refresh_token) -> metadata
+        self._other_state: Dict[str, Dict[str, Dict[str, Any]]] = {
+            "clients": {},
+            "access_tokens": {},
+            "refresh_tokens": {},
+        }
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if not os.path.isfile(self.state_path):
+            return
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        now = time.time()
+        pruned = False
+        restored_clients = 0
+        for cid, rec in (raw.get("clients") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("issuer") == self.issuer:
+                self._clients[cid] = rec
+                restored_clients += 1
+            else:
+                self._other_state["clients"][cid] = rec
+
+        for htok, rec in (raw.get("access_tokens") or {}).items():
+            if not isinstance(rec, dict) or float(rec.get("expires_at", 0.0)) < now:
+                pruned = True
+                continue
+            if rec.get("issuer") == self.issuer:
+                self._tokens[htok] = rec
+            else:
+                self._other_state["access_tokens"][htok] = rec
+
+        for hrt, rec in (raw.get("refresh_tokens") or {}).items():
+            if not isinstance(rec, dict) or float(rec.get("expires_at", 0.0)) < now:
+                pruned = True
+                continue
+            if rec.get("issuer") == self.issuer:
+                self._refresh_tokens[hrt] = rec
+            else:
+                self._other_state["refresh_tokens"][hrt] = rec
+
+        if pruned:
+            with self._lock:
+                self._save_state_locked()
+
+        if restored_clients > 0:
+            sys.stderr.write(
+                f"[SILIS-MCP] Restored {restored_clients} paired remote client(s) from "
+                f"{self.state_path} (reconnecting clients do not need pairing code)\n"
+            )
+            sys.stderr.flush()
+
+    def _save_state_locked(self) -> None:
+        now = time.time()
+        clients_out = dict(self._other_state["clients"])
+        clients_out.update(self._clients)
+        at_out = {
+            k: v for k, v in {**self._other_state["access_tokens"], **self._tokens}.items()
+            if float(v.get("expires_at", 0.0)) >= now
+        }
+        rt_out = {
+            k: v for k, v in {**self._other_state["refresh_tokens"], **self._refresh_tokens}.items()
+            if float(v.get("expires_at", 0.0)) >= now
+        }
+        payload = {
+            "schema_version": 1,
+            "clients": clients_out,
+            "access_tokens": at_out,
+            "refresh_tokens": rt_out,
+        }
+        parent = os.path.dirname(self.state_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, self.state_path)
+        try:
+            os.chmod(self.state_path, 0o600)
+        except OSError:
+            pass
 
     def _rotate_pin_locked(self) -> None:
         self.pin_digits, self.pin_display = _generate_pairing_code()
@@ -85,7 +217,7 @@ class LocalOAuth2Provider:
             "token_endpoint": f"{self.issuer}/oauth/token",
             "registration_endpoint": f"{self.issuer}/oauth/register",
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none"],
             "authorization_response_iss_parameter_supported": True,
@@ -106,11 +238,14 @@ class LocalOAuth2Provider:
             "client_name": cname,
             "redirect_uris": validated_redirects,
             "token_endpoint_auth_method": "none",
-            "grant_types": ["authorization_code"],
+            "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
+            "issuer": self.issuer,
+            "created_at": time.time(),
         }
         with self._lock:
             self._clients[cid] = rec
+            self._save_state_locked()
         return rec
 
     def _verify_pin(self, user_pin: str) -> str:
@@ -281,8 +416,74 @@ responsibility for all security and operational risk.
         loc = f"{redir}{sep}{urllib.parse.urlencode(q)}"
         return 302, "", loc
 
+    def _mint_tokens_locked(self, client_id: str, resource: str, scope: str = "") -> Dict[str, Any]:
+        now = time.time()
+        access_tok = secrets.token_urlsafe(32)
+        refresh_tok = secrets.token_urlsafe(32)
+        self._tokens[_sha256_hex(access_tok)] = {
+            "client_id": client_id,
+            "issuer": self.issuer,
+            "resource": resource,
+            "aud": resource,
+            "scope": scope,
+            "issued_at": now,
+            "expires_at": now + _TOKEN_TTL_S,
+        }
+        self._refresh_tokens[_sha256_hex(refresh_tok)] = {
+            "client_id": client_id,
+            "issuer": self.issuer,
+            "resource": resource,
+            "scope": scope,
+            "issued_at": now,
+            "expires_at": now + _REFRESH_TTL_S,
+        }
+        self._save_state_locked()
+        return {
+            "access_token": access_tok,
+            "refresh_token": refresh_tok,
+            "token_type": "Bearer",
+            "expires_in": int(_TOKEN_TTL_S),
+        }
+
     def exchange_token(self, form: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
-        if form.get("grant_type") != "authorization_code":
+        gtype = form.get("grant_type", "")
+        if gtype == "refresh_token":
+            rt = form.get("refresh_token", "")
+            cid = form.get("client_id", "")
+            resource = form.get("resource", "")
+            if not rt:
+                return 400, {"error": "invalid_request", "error_description": "Missing refresh_token."}
+            h_rt = _sha256_hex(rt)
+            now = time.time()
+            with self._lock:
+                rrec = self._refresh_tokens.pop(h_rt, None)
+                if not rrec or float(rrec.get("expires_at", 0.0)) < now:
+                    if rrec is not None:
+                        self._save_state_locked()
+                    return 400, {"error": "invalid_grant", "error_description": "Invalid or expired refresh_token."}
+                if rrec.get("issuer") != self.issuer:
+                    self._save_state_locked()
+                    return 400, {"error": "invalid_grant", "error_description": "Issuer mismatch."}
+                if cid and rrec.get("client_id") != cid:
+                    self._save_state_locked()
+                    return 400, {"error": "invalid_grant", "error_description": "client_id mismatch."}
+                if resource:
+                    try:
+                        self._validate_resource_param(resource)
+                    except ValueError as exc:
+                        self._save_state_locked()
+                        return 400, {"error": "invalid_target", "error_description": str(exc)}
+                    if resource.strip().rstrip("/") != rrec.get("resource"):
+                        self._save_state_locked()
+                        return 400, {"error": "invalid_target", "error_description": "resource mismatch."}
+                tok_resp = self._mint_tokens_locked(
+                    client_id=str(rrec.get("client_id") or cid),
+                    resource=str(rrec.get("resource") or self.expected_resource),
+                    scope=str(rrec.get("scope") or ""),
+                )
+            return 200, tok_resp
+
+        if gtype != "authorization_code":
             return 400, {"error": "unsupported_grant_type"}
         code = form.get("code", "")
         cid = form.get("client_id", "")
@@ -311,30 +512,27 @@ responsibility for all security and operational risk.
         if not hmac.compare_digest(computed, rec["code_challenge"]):
             return 400, {"error": "invalid_grant", "error_description": "PKCE code_verifier verification failed."}
 
-        token = secrets.token_urlsafe(32)
         with self._lock:
-            self._tokens[token] = {
-                "expires_at": time.time() + _TOKEN_TTL_S,
-                "aud": rec.get("resource") or self.expected_resource,
-            }
-        return 200, {
-            "access_token": token,
-            "token_type": "Bearer",
-            "expires_in": int(_TOKEN_TTL_S),
-        }
+            tok_resp = self._mint_tokens_locked(
+                client_id=cid,
+                resource=rec.get("resource") or self.expected_resource,
+            )
+        return 200, tok_resp
 
     def verify_bearer_token(self, auth_header: str) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):
             return False
         tok = auth_header[7:].strip()
+        h_tok = _sha256_hex(tok)
         now = time.time()
         with self._lock:
-            rec = self._tokens.get(tok)
+            rec = self._tokens.get(h_tok)
             if rec is None:
                 return False
-            if rec["expires_at"] < now:
-                self._tokens.pop(tok, None)
+            if float(rec.get("expires_at", 0.0)) < now:
+                self._tokens.pop(h_tok, None)
+                self._save_state_locked()
                 return False
-            if rec.get("aud") not in (self.expected_resource, self.issuer):
+            if rec.get("aud", rec.get("resource")) not in (self.expected_resource, self.issuer):
                 return False
             return True

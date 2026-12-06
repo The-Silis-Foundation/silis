@@ -66,7 +66,7 @@ silis/
 
 ## 3. PDK Management Architecture
 
-Silis integrates **Volare** and the internal `PDKManager` / `SSAForge` subsystem:
-- Automatically crawls installed PDKs in standard paths (`$PDK_ROOT`, `~/.volare`, `silis/third-party/pdks`).
+Silis uses the **SSA (Silis Semiconductor Architecture)** `SSAForge` / `PDKSetupAgent` / `PDKManager` subsystem:
+- Automatically discovers and verifies installed SSA PDKs in standard paths (`$PDK_ROOT`, `~/.silis/pdks`, `silis/assets/ssa/pdks`).
 - Resolves Tech LEFs, Standard Cell LEFs, Macro LEFs, and Liberty timing corners (`nom`, `min`, `max`, `ss`, `ff`).
 - Injects resolved paths directly into Yosys synthesis scripts, OpenROAD floorplanning, and SiliconCompiler chip targets without requiring manual path entry.

@@ -28,8 +28,17 @@ _REMOTE_CONSENT_VERSION = "1.0"
 _TAILSCALE_INSTALL_CMD = "curl -fsSL https://tailscale.com/install.sh | sh"
 
 
+def _silis_home_dir() -> str:
+    env_home = os.environ.get("SILIS_HOME", "").strip()
+    return os.path.abspath(os.path.expanduser(env_home)) if env_home else os.path.expanduser("~/.silis")
+
+
 def _default_consent_path() -> str:
-    return os.path.expanduser("~/.silis/remote_consent.json")
+    return os.path.join(_silis_home_dir(), "remote_consent.json")
+
+
+def _default_tailscale_state_path() -> str:
+    return os.path.join(_silis_home_dir(), "tailscale_state.json")
 
 
 def ensure_remote_risk_consent(
@@ -177,13 +186,60 @@ def _query_tailscale_prefs(ts_bin: str) -> dict:
         return {}
 
 
+def _can_manage_funnel_without_sudo(ts_bin: str) -> bool:
+    try:
+        proc = subprocess.run([ts_bin, "funnel", "status"], capture_output=True, text=True, timeout=10)
+        if proc.returncode == 0:
+            return True
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+        if any(tok in out for tok in ("must be root", "operator", "permission denied", "access denied")):
+            return False
+    except Exception:
+        pass
+    return False
+
+
+def _load_tailscale_state(state_path: Optional[str] = None) -> dict:
+    p = state_path or _default_tailscale_state_path()
+    if not os.path.isfile(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_tailscale_state(dns_name: str, operator_configured: bool, state_path: Optional[str] = None) -> None:
+    p = state_path or _default_tailscale_state_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(
+            {
+                "dns_name": dns_name,
+                "operator_configured": bool(operator_configured),
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+            f,
+            indent=2,
+        )
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, p)
+
+
 class TailscaleFunnel:
     """Automated first-run Tailscale Funnel manager for `silis -mcp --tunnel`."""
 
-    def __init__(self, local_port: int, timeout_s: float = 120.0, headless: bool = False):
+    def __init__(self, local_port: int, timeout_s: float = 120.0, headless: bool = False, state_path: Optional[str] = None):
         self.local_port = int(local_port)
         self.timeout_s = float(timeout_s)
         self.headless = bool(headless)
+        self.state_path = state_path
         self.proc: Optional[subprocess.Popen] = None
         self.public_url: Optional[str] = None
         self.ts_bin: Optional[str] = None
@@ -205,13 +261,32 @@ class TailscaleFunnel:
             print(f"[SILIS-MCP] Tailscale is not running (state={backend_state or 'unknown'}). Running: {' '.join(cmd)}")
             subprocess.run(cmd, check=True)
             status = _query_tailscale_status(ts_bin)
+            self_node = status.get("Self") or {}
+            dns_name = str(self_node.get("DNSName") or "").rstrip(".")
+            if dns_name:
+                _save_tailscale_state(dns_name, True, self.state_path)
         else:
-            prefs = _query_tailscale_prefs(ts_bin)
-            op_user = str(prefs.get("OperatorUser") or "")
-            if not is_root and op_user != user:
-                cmd = ["sudo", ts_bin, "set", f"--operator={user}"]
-                print(f"[SILIS-MCP] Granting non-root Tailscale operator permission to '{user}' once...")
-                subprocess.run(cmd, check=True)
+            self_node = status.get("Self") or {}
+            dns_name = str(self_node.get("DNSName") or "").rstrip(".")
+            cached = _load_tailscale_state(self.state_path)
+            already_ready = (
+                is_root
+                or (cached.get("operator_configured") is True and cached.get("dns_name") == dns_name and bool(dns_name))
+                or _can_manage_funnel_without_sudo(ts_bin)
+            )
+            if already_ready:
+                if dns_name and cached.get("dns_name") != dns_name:
+                    _save_tailscale_state(dns_name, True, self.state_path)
+                print(f"[SILIS-MCP] Tailscale ready ({dns_name or 'tailnet'}) — starting Funnel...")
+            else:
+                prefs = _query_tailscale_prefs(ts_bin)
+                op_user = str(prefs.get("OperatorUser") or "")
+                if op_user != user:
+                    cmd = ["sudo", ts_bin, "set", f"--operator={user}"]
+                    print(f"[SILIS-MCP] Granting non-root Tailscale operator permission to '{user}' once...")
+                    subprocess.run(cmd, check=True)
+                if dns_name:
+                    _save_tailscale_state(dns_name, True, self.state_path)
 
         self_node = status.get("Self") or {}
         dns_name = str(self_node.get("DNSName") or "").rstrip(".")

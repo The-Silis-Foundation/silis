@@ -3832,6 +3832,8 @@ if __name__ == "__main__":
     mcp_allow_ai_hosts = []
     mcp_allow_remote_tcl = False
     mcp_accept_remote_risk = False
+    mcp_list_clients = False
+    mcp_revoke_clients = False
     argv_copy = list(sys.argv[1:])
     idx = 0
     while idx < len(argv_copy):
@@ -3856,6 +3858,12 @@ if __name__ == "__main__":
             argv_copy.pop(idx)
         elif arg == "--accept-remote-risk":
             mcp_accept_remote_risk = True
+            argv_copy.pop(idx)
+        elif arg == "--list-clients":
+            mcp_list_clients = True
+            argv_copy.pop(idx)
+        elif arg == "--revoke-clients":
+            mcp_revoke_clients = True
             argv_copy.pop(idx)
         elif arg == "--public-url" and idx + 1 < len(argv_copy):
             mcp_public_url = argv_copy[idx + 1].rstrip("/")
@@ -3886,6 +3894,22 @@ if __name__ == "__main__":
             argv_copy.pop(idx)
         else:
             idx += 1
+
+    if mcp_list_clients:
+        from core.mcp.oauth import default_oauth_state_path, list_oauth_clients
+        clients = list_oauth_clients()
+        if not clients:
+            print(f"[SILIS-MCP] No paired remote OAuth clients stored in {default_oauth_state_path()}.")
+        else:
+            print(f"[SILIS-MCP] Paired remote OAuth clients ({len(clients)}) in {default_oauth_state_path()}:")
+            for c in clients:
+                print(f"  - {c.get('client_id')}  name={c.get('client_name')!r}  issuer={c.get('issuer')}  redirects={c.get('redirect_uris')}")
+        sys.exit(0)
+    if mcp_revoke_clients:
+        from core.mcp.oauth import default_oauth_state_path, revoke_oauth_clients
+        revoked = revoke_oauth_clients()
+        print(f"[SILIS-MCP] Revoked {revoked} paired remote OAuth client(s) and wiped {default_oauth_state_path()}.")
+        sys.exit(0)
 
     remote_mode = bool(mcp_enabled and (mcp_tunnel or mcp_public_url))
     if remote_mode and mcp_no_auth:

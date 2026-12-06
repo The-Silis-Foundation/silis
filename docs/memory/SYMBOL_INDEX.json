@@ -7769,91 +7769,6 @@
     34,
     35
   ],
-  "VolareWorker.__init__": [
-    "silis/core/pdkmanagers/volare.py",
-    13,
-    16
-  ],
-  "VolareWorker.run": [
-    "silis/core/pdkmanagers/volare.py",
-    18,
-    55
-  ],
-  "VolareWorker": [
-    "silis/core/pdkmanagers/volare.py",
-    9,
-    55
-  ],
-  "VolareManagerWidget.__init__": [
-    "silis/core/pdkmanagers/volare.py",
-    60,
-    123
-  ],
-  "VolareManagerWidget.log": [
-    "silis/core/pdkmanagers/volare.py",
-    125,
-    127
-  ],
-  "log": [
-    "silis/core/pdkmanagers/volare.py",
-    125,
-    127
-  ],
-  "VolareManagerWidget.run_volare": [
-    "silis/core/pdkmanagers/volare.py",
-    129,
-    138
-  ],
-  "run_volare": [
-    "silis/core/pdkmanagers/volare.py",
-    129,
-    138
-  ],
-  "VolareManagerWidget.ask_enable": [
-    "silis/core/pdkmanagers/volare.py",
-    140,
-    143
-  ],
-  "ask_enable": [
-    "silis/core/pdkmanagers/volare.py",
-    140,
-    143
-  ],
-  "VolareManagerWidget.ask_build": [
-    "silis/core/pdkmanagers/volare.py",
-    145,
-    148
-  ],
-  "ask_build": [
-    "silis/core/pdkmanagers/volare.py",
-    145,
-    148
-  ],
-  "VolareManagerWidget.ask_prune": [
-    "silis/core/pdkmanagers/volare.py",
-    150,
-    152
-  ],
-  "ask_prune": [
-    "silis/core/pdkmanagers/volare.py",
-    150,
-    152
-  ],
-  "VolareManagerWidget.run_manual": [
-    "silis/core/pdkmanagers/volare.py",
-    154,
-    158
-  ],
-  "run_manual": [
-    "silis/core/pdkmanagers/volare.py",
-    154,
-    158
-  ],
-  "VolareManagerWidget": [
-    "silis/core/pdkmanagers/volare.py",
-    59,
-    158
-  ],
   "_get_expanded_eda_keywords": [
     "silis/core/cli/tui_editor.py",
     14,
@@ -12508,16 +12423,6 @@
     "silis/core/pdkmanagers/pdk/manager.py",
     303,
     390
-  ],
-  "PDKManager.crawl_volare": [
-    "silis/core/pdkmanagers/pdk/manager.py",
-    392,
-    454
-  ],
-  "crawl_volare": [
-    "silis/core/pdkmanagers/pdk/manager.py",
-    392,
-    454
   ],
   "PDKManager": [
     "silis/core/pdkmanagers/pdk/manager.py",

@@ -21,6 +21,24 @@ class TestFPSGuiParity(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
         cls._orig_cwd = os.getcwd()
 
+    @classmethod
+    def tearDownClass(cls):
+        import gc
+        try:
+            app = QApplication.instance()
+            if app:
+                for w in app.topLevelWidgets():
+                    try:
+                        w.close()
+                        w.deleteLater()
+                    except Exception:
+                        pass
+                app.processEvents()
+                gc.collect()
+                app.processEvents()
+        except Exception:
+            pass
+
     def setUp(self):
         os.chdir(self._orig_cwd)
 

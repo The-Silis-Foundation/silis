@@ -27,7 +27,7 @@ digraph G {
   "config.py" [fillcolor=lightblue, shape=box];
   "third-party/GDS3D/gdsoglviewer/ui_element.h" [fillcolor=lightgreen, shape=box];
   "third-party/GDS3D/gdsoglviewer/key_list.h" [fillcolor=lightgreen, shape=box];
-  "pdkmanagers/volare.py" [fillcolor=lightblue, shape=box];
+  "pdkmanagers/pdk/setup_agent.py" [fillcolor=lightblue, shape=box];
   "editor/monaco.html" [fillcolor=lightsalmon, shape=box];
   "backendflow/fast_viewer/bindings_viewer.cpp" [fillcolor=lightgreen, shape=box];
   "third-party/GDS3D/gdsoglviewer/renderer.h" [fillcolor=lightgreen, shape=box];
@@ -51,7 +51,7 @@ digraph G {
   "terminal/terminal.py" -> "terminal/bindings_terminal.cpp" [label="pybind11"];
   "terminal/bindings_terminal.cpp" -> "terminal/TerminalWidget.h" [label="include"];
   "silis.py" -> "pdkmanagers/pdk/manager.py" [label="from import"];
-  "silis.py" -> "pdkmanagers/volare.py" [label="from import"];
+  "silis.py" -> "pdkmanagers/pdk/setup_agent.py" [label="from import"];
   "silis.py" -> "backendflow/siliconpeeker/peeker.py" [label="from import"];
   "backendflow/siliconpeeker/peeker.py" -> "config.py" [label="from import"];
   "backendflow/siliconpeeker/peeker.py" -> "backendflow/fast_viewer/bindings_viewer.cpp" [label="pybind11"];
