@@ -656,6 +656,202 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
         self.assertFalse(any("sudo" in c for c in calls), f"Unexpected sudo call: {calls}")
         self.assertFalse(any("up" in c or "set" in c for c in calls), f"Unexpected up/set call: {calls}")
 
+    def test_09_google_gemini_oauth_dcr_refresh_and_revoke(self):
+        import base64
+        import hashlib
+        import http.client
+        import json
+        import re
+        import urllib.parse
+
+        from mcp.oauth import LocalOAuth2Provider
+        from mcp.protocol import SilisMCPServer
+        from mcp.registry import SilisMCPContext
+
+        with tempfile.TemporaryDirectory(prefix="silis_gemini_oauth_") as td:
+            state_file = os.path.join(td, "mcp_oauth_state.json")
+            issuer = "https://geminibox.tailnet.ts.net"
+            ctx = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx)
+            oauth = LocalOAuth2Provider(issuer=issuer, state_path=state_file)
+            srv = SilisMCPServer(context=ctx, port=0, oauth_provider=oauth)
+            port = srv.start()
+            try:
+                # 1. Discovery metadata
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/.well-known/oauth-protected-resource/mcp")
+                r_prm = c.getresponse()
+                self.assertEqual(r_prm.status, 200)
+                r_prm.read()
+
+                c.request("GET", "/.well-known/oauth-authorization-server")
+                r_as = c.getresponse()
+                self.assertEqual(r_as.status, 200)
+                meta = json.loads(r_as.read().decode("utf-8"))
+                self.assertIn("mcp:tools", meta.get("scopes_supported", []))
+                self.assertEqual(meta.get("revocation_endpoint"), f"{issuer}/oauth/revoke")
+                self.assertIn("client_secret_post", meta.get("token_endpoint_auth_methods_supported", []))
+                self.assertIn("client_secret_basic", meta.get("token_endpoint_auth_methods_supported", []))
+
+                # 2. DCR with all 6 official Google Gemini redirect URIs + client_secret_post
+                gemini_redirects = [
+                    "https://oauth-redirect.googleusercontent.com/r/1",
+                    "https://oauth-redirect.googleusercontent.com/r/2",
+                    "https://oauth-redirect-sandbox.googleusercontent.com/r/1",
+                    "https://oauth-redirect-sandbox.googleusercontent.com/r/2",
+                    "https://oauth-redirect-test.googleusercontent.com/r/1",
+                    "https://oauth-redirect-test.googleusercontent.com/r/2",
+                ]
+                c.request(
+                    "POST",
+                    "/oauth/register",
+                    body=json.dumps({
+                        "client_name": "Gemini Connected App",
+                        "redirect_uris": gemini_redirects,
+                        "token_endpoint_auth_method": "client_secret_post",
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r_reg = c.getresponse()
+                self.assertEqual(r_reg.status, 201)
+                reg = json.loads(r_reg.read().decode("utf-8"))
+                cid = reg["client_id"]
+                csecret = reg["client_secret"]
+                self.assertTrue(csecret)
+
+                # Confirm zero plaintext client_secret on disk
+                with open(state_file, "r", encoding="utf-8") as sf:
+                    self.assertNotIn(csecret, sf.read())
+
+                # 3. Evil googleusercontent subdomain must still be rejected with 400
+                c.request(
+                    "POST",
+                    "/oauth/register",
+                    body=json.dumps({
+                        "client_name": "Evil",
+                        "redirect_uris": ["https://evil.googleusercontent.com/cb"],
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r_evil = c.getresponse()
+                self.assertEqual(r_evil.status, 400)
+                r_evil.read()
+
+                # 4. Authorize -> Token (with client_secret + PKCE) -> /mcp (200)
+                verifier = "gemini_pkce_verifier_123456789012345678901234567890"
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+                redir_target = gemini_redirects[0]
+                c.request(
+                    "GET",
+                    f"/oauth/authorize?client_id={urllib.parse.quote(cid)}"
+                    f"&redirect_uri={urllib.parse.quote(redir_target)}"
+                    f"&code_challenge={urllib.parse.quote(challenge)}&code_challenge_method=S256"
+                    f"&resource={urllib.parse.quote(issuer + '/mcp')}&state=st1",
+                )
+                r_get_auth = c.getresponse()
+                html = r_get_auth.read().decode("utf-8")
+                m_csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', html)
+                self.assertIsNotNone(m_csrf)
+
+                c.request(
+                    "POST",
+                    "/oauth/authorize",
+                    body=urllib.parse.urlencode({
+                        "client_id": cid,
+                        "redirect_uri": redir_target,
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                        "resource": f"{issuer}/mcp",
+                        "state": "st1",
+                        "pin": oauth.pin_digits,
+                        "csrf_token": m_csrf.group(1),
+                        "accept_risk": "on",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_post_auth = c.getresponse()
+                self.assertEqual(r_post_auth.status, 302)
+                loc = r_post_auth.getheader("Location")
+                r_post_auth.read()
+                code = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)["code"][0]
+
+                c.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "client_id": cid,
+                        "client_secret": csecret,
+                        "redirect_uri": redir_target,
+                        "code_verifier": verifier,
+                        "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_tok = c.getresponse()
+                self.assertEqual(r_tok.status, 200)
+                tok = json.loads(r_tok.read().decode("utf-8"))
+                acc = tok["access_token"]
+                ref = tok["refresh_token"]
+
+                c.request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {acc}"},
+                )
+                r_mcp = c.getresponse()
+                self.assertEqual(r_mcp.status, 200)
+                r_mcp.read()
+
+                # 5. Refresh preserves Google refresh_token
+                c.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "refresh_token",
+                        "refresh_token": ref,
+                        "client_id": cid,
+                        "client_secret": csecret,
+                        "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_ref = c.getresponse()
+                self.assertEqual(r_ref.status, 200)
+                ref_body = json.loads(r_ref.read().decode("utf-8"))
+                self.assertEqual(ref_body["refresh_token"], ref)
+                acc2 = ref_body["access_token"]
+
+                # 6. RFC 7009 /oauth/revoke invalidates access_token -> subsequent /mcp returns 401
+                c.request(
+                    "POST",
+                    "/oauth/revoke",
+                    body=urllib.parse.urlencode({
+                        "token": acc2,
+                        "client_id": cid,
+                        "client_secret": csecret,
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_rev = c.getresponse()
+                self.assertEqual(r_rev.status, 200)
+                r_rev.read()
+
+                c.request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {acc2}"},
+                )
+                r_mcp2 = c.getresponse()
+                self.assertEqual(r_mcp2.status, 401)
+                r_mcp2.read()
+                c.close()
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

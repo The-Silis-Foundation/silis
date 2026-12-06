@@ -26,6 +26,9 @@ ALLOWED_AI_HOSTS = frozenset({
     # Google / Gemini
     "gemini.google.com",
     "aistudio.google.com",
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
     # Perplexity
     "www.perplexity.ai",
     "perplexity.ai",

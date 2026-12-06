@@ -374,7 +374,7 @@ class SilisMCPServer:
                         return
                     self._send_json(200, mcp_srv.oauth_provider.protected_resource_metadata())
                     return
-                if path == "/.well-known/oauth-authorization-server" and mcp_srv.oauth_provider:
+                if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration") and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
                     self._send_json(200, mcp_srv.oauth_provider.authorization_server_metadata())
@@ -455,7 +455,7 @@ class SilisMCPServer:
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
 
-                if path in ("/oauth/register", "/oauth/authorize", "/oauth/token") and mcp_srv.oauth_provider:
+                if path in ("/oauth/register", "/oauth/authorize", "/oauth/token", "/oauth/revoke") and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
                     raw_len = self.headers.get("Content-Length", "0") or "0"
@@ -473,6 +473,7 @@ class SilisMCPServer:
                             reg_in = json.loads(body_bytes.decode("utf-8") or "{}")
                             self._send_json(201, mcp_srv.oauth_provider.register_client(reg_in))
                         except Exception as exc:
+                            print(f"[REMOTE-MCP] /oauth/register rejected (400): {exc}", file=sys.stderr, flush=True)
                             self._send_json(400, {"error": "invalid_client_metadata", "error_description": str(exc)})
                         return
                     ctype = (self.headers.get("Content-Type") or "").lower()
@@ -493,9 +494,16 @@ class SilisMCPServer:
                         else:
                             self._send_html(code_st, html_out)
                         return
+                    auth_hdr = self.headers.get("Authorization", "")
                     if path == "/oauth/token":
-                        st_code, tok_body = mcp_srv.oauth_provider.exchange_token(form)
+                        st_code, tok_body = mcp_srv.oauth_provider.exchange_token(form, auth_header=auth_hdr)
+                        if st_code >= 400:
+                            print(f"[REMOTE-MCP] /oauth/token rejected ({st_code}): {tok_body.get('error')}: {tok_body.get('error_description', '')}", file=sys.stderr, flush=True)
                         self._send_json(st_code, tok_body)
+                        return
+                    if path == "/oauth/revoke":
+                        st_code, rev_body = mcp_srv.oauth_provider.revoke_token(form, auth_header=auth_hdr)
+                        self._send_json(st_code, rev_body)
                         return
 
                 if not self._check_security():

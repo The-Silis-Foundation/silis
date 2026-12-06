@@ -73,6 +73,13 @@ def _normalize_code(raw: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", raw or "").upper()
 
 
+_GOOGLE_OAUTH_REDIRECT_HOSTS = frozenset({
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
+})
+
+
 class LocalOAuth2Provider:
     def __init__(
         self,
@@ -216,10 +223,12 @@ class LocalOAuth2Provider:
             "authorization_endpoint": f"{self.issuer}/oauth/authorize",
             "token_endpoint": f"{self.issuer}/oauth/token",
             "registration_endpoint": f"{self.issuer}/oauth/register",
+            "revocation_endpoint": f"{self.issuer}/oauth/revoke",
+            "scopes_supported": ["mcp:tools"],
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["none"],
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
             "authorization_response_iss_parameter_supported": True,
         }
 
@@ -227,26 +236,42 @@ class LocalOAuth2Provider:
         redirects = body.get("redirect_uris") or []
         if not isinstance(redirects, list) or not redirects:
             raise ValueError("Dynamic client registration requires non-empty 'redirect_uris'.")
+        if len(redirects) > 16:
+            raise ValueError("Dynamic client registration supports at most 16 'redirect_uris'.")
         validated_redirects: List[str] = []
         for u in redirects:
             validated_redirects.append(validate_ai_redirect_uri(str(u), extra_hosts=self.allowed_ai_hosts))
 
+        auth_method = str(body.get("token_endpoint_auth_method") or "none").strip()
+        if auth_method not in ("none", "client_secret_post", "client_secret_basic"):
+            raise ValueError(f"Unsupported token_endpoint_auth_method '{auth_method}'.")
+
         cid = f"silis_web_{secrets.token_hex(8)}"
         cname = str(body.get("client_name") or "MCP Web Client")[:120]
-        rec = {
+        rec: Dict[str, Any] = {
             "client_id": cid,
             "client_name": cname,
             "redirect_uris": validated_redirects,
-            "token_endpoint_auth_method": "none",
+            "token_endpoint_auth_method": auth_method,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "issuer": self.issuer,
             "created_at": time.time(),
         }
+        issued_secret: Optional[str] = None
+        if auth_method in ("client_secret_post", "client_secret_basic"):
+            issued_secret = secrets.token_urlsafe(32)
+            rec["client_secret_hash"] = _sha256_hex(issued_secret)
+
         with self._lock:
             self._clients[cid] = rec
             self._save_state_locked()
-        return rec
+
+        resp = {k: v for k, v in rec.items() if k != "client_secret_hash"}
+        if issued_secret is not None:
+            resp["client_secret"] = issued_secret
+            resp["client_secret_expires_at"] = 0
+        return resp
 
     def _verify_pin(self, user_pin: str) -> str:
         norm = _normalize_code(user_pin)
@@ -416,10 +441,15 @@ responsibility for all security and operational risk.
         loc = f"{redir}{sep}{urllib.parse.urlencode(q)}"
         return 302, "", loc
 
-    def _mint_tokens_locked(self, client_id: str, resource: str, scope: str = "") -> Dict[str, Any]:
+    def _mint_tokens_locked(
+        self,
+        client_id: str,
+        resource: str,
+        scope: str = "",
+        preserve_refresh_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
         now = time.time()
         access_tok = secrets.token_urlsafe(32)
-        refresh_tok = secrets.token_urlsafe(32)
         self._tokens[_sha256_hex(access_tok)] = {
             "client_id": client_id,
             "issuer": self.issuer,
@@ -429,14 +459,18 @@ responsibility for all security and operational risk.
             "issued_at": now,
             "expires_at": now + _TOKEN_TTL_S,
         }
-        self._refresh_tokens[_sha256_hex(refresh_tok)] = {
-            "client_id": client_id,
-            "issuer": self.issuer,
-            "resource": resource,
-            "scope": scope,
-            "issued_at": now,
-            "expires_at": now + _REFRESH_TTL_S,
-        }
+        if preserve_refresh_token is not None:
+            refresh_tok = preserve_refresh_token
+        else:
+            refresh_tok = secrets.token_urlsafe(32)
+            self._refresh_tokens[_sha256_hex(refresh_tok)] = {
+                "client_id": client_id,
+                "issuer": self.issuer,
+                "resource": resource,
+                "scope": scope,
+                "issued_at": now,
+                "expires_at": now + _REFRESH_TTL_S,
+            }
         self._save_state_locked()
         return {
             "access_token": access_tok,
@@ -445,58 +479,104 @@ responsibility for all security and operational risk.
             "expires_in": int(_TOKEN_TTL_S),
         }
 
-    def exchange_token(self, form: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
+    @staticmethod
+    def _extract_client_auth(form: Dict[str, str], auth_header: str = "") -> Tuple[str, str]:
+        cid = form.get("client_id", "")
+        csecret = form.get("client_secret", "")
+        if auth_header and auth_header.startswith("Basic "):
+            try:
+                raw = base64.b64decode(auth_header[6:].strip()).decode("utf-8", errors="replace")
+                if ":" in raw:
+                    b_id, b_sec = raw.split(":", 1)
+                    cid = cid or urllib.parse.unquote_plus(b_id)
+                    csecret = csecret or urllib.parse.unquote_plus(b_sec)
+            except Exception:
+                pass
+        return cid, csecret
+
+    def _verify_client_secret_locked(self, client_id: str, presented_secret: str) -> bool:
+        client = self._clients.get(client_id)
+        if not client:
+            return True
+        expected_hash = client.get("client_secret_hash")
+        if not expected_hash:
+            return True
+        if not presented_secret:
+            return False
+        return hmac.compare_digest(_sha256_hex(presented_secret), str(expected_hash))
+
+    def _is_google_redirect_client_locked(self, client_id: str) -> bool:
+        client = self._clients.get(client_id) or {}
+        for u in client.get("redirect_uris", []):
+            host = (urllib.parse.urlparse(str(u)).hostname or "").lower()
+            if host in _GOOGLE_OAUTH_REDIRECT_HOSTS:
+                return True
+        return False
+
+    def exchange_token(self, form: Dict[str, str], auth_header: str = "") -> Tuple[int, Dict[str, Any]]:
         gtype = form.get("grant_type", "")
+        cid_auth, csecret = self._extract_client_auth(form, auth_header)
         if gtype == "refresh_token":
             rt = form.get("refresh_token", "")
-            cid = form.get("client_id", "")
+            cid = cid_auth
             resource = form.get("resource", "")
             if not rt:
                 return 400, {"error": "invalid_request", "error_description": "Missing refresh_token."}
             h_rt = _sha256_hex(rt)
             now = time.time()
             with self._lock:
-                rrec = self._refresh_tokens.pop(h_rt, None)
+                rrec = self._refresh_tokens.get(h_rt)
                 if not rrec or float(rrec.get("expires_at", 0.0)) < now:
                     if rrec is not None:
+                        self._refresh_tokens.pop(h_rt, None)
                         self._save_state_locked()
                     return 400, {"error": "invalid_grant", "error_description": "Invalid or expired refresh_token."}
                 if rrec.get("issuer") != self.issuer:
-                    self._save_state_locked()
                     return 400, {"error": "invalid_grant", "error_description": "Issuer mismatch."}
-                if cid and rrec.get("client_id") != cid:
-                    self._save_state_locked()
+                rec_cid = str(rrec.get("client_id") or "")
+                if cid and rec_cid != cid:
                     return 400, {"error": "invalid_grant", "error_description": "client_id mismatch."}
+                if not self._verify_client_secret_locked(rec_cid, csecret):
+                    return 401, {"error": "invalid_client", "error_description": "Invalid client_secret."}
                 if resource:
                     try:
                         self._validate_resource_param(resource)
                     except ValueError as exc:
-                        self._save_state_locked()
                         return 400, {"error": "invalid_target", "error_description": str(exc)}
                     if resource.strip().rstrip("/") != rrec.get("resource"):
-                        self._save_state_locked()
                         return 400, {"error": "invalid_target", "error_description": "resource mismatch."}
+                keep_rt = self._is_google_redirect_client_locked(rec_cid)
+                if keep_rt:
+                    rrec["expires_at"] = now + _REFRESH_TTL_S
+                else:
+                    self._refresh_tokens.pop(h_rt, None)
                 tok_resp = self._mint_tokens_locked(
-                    client_id=str(rrec.get("client_id") or cid),
+                    client_id=rec_cid or cid,
                     resource=str(rrec.get("resource") or self.expected_resource),
                     scope=str(rrec.get("scope") or ""),
+                    preserve_refresh_token=rt if keep_rt else None,
                 )
             return 200, tok_resp
 
         if gtype != "authorization_code":
             return 400, {"error": "unsupported_grant_type"}
         code = form.get("code", "")
-        cid = form.get("client_id", "")
+        cid = cid_auth
         redir = form.get("redirect_uri", "")
         verifier = form.get("code_verifier", "")
         resource = form.get("resource", "")
 
         with self._lock:
             rec = self._codes.pop(code, None)
-        if not rec or rec["expires_at"] < time.time():
-            return 400, {"error": "invalid_grant", "error_description": "Invalid or expired authorization code."}
-        if rec["client_id"] != cid or rec["redirect_uri"] != redir:
-            return 400, {"error": "invalid_grant", "error_description": "client_id or redirect_uri mismatch."}
+            if not rec or rec["expires_at"] < time.time():
+                return 400, {"error": "invalid_grant", "error_description": "Invalid or expired authorization code."}
+            if rec["client_id"] != cid or rec["redirect_uri"] != redir:
+                return 400, {"error": "invalid_grant", "error_description": "client_id or redirect_uri mismatch."}
+            if not self._verify_client_secret_locked(cid, csecret):
+                return 401, {"error": "invalid_client", "error_description": "Invalid client_secret."}
+            client_obj = self._clients.get(cid) or {}
+            auth_method = client_obj.get("token_endpoint_auth_method", "none")
+
         if resource:
             try:
                 self._validate_resource_param(resource)
@@ -504,13 +584,14 @@ responsibility for all security and operational risk.
                 return 400, {"error": "invalid_target", "error_description": str(exc)}
             if resource.strip().rstrip("/") != rec.get("resource"):
                 return 400, {"error": "invalid_target", "error_description": "resource mismatch with authorization request."}
-        if not verifier:
-            return 400, {"error": "invalid_request", "error_description": "Missing PKCE code_verifier."}
 
-        digest = hashlib.sha256(verifier.encode("ascii")).digest()
-        computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-        if not hmac.compare_digest(computed, rec["code_challenge"]):
-            return 400, {"error": "invalid_grant", "error_description": "PKCE code_verifier verification failed."}
+        if auth_method == "none" or rec.get("code_challenge"):
+            if not verifier:
+                return 400, {"error": "invalid_request", "error_description": "Missing PKCE code_verifier."}
+            digest = hashlib.sha256(verifier.encode("ascii")).digest()
+            computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+            if not hmac.compare_digest(computed, rec["code_challenge"]):
+                return 400, {"error": "invalid_grant", "error_description": "PKCE code_verifier verification failed."}
 
         with self._lock:
             tok_resp = self._mint_tokens_locked(
@@ -518,6 +599,26 @@ responsibility for all security and operational risk.
                 resource=rec.get("resource") or self.expected_resource,
             )
         return 200, tok_resp
+
+    def revoke_token(self, form: Dict[str, str], auth_header: str = "") -> Tuple[int, Dict[str, Any]]:
+        tok = form.get("token", "")
+        if not tok:
+            return 400, {"error": "invalid_request", "error_description": "Missing token."}
+        cid, csecret = self._extract_client_auth(form, auth_header)
+        h_tok = _sha256_hex(tok)
+        with self._lock:
+            if cid and not self._verify_client_secret_locked(cid, csecret):
+                return 401, {"error": "invalid_client", "error_description": "Invalid client_secret."}
+            removed = False
+            if h_tok in self._tokens:
+                self._tokens.pop(h_tok, None)
+                removed = True
+            if h_tok in self._refresh_tokens:
+                self._refresh_tokens.pop(h_tok, None)
+                removed = True
+            if removed:
+                self._save_state_locked()
+        return 200, {"revoked": True}
 
     def verify_bearer_token(self, auth_header: str) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):
