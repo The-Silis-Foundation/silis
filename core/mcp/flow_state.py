@@ -68,7 +68,7 @@ def compute_flow_state(proj: Any, pipe: Any) -> Dict[str, Any]:
             },
             "completed": [],
             "stale": [],
-            "next_step": {"tool": "project_manage", "args": {"action": "create", "name": "<name>", "pdk": "sky130A"}, "reason": "No active project loaded."},
+            "next_step": {"tool": "project", "args": {"action": "create", "name": "<name>", "pdk": "sky130A"}, "reason": "No active project loaded."},
             "optional_steps": [],
             "unsupported_for_pdk": [],
         }
@@ -149,47 +149,47 @@ def compute_flow_state(proj: Any, pipe: Any) -> Dict[str, Any]:
     # Optional steps (never nag when auto_sdc=True or no TB or no UPF)
     optional_steps: List[Dict[str, Any]] = []
     if not has_sdc and not getattr(proj, "auto_sdc", True):
-        optional_steps.append({"tool": "define_sdc", "reason": "No SDC file present and auto_sdc=False."})
+        optional_steps.append({"tool": "constraints", "args": {"action": "define_sdc"}, "reason": "No SDC file present and auto_sdc=False."})
     elif not has_sdc:
-        optional_steps.append({"tool": "define_sdc", "reason": "Optional: override auto_sdc with explicit timing constraints."})
+        optional_steps.append({"tool": "constraints", "args": {"action": "define_sdc"}, "reason": "Optional: override auto_sdc with explicit timing constraints."})
     if tb_count > 0:
         optional_steps.append({"tool": "rtl_verify", "args": {"action": "simulate"}, "reason": "Testbench present; run RTL simulation + waveform checks."})
     if has_upf or getattr(pipe, "_configured_power_domains", None):
-        optional_steps.append({"tool": "write_upf", "reason": "UPF multi-voltage intent present."})
+        optional_steps.append({"tool": "constraints", "args": {"action": "write_upf"}, "reason": "UPF multi-voltage intent present."})
 
-    # Strict DAG next_step precedence
+    # Strict DAG next_step precedence (10 canonical tools)
     if rtl_count == 0:
         phase = "author_rtl"
-        next_step = {"tool": "define_rtl", "args": {"filename": f"{proj.top_module}.v"}, "reason": "No RTL files registered in project."}
+        next_step = {"tool": "rtl", "args": {"action": "define_rtl", "filename": f"{proj.top_module}.v"}, "reason": "No RTL files registered in project."}
     elif netlist_status in ("missing", "stale"):
         phase = "synthesis"
         why = "Synthesized netlist is missing." if netlist_status == "missing" else "RTL modified after last synthesis; re-synthesize."
-        next_step = {"tool": "flow_run", "args": {"steps": ["synth"]}, "reason": why}
+        next_step = {"tool": "flow", "args": {"action": "run", "steps": ["synth"]}, "reason": why}
     elif not fp_staged and def_stage == "none":
         phase = "floorplan_stage"
-        next_step = {"tool": "floorplan_patch", "args": {"dry_run": False}, "reason": "Stage die/margin/macro floorplan configuration."}
+        next_step = {"tool": "fps", "args": {"action": "declare", "section": "floorplan"}, "reason": "Stage die/margin/macro floorplan configuration."}
     elif not io_staged and def_stage in ("none", "preview"):
         phase = "io_stage"
         io_mode = "chip" if has_padring else "block"
-        next_step = {"tool": "io_configure", "args": {"mode": io_mode}, "reason": f"Stage IO configuration (mode='{io_mode}' for {pdk})."}
+        next_step = {"tool": "fps", "args": {"action": "declare", "section": "io", "spec": {"mode": io_mode}}, "reason": f"Stage IO configuration (mode='{io_mode}' for {pdk})."}
     elif not pdn_staged and def_stage in ("none", "preview"):
         phase = "pdn_stage"
-        next_step = {"tool": "pdn_configure", "args": {"enable_ring": True, "enable_h_stripes": True}, "reason": "Stage PDN rings, stripes, and tapcells."}
+        next_step = {"tool": "fps", "args": {"action": "declare", "section": "pdn", "spec": {"ring": {"enabled": True}}}, "reason": "Stage PDN rings, stripes, and tapcells."}
     elif def_stage in ("none", "preview"):
         phase = "place"
-        next_step = {"tool": "flow_run", "args": {"steps": ["fps", "place"]}, "reason": "Synthesize floorplan and run global/detailed placement."}
+        next_step = {"tool": "flow", "args": {"action": "run", "steps": ["fps", "place"]}, "reason": "Synthesize floorplan and run global/detailed placement."}
     elif def_stage == "floorplan":
         phase = "place"
-        next_step = {"tool": "flow_run", "args": {"steps": ["place"]}, "reason": "Floorplan ready; run placement."}
+        next_step = {"tool": "flow", "args": {"action": "run", "steps": ["place"]}, "reason": "Floorplan ready; run placement."}
     elif def_stage == "placed":
         phase = "cts_route"
-        next_step = {"tool": "flow_run", "args": {"steps": ["cts", "route"]}, "reason": "Placement complete; run clock tree synthesis and routing."}
+        next_step = {"tool": "flow", "args": {"action": "run", "steps": ["cts", "route"]}, "reason": "Placement complete; run clock tree synthesis and routing."}
     elif def_stage == "cts":
         phase = "route"
-        next_step = {"tool": "flow_run", "args": {"steps": ["route"]}, "reason": "CTS complete; run detailed routing."}
+        next_step = {"tool": "flow", "args": {"action": "run", "steps": ["route"]}, "reason": "CTS complete; run detailed routing."}
     elif def_stage == "routed":
         phase = "fill"
-        next_step = {"tool": "flow_run", "args": {"steps": ["fill"]}, "reason": "Routing complete; run decap/filler insertion."}
+        next_step = {"tool": "flow", "args": {"action": "run", "steps": ["fill"]}, "reason": "Routing complete; run decap/filler insertion."}
     else:
         phase = "signoff"
         signoff_steps = []
@@ -200,7 +200,7 @@ def compute_flow_state(proj: Any, pipe: Any) -> Dict[str, Any]:
         if not signoff_steps:
             signoff_steps.append("sta")
         signoff_steps.append("lvs")
-        next_step = {"tool": "flow_run", "args": {"steps": signoff_steps}, "reason": f"Layout filled; run supported signoff for {pdk}."}
+        next_step = {"tool": "flow", "args": {"action": "run", "steps": signoff_steps}, "reason": f"Layout filled; run supported signoff for {pdk}."}
 
     return {
         "pdk": pdk,

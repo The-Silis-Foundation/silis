@@ -27,16 +27,52 @@ class TestMCPShellFree(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_cwd = os.getcwd()
         self._tmpdir = tempfile.mkdtemp(prefix="silis_mcp_sf_")
+        self._ctxs = []
 
     def tearDown(self) -> None:
+        for c in getattr(self, "_ctxs", []):
+            pipe = getattr(c, "_pipeline", None)
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+                c._pipeline = None
+        try:
+            from PyQt6.QtWidgets import QApplication
+            app = QApplication.instance()
+            if app:
+                app.processEvents()
+        except Exception:
+            pass
         try:
             os.chdir(self._orig_cwd)
         except OSError:
             pass
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
+    @classmethod
+    def tearDownClass(cls) -> None:
+        import gc
+        try:
+            from PyQt6.QtWidgets import QApplication
+            app = QApplication.instance()
+            if app:
+                for w in app.topLevelWidgets():
+                    try:
+                        w.close()
+                        w.deleteLater()
+                    except Exception:
+                        pass
+                app.processEvents()
+                gc.collect()
+                app.processEvents()
+        except Exception:
+            pass
+
     def _new_ctx_and_proj(self, name: str = "sf_proj", pdk: str = "sky130A", top: str = "cnt4"):
         ctx = SilisMCPContext(ide=None)
+        self._ctxs.append(ctx)
         pdir = os.path.join(self._tmpdir, name)
         ctx.call_tool("project_manage", {"action": "create", "name": name, "top": top, "pdk": pdk, "loc": pdir})
         return ctx, pdir
@@ -245,49 +281,49 @@ class TestMCPShellFree(unittest.TestCase):
             ),
         })
 
-        # Simulate
-        sim = _parse_tool_res(ctx.call_tool("rtl_verify", {
+        # Simulate (universal envelope from canonical rtl_verify)
+        sim_env = _parse_tool_res(ctx.call_tool("rtl_verify", {
             "action": "simulate", "timeout_sec": 60, "wait_seconds": 60,
         }))
-        self.assertEqual(sim["status"], "DONE")
+        self.assertEqual(sim_env["data"]["job"]["status"], "DONE")
 
         # wave_signals
         sigs = _parse_tool_res(ctx.call_tool("rtl_verify", {"action": "wave_signals"}))
         self.assertTrue(sigs["ok"])
-        self.assertGreaterEqual(sigs["total_signals"], 3)
+        self.assertGreaterEqual(sigs["data"]["total_signals"], 3)
 
         # wave_sample
         samp = _parse_tool_res(ctx.call_tool("rtl_verify", {
             "action": "wave_sample", "signals": ["q", "rst_n"], "at_time": "25ns", "radix": "dec",
         }))
-        self.assertEqual(samp["samples"][0]["values"]["rst_n"], "1")
+        self.assertEqual(samp["data"]["samples"][0]["values"]["rst_n"], "1")
 
         # wave_find
         wf = _parse_tool_res(ctx.call_tool("rtl_verify", {
             "action": "wave_find", "signal": "q", "value": 2, "occurrence": "first",
             "context_signals": ["rst_n"],
         }))
-        self.assertEqual(wf["count"], 1)
+        self.assertEqual(wf["data"]["count"], 1)
 
         # wave_window
         ww = _parse_tool_res(ctx.call_tool("rtl_verify", {
             "action": "wave_window", "signals": ["q"], "clock": "posedge:clk", "max_rows": 10, "radix": "dec",
         }))
-        self.assertGreaterEqual(ww["row_count"], 2)
+        self.assertGreaterEqual(ww["data"]["row_count"], 2)
 
         # wave_assert PASS and FAIL
         wa_pass = _parse_tool_res(ctx.call_tool("rtl_verify", {
             "action": "wave_assert",
             "checks": [{"signal": "rst_n", "expect": 0, "at_time": "5ns"}, {"signal": "rst_n", "expect": 1, "at_time": "20ns"}],
         }))
-        self.assertTrue(wa_pass["passed"])
+        self.assertTrue(wa_pass["data"]["passed"])
 
         wa_fail = ctx.call_tool("rtl_verify", {
             "action": "wave_assert",
             "checks": [{"signal": "rst_n", "expect": 1, "at_time": "5ns"}],
         })
         self.assertTrue(wa_fail.get("isError"))
-        self.assertFalse(_parse_tool_res(wa_fail)["passed"])
+        self.assertFalse(_parse_tool_res(wa_fail)["ok"])
 
     def test_04_def_inspect_and_bugs_fixed(self) -> None:
         ctx, pdir = self._new_ctx_and_proj("def_proj", pdk="asap7", top="blk")
@@ -316,38 +352,40 @@ class TestMCPShellFree(unittest.TestCase):
     def test_05_flow_state_dag_job_wait_and_tools_list(self) -> None:
         # 1. no_project
         ctx = SilisMCPContext(ide=None)
+        self._ctxs.append(ctx)
         fs0 = compute_flow_state(None, None)
         self.assertEqual(fs0["phase"], "no_project")
-        self.assertEqual(fs0["next_step"]["tool"], "project_manage")
+        self.assertEqual(fs0["next_step"]["tool"], "project")
 
-        # 2. Hidden tools absent from tools/list, but callable in call_tool
-        listed_names = {t["name"] for t in ctx.list_tools()}
-        for hidden in ("sdc_configure", "rtl_synth", "rtl_simulate", "frontend_view"):
-            self.assertNotIn(hidden, listed_names)
-        for new_t in ("define_rtl", "define_tb", "define_sdc", "write_upf", "write_pin_config", "workspace_file", "rtl_verify", "def_inspect"):
-            self.assertIn(new_t, listed_names)
+        # 2. Pass 2B: 10 canonical tools in tools/list; legacy aliases callable in call_tool
+        listed_names = [t["name"] for t in ctx.list_tools()]
+        self.assertEqual(
+            listed_names,
+            ["pdk", "project", "workspace", "rtl", "constraints", "rtl_verify", "fps", "flow", "debug", "gui"],
+        )
 
         # 3. DAG transitions + staleness rewind + asap7 unsupported_for_pdk
         pdir = os.path.join(self._tmpdir, "dag_asap7")
         ctx.call_tool("project_manage", {"action": "create", "name": "dag_asap7", "top": "top", "pdk": "asap7", "loc": pdir})
         proj, pipe = ctx._require_project()
-        self.assertEqual(compute_flow_state(proj, pipe)["next_step"]["tool"], "define_rtl")
+        self.assertEqual(compute_flow_state(proj, pipe)["next_step"]["tool"], "rtl")
 
         rtl_r = _parse_tool_res(ctx.call_tool("define_rtl", {
             "filename": "top.v", "lint": False,
             "content": "module top(input clk, output reg y); always @(posedge clk) y <= ~y; endmodule\n",
         }))
+        self.assertEqual(rtl_r["flow_state"]["next_step"]["tool"], "flow")
         self.assertEqual(rtl_r["flow_state"]["next_step"]["args"]["steps"], ["synth"])
         self.assertIn("gds", rtl_r["flow_state"]["unsupported_for_pdk"])
         self.assertIn("drc", rtl_r["flow_state"]["unsupported_for_pdk"])
         self.assertIn("padring", rtl_r["flow_state"]["unsupported_for_pdk"])
 
-        # Simulate synth netlist creation -> next_step becomes floorplan_patch
+        # Simulate synth netlist creation -> next_step becomes fps
         nl_p = os.path.join(proj.netlist_dir, "top_netlist.v")
         os.makedirs(proj.netlist_dir, exist_ok=True)
         with open(nl_p, "w") as f:
             f.write("module top(input clk, output y); endmodule\n")
-        self.assertEqual(compute_flow_state(proj, pipe)["next_step"]["tool"], "floorplan_patch")
+        self.assertEqual(compute_flow_state(proj, pipe)["next_step"]["tool"], "fps")
 
         # Staleness rewind: touch RTL newer than netlist
         time.sleep(0.02)

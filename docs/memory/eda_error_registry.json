@@ -6,7 +6,7 @@
     "summary": "Remaining channel on metal layer for supply nets",
     "root_cause": "Standard cell row fragmentation, illegal cut_rows or manual row destruction, or missing pitch alignment leaves an un-routable followpin channel between placed macros or voltage domain boundaries.",
     "remedy": "Ensure row continuity across voltage regions; align domain/macro boundaries to site row heights.",
-    "suggested_fix": "Use floorplan_patch to snap macro/region bounds to site rows and widen macro channels, then re-run flow_run(steps=['fps'])."
+    "suggested_fix": "Use fps(action='declare', section='floorplan') to snap macro/region bounds to site rows and widen macro channels, then re-run flow(action='run', steps=['fps'])."
   },
   "PDN-0179": {
     "tool": "OpenROAD",
@@ -15,7 +15,7 @@
     "summary": "Unable to repair all channels",
     "root_cause": "OpenROAD's pdngen channel repair mechanism could not bridge residual gaps in standard cell followpin rails across rows or macro halos.",
     "remedy": "Avoid destroying row segments inside active voltage domains or between macro edges where followpin rails are expected.",
-    "suggested_fix": "Widen die/core via floorplan_patch(die_width=..., die_height=...) or adjust stripe_pitch/h_stripe_pitch in pdn_configure, then run flow_run(steps=['fps'])."
+    "suggested_fix": "Widen die/core via fps(action='declare', section='floorplan', die_width=..., die_height=...) or adjust stripe_pitch/h_stripe_pitch in fps(action='declare', section='pdn'), then run flow(action='run', steps=['fps'])."
   },
   "PDN-0209": {
     "tool": "OpenROAD",
@@ -24,7 +24,7 @@
     "summary": "Power switch already exists",
     "root_cause": "Power switch definition or instance has already been declared in UPF or previous PDN script invocation.",
     "remedy": "Ensure idempotence before defining power switches or calling define_power_switch_cell.",
-    "suggested_fix": "Re-run power_intent cleanly and execute flow_run(steps=['fps']) from a fresh floorplan."
+    "suggested_fix": "Re-run power_intent cleanly and execute flow(action='run', steps=['fps']) from a fresh floorplan."
   },
   "PDN-0185": {
     "tool": "OpenROAD",
@@ -33,7 +33,7 @@
     "summary": "No power grid or missing core ring / stripe connection",
     "root_cause": "PDN stripes or rings were not connected across layers or core area is too small for the configured stripe pitch/offset.",
     "remedy": "Check ring_core_offset, stripe_pitch, and connect_pairs.",
-    "suggested_fix": "Call pdn_configure(enable_ring=True, enable_h_stripes=True) with smaller ring_width/stripe_pitch or expand die in floorplan_patch, then flow_run(steps=['fps'])."
+    "suggested_fix": "Call fps(action='declare', section='pdn', enable_ring=True, enable_h_stripes=True) with smaller ring_width/stripe_pitch or expand die in fps(action='declare', section='floorplan'), then flow(action='run', steps=['fps'])."
   },
   "UPF-0019": {
     "tool": "OpenROAD",
@@ -42,7 +42,7 @@
     "summary": "Duplicate power domain definition",
     "root_cause": "Calling create_power_domain on an existing power domain without idempotence guards.",
     "remedy": "Use the OpenROAD UPF compatibility shim layer to check if domain already exists.",
-    "suggested_fix": "Re-apply power_intent(domains=[...]) and run flow_run(steps=['fps']) so UPF is regenerated cleanly."
+    "suggested_fix": "Re-apply constraints(action='write_upf', domains=[...]) and run flow(action='run', steps=['fps']) so UPF is regenerated cleanly."
   },
   "UPF-0035": {
     "tool": "OpenROAD",
@@ -51,7 +51,7 @@
     "summary": "Power domain element or isolation net not found in netlist",
     "root_cause": "Hierarchical instance path in UPF does not match synthesized netlist hierarchy.",
     "remedy": "Verify hierarchical instance names against the synthesized netlist.",
-    "suggested_fix": "Run inspect_hierarchy_and_netlist() to get exact instance names, update power_intent(domains=[...]), and re-run flow_run(steps=['fps'])."
+    "suggested_fix": "Run debug(action='netlist') to get exact instance names, update constraints(action='write_upf', domains=[...]), and re-run flow(action='run', steps=['fps'])."
   },
   "GPL-0302": {
     "tool": "OpenROAD",
@@ -60,7 +60,7 @@
     "summary": "Core area or density overflow",
     "root_cause": "Standard cell area exceeds available core area, or target density is set unachievably high (>0.85).",
     "remedy": "Expand core bounds, adjust core margins, or lower target density.",
-    "suggested_fix": "Call enquire_core_budget(target_std_util=0.55), expand die_width/die_height via floorplan_patch, and run flow_run(steps=['fps', 'place'])."
+    "suggested_fix": "Call fps(action='budget', kind='core_budget', target_std_util=0.55), expand die_width/die_height via fps(action='declare', section='floorplan'), and run flow(action='run', steps=['fps', 'place'])."
   },
   "GPL-0305": {
     "tool": "OpenROAD",
@@ -69,7 +69,7 @@
     "summary": "Global placement divergence or NaN coordinates",
     "root_cause": "Insufficient whitespace, unplaced IO pins, or extreme macro blockage trapping standard cells.",
     "remedy": "Ensure IO pins are placed before global placement and reduce target placement density.",
-    "suggested_fix": "Ensure io_configure was staged and flow_run(steps=['fps']) ran before 'place'; lower density in flow_run(steps=['place'], step_options={'place': {'density': 0.5}})."
+    "suggested_fix": "Ensure fps(action='declare', section='io') was staged and flow(action='run', steps=['fps']) ran before 'place'; lower density in flow(action='run', steps=['place'], step_options={'place': {'density': 0.5}})."
   },
   "DPL-0033": {
     "tool": "OpenROAD",
@@ -78,7 +78,7 @@
     "summary": "Detailed placement cannot find legal site for cell",
     "root_cause": "Core area is fragmented by macro halos/blockages, or standard cell row sites are exhausted near a fence/macro.",
     "remedy": "Widen macro channels or expand core die dimensions so every cell has legal site rows.",
-    "suggested_fix": "Call spatial_inspect(query='channel_metrics') and floorplan_patch to widen die/channels, then re-run flow_run(steps=['fps', 'place'])."
+    "suggested_fix": "Call fps(action='budget', kind='spatial', query='channel_metrics') and fps(action='declare', section='floorplan') to widen die/channels, then re-run flow(action='run', steps=['fps', 'place'])."
   },
   "DPL-0036": {
     "tool": "OpenROAD",
@@ -87,7 +87,7 @@
     "summary": "Detailed placement legalization failure",
     "root_cause": "Cell overlap or unplaced instances that cannot be legalized due to local routing congestion or narrow macro corridors.",
     "remedy": "Increase macro channel spacing to at least 15-20 tracks; verify macro halos are non-overlapping.",
-    "suggested_fix": "Run floorplan_patch(dry_run=True) to check collisions, expand die_width/die_height, and re-run flow_run(steps=['fps', 'place'])."
+    "suggested_fix": "Run fps(action='declare', section='floorplan', dry_run=True) to check collisions, expand die_width/die_height, and re-run flow(action='run', steps=['fps', 'place'])."
   },
   "PPL-0024": {
     "tool": "OpenROAD",
@@ -96,7 +96,7 @@
     "summary": "Insufficient IO pin slots on die edge or invalid pin layer",
     "root_cause": "Die perimeter is too short for the number of ports at the requested min_distance, or hor/ver layers are invalid for the PDK.",
     "remedy": "Increase die dimensions, reduce min_distance, or use SSA-valid metal layers.",
-    "suggested_fix": "Adjust die_width/die_height in floorplan_patch or update io_configure(min_distance=...), then run flow_run(steps=['fps'])."
+    "suggested_fix": "Adjust die_width/die_height in fps(action='declare', section='floorplan') or update fps(action='declare', section='io', min_distance=...), then run flow(action='run', steps=['fps'])."
   },
   "IFP-0006": {
     "tool": "OpenROAD",
@@ -105,7 +105,7 @@
     "summary": "Core area lies outside die area or has non-positive dimensions",
     "root_cause": "core_margin values exceed half of die_width or die_height.",
     "remedy": "Ensure die_width > margin_left + margin_right and die_height > margin_bottom + margin_top.",
-    "suggested_fix": "Call floorplan_patch with larger die_width/die_height or smaller margins, then run flow_run(steps=['fps'])."
+    "suggested_fix": "Call fps(action='declare', section='floorplan') with larger die_width/die_height or smaller margins, then run flow(action='run', steps=['fps'])."
   },
   "CTS-0041": {
     "tool": "OpenROAD",
@@ -114,7 +114,7 @@
     "summary": "No clock nets found or clock root buffer missing",
     "root_cause": "SDC create_clock is missing or port name does not match netlist clock port.",
     "remedy": "Ensure SDC declares create_clock matching the top-level clock port.",
-    "suggested_fix": "Run inspect_hierarchy_and_netlist() to confirm clock port name, call sdc_configure(clocks=[...]), and re-run flow_run(steps=['cts'])."
+    "suggested_fix": "Run debug(action='netlist') to confirm clock port name, call constraints(action='define_sdc', clocks=[...]), and re-run flow(action='run', steps=['cts'])."
   },
   "CTS-0072": {
     "tool": "OpenROAD",
@@ -123,7 +123,7 @@
     "summary": "Clock tree buffer legalization or sink clustering failure",
     "root_cause": "Clock buffers cannot be placed near sinks due to full core utilization or macro keepout regions.",
     "remedy": "Lower placement density or widen core area to leave buffer insertion sites.",
-    "suggested_fix": "Lower placement density via flow_run(steps=['fps', 'place', 'cts']) or expand die in floorplan_patch."
+    "suggested_fix": "Lower placement density via flow(action='run', steps=['fps', 'place', 'cts']) or expand die in fps(action='declare', section='floorplan')."
   },
   "GRT-0118": {
     "tool": "OpenROAD",
@@ -132,7 +132,7 @@
     "summary": "Routing congestion overflow exceeds limit",
     "root_cause": "Pin density or narrow macro channels cause global routing track overflow.",
     "remedy": "Widen macro channels, lower placement density, or enable allow_congestion.",
-    "suggested_fix": "Inspect congestion via inspect_qor(kind='congestion'), widen channels in floorplan_patch, or run flow_run(steps=['route'], step_options={'route': {'allow_congestion': True}})."
+    "suggested_fix": "Inspect congestion via debug(action='qor', kind='congestion'), widen channels in fps(action='declare', section='floorplan'), or run flow(action='run', steps=['route'], step_options={'route': {'allow_congestion': True}})."
   },
   "DRT-0200": {
     "tool": "OpenROAD",
@@ -141,7 +141,7 @@
     "summary": "Detailed router failed to resolve DRC violations",
     "root_cause": "Off-grid pins, blocked routing tracks, or severe local congestion prevented clean detailed routing.",
     "remedy": "Increase congestion_iterations, widen channels, or check macro pin access.",
-    "suggested_fix": "Inspect markers via inspect_qor(kind='drc_markers') and adjust floorplan_patch / route options."
+    "suggested_fix": "Inspect markers via debug(action='qor', kind='drc_markers') and adjust fps(action='declare', section='floorplan') / route options."
   },
   "DRT-0349": {
     "tool": "OpenROAD",
@@ -150,7 +150,7 @@
     "summary": "Pin access point failure on macro or standard cell",
     "root_cause": "Power straps or routing blockages cover macro or stdcell pin shapes.",
     "remedy": "Check PDN macro_pdn obstruct_layers and routing_blockages.",
-    "suggested_fix": "Update pdn_configure(macro_pdn={'mode': 'block_over_macros'}) and re-run flow_run(steps=['fps', 'place', 'cts', 'route'])."
+    "suggested_fix": "Update fps(action='declare', section='pdn', macro_pdn={'mode': 'block_over_macros'}) and re-run flow(action='run', steps=['fps', 'place', 'cts', 'route'])."
   },
   "YOSYS-MODULE-NOT-FOUND": {
     "tool": "Yosys",
@@ -159,8 +159,12 @@
     "summary": "Top module or referenced submodule not found in RTL sources",
     "root_cause": "The project top_module name does not match any module in rtl_files, or a submodule/macro stub was not added.",
     "remedy": "Verify top_module spelling and ensure all RTL/macro stub files are added.",
-    "patterns": ["Module .* not found", "Module `.*' not found", "referenced module .* not found"],
-    "suggested_fix": "Call sources_manage(action='list') and sources_manage(action='add', kind='rtl', ...) to register missing RTL files, then re-run flow_run(steps=['synth'])."
+    "patterns": [
+      "Module .* not found",
+      "Module `.*' not found",
+      "referenced module .* not found"
+    ],
+    "suggested_fix": "Call workspace(action='list') and rtl(action='define_rtl', ...) to register missing RTL files, then re-run flow(action='run', steps=['synth'])."
   },
   "YOSYS-SYNTAX-ERROR": {
     "tool": "Yosys",
@@ -169,8 +173,11 @@
     "summary": "Verilog / SystemVerilog syntax error during RTL elaboration",
     "root_cause": "Malformed HDL syntax, missing semicolon, or unsupported SystemVerilog construct.",
     "remedy": "Run rtl_lint() and fix the offending RTL line.",
-    "patterns": ["syntax error, unexpected", "ERROR: Parser error"],
-    "suggested_fix": "Call rtl_lint() to pinpoint line numbers, fix RTL via sources_manage(action='add', kind='rtl', ...), and re-run flow_run(steps=['synth'])."
+    "patterns": [
+      "syntax error, unexpected",
+      "ERROR: Parser error"
+    ],
+    "suggested_fix": "Call rtl_verify(action='lint') to pinpoint line numbers, fix RTL via rtl(action='define_rtl', ...), and re-run flow(action='run', steps=['synth'])."
   },
   "YOSYS-UNMAPPED-CELL": {
     "tool": "Yosys",
@@ -179,8 +186,12 @@
     "summary": "Unmapped generic or blackbox cell left in synthesized netlist",
     "root_cause": "Inferred latch, unsynthesizable construct, or missing Liberty/blackbox stub for a macro.",
     "remedy": "Ensure all latches are removed or explicitly mapped and macro stubs are registered.",
-    "patterns": ["Latch inferred", "Unmapped cell", "Found .* unmapped"],
-    "suggested_fix": "Inspect rtl_lint() and sources_manage(action='list'); verify macro blackbox stubs and re-run flow_run(steps=['synth'])."
+    "patterns": [
+      "Latch inferred",
+      "Unmapped cell",
+      "Found .* unmapped"
+    ],
+    "suggested_fix": "Inspect rtl_verify(action='lint') and workspace(action='list'); verify macro blackbox stubs and re-run flow(action='run', steps=['synth'])."
   },
   "STA-CLOCK-UNMATCHED": {
     "tool": "OpenSTA",
@@ -189,8 +200,12 @@
     "summary": "SDC clock or port pattern matched no objects in design",
     "root_cause": "create_clock or set_input_delay references a port name absent from the synthesized netlist.",
     "remedy": "Match SDC port names exactly to the top-level Verilog ports.",
-    "patterns": ["Warning.*get_ports.*matched no", "no clocks defined", "Clock .* not found"],
-    "suggested_fix": "Call inspect_hierarchy_and_netlist() for exact clock port names, then update sdc_configure(clocks=[...])."
+    "patterns": [
+      "Warning.*get_ports.*matched no",
+      "no clocks defined",
+      "Clock .* not found"
+    ],
+    "suggested_fix": "Call debug(action='netlist') for exact clock port names, then update constraints(action='define_sdc', clocks=[...])."
   },
   "STA-SETUP-VIOLATION": {
     "tool": "OpenSTA",
@@ -199,8 +214,12 @@
     "summary": "Setup timing constraint violated (negative WNS slack)",
     "root_cause": "Critical path delay exceeds clock period minus setup/uncertainty.",
     "remedy": "Relax clock period in SDC or reduce placement/routing detour.",
-    "patterns": ["worst slack -", "WNS.*-[0-9]", "VIOLATED.*setup"],
-    "suggested_fix": "Call inspect_qor(kind='timing_paths') to inspect critical paths and adjust sdc_configure(clocks=[...]) or placement density."
+    "patterns": [
+      "worst slack -",
+      "WNS.*-[0-9]",
+      "VIOLATED.*setup"
+    ],
+    "suggested_fix": "Call debug(action='qor', kind='timing_paths') to inspect critical paths and adjust constraints(action='define_sdc', clocks=[...]) or placement density."
   },
   "MAGIC-DRC-ERROR": {
     "tool": "Magic",
@@ -209,8 +228,12 @@
     "summary": "Magic foundry DRC violations detected or missing GDS/tech file",
     "root_cause": "Physical layout violates foundry spacing/width/density rules or design.gds / magic_tech is unavailable for the active PDK.",
     "remedy": "Ensure flow_run(steps=['gds']) completed and check DRC markers.",
-    "patterns": ["SILIS_DRC_VIOLATIONS:\\s*[1-9]", "Missing GDS file", "Missing Magic tech file"],
-    "suggested_fix": "Run flow_run(steps=['gds', 'drc']) for Sky130/GF180 and inspect reports/drc.rpt."
+    "patterns": [
+      "SILIS_DRC_VIOLATIONS:\\s*[1-9]",
+      "Missing GDS file",
+      "Missing Magic tech file"
+    ],
+    "suggested_fix": "Run flow(action='run', steps=['gds', 'drc']) for Sky130/GF180 and inspect reports/drc.rpt."
   },
   "NETGEN-LVS-MISMATCH": {
     "tool": "Netgen",
@@ -219,7 +242,11 @@
     "summary": "Layout Versus Schematic (LVS) net or device mismatch",
     "root_cause": "Extracted layout netlist differs from synthesized Verilog netlist (unrouted net, missing tap/power tie, or cell prefix mismatch).",
     "remedy": "Inspect reports/lvs.rpt and reports/lvs_summary.json for unmatched cells or nets.",
-    "patterns": ["Circuits do not match", "Netlists do not match", "mismatches detected"],
-    "suggested_fix": "Inspect reports/lvs_summary.json; ensure route and fill completed cleanly before running flow_run(steps=['lvs'])."
+    "patterns": [
+      "Circuits do not match",
+      "Netlists do not match",
+      "mismatches detected"
+    ],
+    "suggested_fix": "Inspect reports/lvs_summary.json; ensure route and fill completed cleanly before running flow(action='run', steps=['lvs'])."
   }
 }

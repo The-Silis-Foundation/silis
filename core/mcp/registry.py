@@ -32,9 +32,22 @@ from .workspace import (
     jail_path,
 )
 from .wave_verify import handle_rtl_verify
+from .fps_tool import handle_fps
 
 
-_HIDDEN_ALIAS_TOOLS = frozenset({"sdc_configure", "rtl_synth", "rtl_simulate", "frontend_view"})
+_CANONICAL_ORDER = (
+    "pdk",
+    "project",
+    "workspace",
+    "rtl",
+    "constraints",
+    "rtl_verify",
+    "fps",
+    "flow",
+    "debug",
+    "gui",
+)
+_CANONICAL_SET = frozenset(_CANONICAL_ORDER) | {"execute_sdk_python"}
 
 
 if QObject is not object and pyqtSignal is not None:
@@ -102,7 +115,9 @@ else:
 
 def _text_content(payload: Any, is_error: bool = False) -> Dict[str, Any]:
     text = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
-    out = {"content": [{"type": "text", "text": text}]}
+    out: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+    if isinstance(payload, dict):
+        out["structuredContent"] = payload
     if is_error:
         out["isError"] = True
     return out
@@ -413,22 +428,56 @@ class SilisMCPContext:
             env.update(extra)
         return env
 
+    def _canonical_envelope(
+        self,
+        tool: str,
+        action: Optional[str],
+        t0: float,
+        data: Optional[Dict[str, Any]] = None,
+        warnings: Optional[List[str]] = None,
+        gui_view: Optional[Dict[str, Any]] = None,
+        ok: bool = True,
+        error: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            self._design_rev += 1
+            rev = self._design_rev
+            proj = self._project
+            pipe = self._pipeline
+        return {
+            "ok": ok,
+            "tool": tool,
+            "action": action,
+            "design_rev": rev,
+            "duration_s": round(time.time() - t0, 3),
+            "data": data if data is not None else {},
+            "warnings": list(warnings or []),
+            "error": error,
+            "flow_state": compute_flow_state(proj, pipe),
+            "gui_view": gui_view or (getattr(self.ide, "_agent_view_state", None) if self.ide else None),
+        }
+
     # --------------------------------------------------------------------------
     # MCP Protocol Surface: Tools / Resources / Prompts
     # --------------------------------------------------------------------------
     def list_tools(self) -> List[Dict[str, Any]]:
-        return [
-            {"name": name, "description": desc, "inputSchema": schema}
-            for name, (desc, schema, _) in self._tools.items()
-            if name not in _HIDDEN_ALIAS_TOOLS
-        ]
+        out: List[Dict[str, Any]] = []
+        for name in _CANONICAL_ORDER:
+            if name in self._tools:
+                desc, schema, _ = self._tools[name]
+                out.append({"name": name, "description": desc, "inputSchema": schema})
+        if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") == "1" and "execute_sdk_python" in self._tools:
+            desc, schema, _ = self._tools["execute_sdk_python"]
+            out.append({"name": "execute_sdk_python", "description": desc, "inputSchema": schema})
+        return out
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         if name not in self._tools:
             raise KeyError(f"Unknown MCP tool '{name}'")
         _, schema, handler = self._tools[name]
+        t0 = time.time()
+        args = arguments or {}
         try:
-            args = arguments or {}
             if not isinstance(args, dict):
                 raise ValueError(f"Tool arguments for '{name}' must be a JSON object.")
             allowed = set((schema or {}).get("properties", {}).keys())
@@ -437,23 +486,45 @@ class SilisMCPContext:
                 raise ValueError(f"Unsupported argument(s) {unknown} for '{name}'. Allowed: {sorted(allowed)}")
             res = handler(args)
             if isinstance(res, dict) and "__mcp_content__" in res:
-                return {"content": res["__mcp_content__"]}
+                out_c: Dict[str, Any] = {"content": res["__mcp_content__"]}
+                if isinstance(res.get("__structured__"), dict):
+                    out_c["structuredContent"] = res["__structured__"]
+                return out_c
             if isinstance(res, dict) and (res.get("ok") is False or str(res.get("status", "")).upper() == "FAILED"):
                 res.setdefault("ok", False)
                 return _text_content(res, is_error=True)
             return _text_content(res)
         except Exception as exc:
             err_msg = str(exc)
-            payload: Dict[str, Any] = {
+            decoded = decode_eda_error(err_msg)
+            if name in _CANONICAL_SET:
+                act = args.get("action") if isinstance(args, dict) else None
+                enum_vals = ((schema or {}).get("properties", {}).get("action", {}) or {}).get("enum")
+                hint = f"Valid actions for '{name}': {enum_vals}." if enum_vals else f"Check '{name}' inputSchema parameters."
+                payload = self._canonical_envelope(
+                    tool=name,
+                    action=act,
+                    t0=t0,
+                    data={},
+                    ok=False,
+                    error={
+                        "code": type(exc).__name__.upper(),
+                        "message": err_msg,
+                        "hint": hint,
+                        "decoded": decoded,
+                    },
+                )
+                return _text_content(payload, is_error=True)
+            payload_leg: Dict[str, Any] = {
                 "ok": False,
                 "tool": name,
                 "error": f"{type(exc).__name__}: {err_msg}",
-                "error_decoded": decode_eda_error(err_msg),
+                "error_decoded": decoded,
             }
             if isinstance(exc, (NameError, AttributeError, TypeError, ImportError, KeyError)):
-                payload["internal_sdk_error"] = True
-                payload["retryable"] = False
-            return _text_content(payload, is_error=True)
+                payload_leg["internal_sdk_error"] = True
+                payload_leg["retryable"] = False
+            return _text_content(payload_leg, is_error=True)
 
     def list_resources(self) -> List[Dict[str, Any]]:
         return [
@@ -592,6 +663,10 @@ class SilisMCPContext:
             project_registry.register_project(path)
             return {"ok": True, "registered": os.path.abspath(path)}
         if action == "create":
+            try:
+                os.getcwd()
+            except OSError:
+                os.chdir(os.path.expanduser("~"))
             import uuid as _uuid
             if self._project is not None:
                 _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
@@ -1839,6 +1914,252 @@ class SilisMCPContext:
 
         return self._envelope(f"def_inspect_{action}", t0, {"def_path": def_p, "max_items": max_items, **out})
 
+    # --------------------------------------------------------------------------
+    # Pass 2B: 10 Canonical Tools (Universal Structured Envelope)
+    # --------------------------------------------------------------------------
+    @staticmethod
+    def _strip_legacy_meta(d: Dict[str, Any]) -> Dict[str, Any]:
+        skip = {"ok", "design_rev", "stage", "duration_s", "gui_view", "qor", "flow_state", "gui_sync_timeout"}
+        return {k: v for k, v in d.items() if k not in skip}
+
+    def _c_pdk(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        if act == "list":
+            res = self._t_pdk_list({"remote": bool(args.get("remote", False))})
+        elif act == "sync":
+            res = self._t_pdk_sync({})
+        elif act == "install":
+            res = self._t_pdk_install({"pdk_name": args["pdk_name"], "set_default": bool(args.get("set_default", False))})
+        elif act == "verify":
+            res = self._t_pdk_verify({"pdk_name": args["pdk_name"], "shallow": bool(args.get("shallow", False))})
+        else:
+            raise ValueError(f"Unsupported pdk action '{act}'.")
+        return self._canonical_envelope("pdk", act, t0, data=res)
+
+    def _c_project(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        if act in ("list", "create", "register"):
+            pm_args = {k: v for k, v in args.items() if k != "action"}
+            pm_args["action"] = act
+            res = self._t_project_manage(pm_args)
+            return self._canonical_envelope("project", act, t0, data=self._strip_legacy_meta(res))
+        if act == "open":
+            pm_args = {k: v for k, v in args.items() if k != "action"}
+            pm_args["action"] = "load"
+            res = self._t_project_manage(pm_args)
+            return self._canonical_envelope("project", act, t0, data=self._strip_legacy_meta(res))
+        if act == "checkpoint_save":
+            res = self._t_checkpoint({"action": "save", "tag": args.get("tag", "stage")})
+            return self._canonical_envelope("project", act, t0, data=self._strip_legacy_meta(res))
+        if act == "checkpoint_restore":
+            res = self._t_checkpoint({"action": "restore", "tag": args.get("tag", "stage")})
+            return self._canonical_envelope("project", act, t0, data=self._strip_legacy_meta(res), gui_view=res.get("gui_view"))
+        if act == "checkpoint_list":
+            proj, _ = self._require_project()
+            cdir = os.path.join(proj.root_dir, "checkpoints")
+            ckpts = sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []
+            return self._canonical_envelope("project", act, t0, data={"checkpoints": ckpts})
+        raise ValueError(f"Unsupported project action '{act}'.")
+
+    def _c_workspace(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        proj, _ = self._require_project()
+        if act in ("patch", "delete"):
+            import uuid as _uuid
+            _lock_owner = f"sync_ws_{_uuid.uuid4().hex[:8]}"
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_{act}")
+            try:
+                res = handle_workspace_file(self, proj, args)
+            finally:
+                self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+        else:
+            res = handle_workspace_file(self, proj, args)
+        return self._canonical_envelope("workspace", act, t0, data=self._strip_legacy_meta(res))
+
+    def _c_rtl(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        proj, _ = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_rtl_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"rtl_{act}")
+        try:
+            if act == "define_rtl":
+                res = handle_define_rtl(self, proj, args)
+            elif act == "define_tb":
+                res = handle_define_tb(self, proj, args)
+            elif act == "import_local":
+                res = self._t_sources_manage({
+                    "action": "add",
+                    "kind": args.get("kind", "rtl"),
+                    "paths": args.get("paths") or [],
+                    "macro_name": args.get("macro_name"),
+                    "lef": args.get("lef"),
+                    "lib": args.get("lib"),
+                    "gds": args.get("gds"),
+                })
+                return self._canonical_envelope("rtl", act, t0, data=self._strip_legacy_meta(res), gui_view=res.get("gui_view"))
+            else:
+                raise ValueError(f"Unsupported rtl action '{act}'.")
+            gv = res.pop("gui_view", None)
+            warns = res.pop("warnings", [])
+            return self._canonical_envelope("rtl", act, t0, data=self._strip_legacy_meta(res), warnings=warns, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _c_constraints(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        _lock_owner = f"sync_con_{_uuid.uuid4().hex[:8]}"
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"constraints_{act}")
+        try:
+            if act == "define_sdc":
+                res = handle_define_sdc(self, proj, args)
+                warns = list(res.get("port_warnings") or [])
+            elif act == "write_upf":
+                res = handle_write_upf(self, proj, pipe, args)
+                if not res.get("ok", True):
+                    return self._canonical_envelope(
+                        "constraints", act, t0, data={}, ok=False,
+                        error={"code": res.get("error_code", "PDK_CAPABILITY_UNSUPPORTED"), "message": res.get("error", ""), "hint": f"PDK '{res.get('pdk')}' does not support this UPF capability."},
+                    )
+                warns = list(res.get("instance_warnings") or [])
+            elif act == "write_pin_config":
+                res = handle_write_pin_config(self, proj, pipe, args)
+                warns = list(res.get("directive_warnings") or []) + list(res.get("port_warnings") or [])
+            else:
+                raise ValueError(f"Unsupported constraints action '{act}'.")
+            gv = res.pop("gui_view", None)
+            return self._canonical_envelope("constraints", act, t0, data=self._strip_legacy_meta(res), warnings=warns, gui_view=gv)
+        finally:
+            self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+
+    def _c_rtl_verify(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        proj, pipe = self._require_project()
+        res = handle_rtl_verify(self, proj, pipe, args)
+        if act == "simulate":
+            return self._canonical_envelope("rtl_verify", act, t0, data={"job": res})
+        gv = res.pop("gui_view", None)
+        ok_flag = bool(res.get("ok", True))
+        err_obj = None if ok_flag else {"code": f"RTL_VERIFY_{act.upper()}_FAILED", "message": f"rtl_verify({act}) failed.", "hint": "Inspect data.results or data.lint for details."}
+        return self._canonical_envelope("rtl_verify", act, t0, data=self._strip_legacy_meta(res), gui_view=gv, ok=ok_flag, error=err_obj)
+
+    def _c_fps(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        proj, pipe = self._require_project()
+        import uuid as _uuid
+        if act in ("declare", "write_tcl", "emit_tcl"):
+            _lock_owner = f"sync_fps_{_uuid.uuid4().hex[:8]}"
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"fps_{act}")
+            try:
+                res = handle_fps(self, proj, pipe, args)
+            finally:
+                self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+        else:
+            res = handle_fps(self, proj, pipe, args)
+        gv = res.pop("gui_view", None)
+        return self._canonical_envelope("fps", act, t0, data=self._strip_legacy_meta(res), gui_view=gv)
+
+    def _c_flow(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        if act == "run":
+            run_args = {
+                "steps": args.get("steps"),
+                "wait_seconds": float(args.get("wait_seconds", 30.0)),
+                "step_options": args.get("step_options"),
+                "macro_name": args.get("macro_name"),
+                "word_size": args.get("word_size"),
+                "num_words": args.get("num_words"),
+                "write_size": args.get("write_size"),
+                "num_rw_ports": args.get("num_rw_ports"),
+                "num_r_ports": args.get("num_r_ports"),
+                "num_w_ports": args.get("num_w_ports"),
+            }
+            res = self._t_flow_run({k: v for k, v in run_args.items() if v is not None})
+            if res.get("ok") is False and "error_code" in res:
+                return self._canonical_envelope(
+                    "flow", act, t0, data={}, ok=False,
+                    error={"code": res["error_code"], "message": res.get("error", ""), "hint": "Adjust PDK-supported steps or IO/PDN mode via fps(action='declare')."},
+                )
+            job_obj = dict(res)
+            job_obj.setdefault("steps", args.get("steps") or [])
+            is_failed = (str(job_obj.get("status", "")).upper() == "FAILED")
+            err_obj = None
+            if is_failed:
+                err_obj = {
+                    "code": "FLOW_STEP_FAILED",
+                    "message": job_obj.get("error") or "Flow job failed.",
+                    "hint": "Inspect data.job.log_tail and data.job.error_decoded.",
+                    "decoded": job_obj.get("error_decoded"),
+                }
+            return self._canonical_envelope("flow", act, t0, data={"job": job_obj}, ok=(not is_failed), error=err_obj)
+
+        if act in ("wait", "status", "cancel"):
+            jc_args = {"action": act, "job_id": args["job_id"], "tail_lines": int(args.get("tail_lines", 30))}
+            if act == "wait":
+                jc_args["timeout_s"] = float(args.get("timeout_s", 30.0))
+            res = self._t_job_control(jc_args)
+            return self._canonical_envelope("flow", act, t0, data={"job": res["job"], **{k: v for k, v in res.items() if k not in ("ok", "job", "flow_state")}})
+
+        if act == "list_jobs":
+            res = self._t_job_control({"action": "list"})
+            return self._canonical_envelope("flow", act, t0, data={"jobs": res.get("jobs", [])})
+
+        if act == "drc_verify":
+            res = self._t_run_drc_verify({"stage": args.get("stage"), "allow_unplaced": bool(args.get("allow_unplaced", False))})
+            return self._canonical_envelope("flow", act, t0, data=self._strip_legacy_meta(res), gui_view=res.get("gui_view"))
+
+        raise ValueError(f"Unsupported flow action '{act}'.")
+
+    def _c_debug(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        if act == "qor":
+            res = self._t_inspect_qor({
+                "kind": args["kind"],
+                "top_n": args.get("top_n", 10),
+                "threshold": args.get("threshold"),
+                "net": args.get("net"),
+            })
+            return self._canonical_envelope("debug", act, t0, data=self._strip_legacy_meta(res), gui_view=res.get("gui_view"))
+        if act == "netlist":
+            res = self._t_inspect_hierarchy({"depth": int(args.get("depth", 2)), "top_module": args.get("top_module")})
+            return self._canonical_envelope("debug", act, t0, data=self._strip_legacy_meta(res))
+        if act == "decode_error":
+            res = self._t_decode_eda_error({"code_or_log_line": args["code_or_log_line"]})
+            return self._canonical_envelope("debug", act, t0, data=res)
+        if act.startswith("def_"):
+            sub_act = act[4:]  # summary|check|pdn|placement|trace_electrons|verify_all|map|components
+            di_args = {k: v for k, v in args.items() if k != "action"}
+            di_args["action"] = sub_act
+            res = self._t_def_inspect(di_args)
+            return self._canonical_envelope("debug", act, t0, data=self._strip_legacy_meta(res))
+        raise ValueError(f"Unsupported debug action '{act}'.")
+
+    def _c_gui(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.time()
+        act = args["action"]
+        if act == "focus":
+            res = self._t_gui_focus({k: v for k, v in args.items() if k != "action"})
+            return self._canonical_envelope("gui", act, t0, data={}, gui_view=res.get("gui_view"))
+        if act == "snapshot":
+            res = self._t_get_gui_snapshot({k: v for k, v in args.items() if k != "action"})
+            text_item = next((c["text"] for c in res.get("__mcp_content__", []) if c.get("type") == "text"), "{}")
+            snap_meta = json.loads(text_item)
+            env = self._canonical_envelope("gui", act, t0, data=snap_meta)
+            res["__structured__"] = env
+            return res
+        raise ValueError(f"Unsupported gui action '{act}'.")
+
     def _build_tools(self) -> Dict[str, Tuple[str, Dict[str, Any], Callable[[Dict[str, Any]], Any]]]:
         def _obj(props: Dict[str, Any], req: Optional[List[str]] = None) -> Dict[str, Any]:
             s: Dict[str, Any] = {"type": "object", "properties": props}
@@ -1870,6 +2191,169 @@ class SilisMCPContext:
         ]
 
         tools = {
+            # --- 10 Canonical Tools (exposed in tools/list) ---
+            "pdk": ("Manage Silicon PDKs via SSA: list, sync, install, or verify PDK installations.", _obj({
+                "action": {"type": "string", "enum": ["list", "sync", "install", "verify"]},
+                "pdk_name": {"type": "string"}, "remote": {"type": "boolean"},
+                "set_default": {"type": "boolean"}, "shallow": {"type": "boolean"},
+            }, ["action"]), self._c_pdk),
+            "project": ("Manage Silis ASIC projects and DB checkpoints (list, create, open, register, checkpoint_save, checkpoint_restore, checkpoint_list).", _obj({
+                "action": {"type": "string", "enum": ["list", "create", "open", "register", "checkpoint_save", "checkpoint_restore", "checkpoint_list"]},
+                "name": {"type": "string"}, "path": {"type": "string"},
+                "top": {"type": "string"}, "top_module": {"type": "string"},
+                "pdk": {"type": "string"}, "loc": {"type": "string"}, "location": {"type": "string"},
+                "rtl": {"type": "array", "items": {"type": "string"}},
+                "tb": {"type": "array", "items": {"type": "string"}},
+                "sdc": {"type": "array", "items": {"type": "string"}},
+                "macros": {"type": "array", "items": {"type": "string"}},
+                "tag": {"type": "string"},
+            }, ["action"]), self._c_project),
+            "workspace": ("Jailed shell-free workspace file & AST operations: list, read, patch, search, stat, delete, read_ast, read_symbol.", _obj({
+                "action": {"type": "string", "enum": ["list", "read", "patch", "search", "stat", "delete", "read_ast", "read_symbol"]},
+                "path": {"type": "string"}, "subdir": {"type": "string"}, "glob": {"type": "string"},
+                "max_depth": {"type": "integer"}, "include_artifacts": {"type": "boolean"},
+                "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+                "max_lines": {"type": "integer"}, "with_line_numbers": {"type": "boolean"},
+                "old_text": {"type": "string"}, "new_text": {"type": "string"},
+                "edits": {"type": "array", "items": _obj({"old_text": {"type": "string"}, "new_text": {"type": "string"}}, ["old_text", "new_text"])},
+                "expected_sha256": {"type": "string"}, "replace_all": {"type": "boolean"}, "dry_run": {"type": "boolean"},
+                "pattern": {"type": "string"}, "regex": {"type": "boolean"}, "case_sensitive": {"type": "boolean"},
+                "context_lines": {"type": "integer"}, "max_hits": {"type": "integer"},
+                "module": {"type": "string"}, "filter_kinds": {"type": "array", "items": {"type": "string"}},
+                "format": {"type": "string", "enum": ["tree", "json"]},
+                "include_lines": {"type": "boolean"}, "include_ports": {"type": "boolean"},
+                "symbol": {"type": "string"},
+                "kind": {"type": "string", "enum": ["any", "module", "function", "task", "always", "instance", "typedef", "param", "package", "interface"]},
+            }, ["action"]), self._c_workspace),
+            "rtl": ("Author RTL or testbench sources under rtl/ or tb/ with inline Verilator lint, or import local sources/macros.", _obj({
+                "action": {"type": "string", "enum": ["define_rtl", "define_tb", "import_local"]},
+                "filename": {"type": "string"}, "content": {"type": "string"},
+                "subdir": {"type": "string"},
+                "language": {"type": "string", "enum": ["auto", "verilog", "sv", "vhdl"]},
+                "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"},
+                "lint": {"type": "boolean"}, "lint_strict": {"type": "boolean"},
+                "defines": {"type": "object"}, "include_dirs": {"type": "array", "items": {"type": "string"}},
+                "overwrite": {"type": "boolean"}, "return_ast_summary": {"type": "boolean"},
+                "check_dump": {"type": "boolean"}, "check_finish": {"type": "boolean"},
+                "kind": {"type": "string", "enum": ["rtl", "tb", "sdc", "upf", "io_config", "macro"]},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "macro_name": {"type": "string"}, "lef": {"type": "string"}, "lib": {"type": "string"}, "gds": {"type": "string"},
+            }, ["action"]), self._c_rtl),
+            "constraints": (
+                "Author & validate design constraints: define_sdc (IEEE 1497 SDC), write_upf (IEEE 1801 UPF), or write_pin_config "
+                "(Silis pin_order.cfg syntax: '#NORTH', '#SOUTH', '#EAST', '#WEST' headers with one pin/regex per line, optional '# @bus_sort', '# @min_distance <um>').",
+                _obj({
+                    "action": {"type": "string", "enum": ["define_sdc", "write_upf", "write_pin_config"]},
+                    "filename": {"type": "string"}, "content": {"type": "string"}, "overwrite": {"type": "boolean"},
+                    "clocks": {"type": "array", "items": _obj({
+                        "name": {"type": "string"}, "port": {"type": "string"}, "pin": {"type": "string"},
+                        "period_ns": {"type": "number"}, "period": {"type": "number"},
+                        "waveform": {"type": "array", "items": {"type": "number"}}, "uncertainty_ns": {"type": "number"},
+                    }, ["name"])},
+                    "clock_port": {"type": "string"}, "period_ns": {"type": "number"},
+                    "input_delay_ns": {"type": "number"}, "output_delay_ns": {"type": "number"},
+                    "false_paths": {"type": "array", "items": {"type": "object"}},
+                    "max_fanout": {"type": "integer"}, "max_transition": {"type": "number"}, "load_pf": {"type": "number"},
+                    "clock_groups": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                    "validate_ports": {"type": "boolean"}, "set_primary": {"type": "boolean"},
+                    "domains": {"type": "array", "items": {"type": "object"}},
+                    "supplies": {"type": "object"}, "psts": {"type": "array", "items": {"type": "object"}},
+                    "isolation": {"type": "array", "items": {"type": "object"}},
+                    "level_shifters": {"type": "array", "items": {"type": "object"}},
+                    "power_switches": {"type": "array", "items": {"type": "object"}},
+                    "validate_pdk": {"type": "boolean"}, "validate_instances": {"type": "boolean"}, "stage_into_flow": {"type": "boolean"},
+                    "edges": {"type": "object"}, "min_distance": {"type": "number"}, "bus_sort": {"type": "boolean"},
+                    "pad_entries": {"type": "array", "items": {"type": "string"}},
+                    "validate_directives": {"type": "boolean"}, "validate_against_ports": {"type": "boolean"}, "stage_into_io": {"type": "boolean"},
+                }, ["action"]), self._c_constraints,
+            ),
+            "rtl_verify": ("Unified Verilator lint, simulation, and VCD/FST waveform debugger (wave_signals, wave_sample, wave_find, wave_window, wave_assert).", _obj({
+                "action": {"type": "string", "enum": ["lint", "simulate", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
+                "files": {"type": "array", "items": {"type": "string"}}, "strict": {"type": "boolean"},
+                "defines": {"type": "object"}, "top_tb": {"type": "string"},
+                "plusargs": {"type": "array", "items": {"type": "string"}},
+                "timeout_sec": {"type": "number"}, "wait_seconds": {"type": "number"},
+                "trace": {"type": "boolean"}, "coverage": {"type": "boolean"},
+                "wave_path": {"type": "string"}, "scope": {"type": "string"}, "pattern": {"type": "string"},
+                "max_signals": {"type": "integer"}, "signals": {"type": "array", "items": {"type": "string"}},
+                "at_time": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "times": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}},
+                "radix": {"type": "string", "enum": ["hex", "bin", "dec", "signed"]},
+                "signal": {"type": "string"}, "expr": {"type": "string"},
+                "edge": {"type": "string", "enum": ["any", "posedge", "negedge", "change"]},
+                "value": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+                "t_start": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "t_end": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "occurrence": {"type": "string", "enum": ["first", "last", "all"]},
+                "limit": {"type": "integer"}, "clock": {"type": "string"},
+                "context_signals": {"type": "array", "items": {"type": "string"}},
+                "context_cycles": {"type": "integer"},
+                "max_rows": {"type": "integer"}, "changes_only": {"type": "boolean"},
+                "checks": {"type": "array", "items": {"type": "object"}},
+            }, ["action"]), self._c_rtl_verify),
+            "fps": (
+                "Declarative Floorplan Synthesis (FullFlowConfig + silis_fp.tcl): declare full/tab spec, inspect config, emit_tcl, "
+                "write_tcl (Silis FP Tcl directives: initialize_floorplan, create_fence, create_region, place_pins, add_global_connection, "
+                "define_pdn_grid, add_pdn_ring, add_pdn_stripe, tapcell), or query budget (density|core_budget|domain_util|fence_region|spatial).",
+                _obj({
+                    "action": {"type": "string", "enum": ["declare", "inspect", "emit_tcl", "write_tcl", "budget"]},
+                    "section": {"type": "string", "enum": ["all", "floorplan", "io", "power", "pdn", "stages"]},
+                    "spec": {"type": "object"}, "dry_run": {"type": "boolean"},
+                    "target": {"type": "string", "enum": ["fp", "place", "cts", "route", "fill", "dft"]},
+                    "content": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["density", "core_budget", "domain_util", "fence_region", "spatial"]},
+                    "module_or_region": {"type": "string"}, "target_density": {"type": "number"}, "target_std_util": {"type": "number"},
+                    "pad_margin": {"type": "number"}, "halo_um": {"type": "number"}, "die_area": {"type": "array", "items": {"type": "number"}},
+                    "area": _box_or_num_schema, "aspect_ratio": {"type": "number"}, "num_pads": {"type": "integer"},
+                    "domain_name": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}},
+                    "name_or_box": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}]},
+                    "modules": {"type": "array", "items": {"type": "string"}},
+                    "query": {"type": "string", "enum": ["empty_cavities", "macro_pins", "channel_metrics", "macro_affinity"]},
+                    "min_w": {"type": "number"}, "min_h": {"type": "number"}, "inst_or_master": {"type": "string"},
+                    "inst_a": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}]},
+                    "inst_b": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}]},
+                    "min_channel_gap": {"type": "number"},
+                }, ["action"]), self._c_fps,
+            ),
+            "flow": ("Execute PnR & signoff pipeline jobs: run steps, wait/status/cancel/list_jobs, or drc_verify.", _obj({
+                "action": {"type": "string", "enum": ["run", "wait", "status", "cancel", "list_jobs", "drc_verify"]},
+                "steps": {"type": "array", "items": {"type": "string", "enum": _flow_step_enum}},
+                "wait_seconds": {"type": "number"}, "step_options": {"type": "object"},
+                "job_id": {"type": "string"}, "timeout_s": {"type": "number"}, "tail_lines": {"type": "integer"},
+                "stage": {"type": "string"}, "allow_unplaced": {"type": "boolean"},
+                "macro_name": {"type": "string"}, "word_size": {"type": "integer"}, "num_words": {"type": "integer"},
+                "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"}, "num_r_ports": {"type": "integer"},
+                "num_w_ports": {"type": "integer"},
+            }, ["action"]), self._c_flow),
+            "debug": ("Inspect QoR, netlist hierarchy, EDA error codes, and DefInspector physical DEF checks.", _obj({
+                "action": {"type": "string", "enum": [
+                    "qor", "netlist", "decode_error",
+                    "def_summary", "def_check", "def_pdn", "def_placement",
+                    "def_trace_electrons", "def_verify_all", "def_map", "def_components",
+                ]},
+                "kind": {"type": "string", "enum": [
+                    "timing_paths", "congestion", "ir_drop", "drc_markers",
+                    "io_ring", "pdn", "clock_tree", "routing_layers", "signoff_gate", "signoff_summary",
+                ]},
+                "top_n": {"type": "integer"}, "threshold": {"type": "number"}, "net": {"type": "string"},
+                "depth": {"type": "integer"}, "top_module": {"type": "string"},
+                "code_or_log_line": {"type": "string"},
+                "stage": {"type": "string", "enum": ["auto", "preview", "floorplan", "placed", "cts", "routed", "filled"]},
+                "def_path": {"type": "string"}, "upf_path": {"type": "string"},
+                "halo_um": {"type": "number"}, "channel_tracks_um": {"type": "number"},
+                "pattern": {"type": "string"}, "macros_only": {"type": "boolean"},
+                "limit": {"type": "integer"}, "max_items": {"type": "integer"},
+                "width": {"type": "integer"}, "height": {"type": "integer"},
+            }, ["action"]), self._c_debug),
+            "gui": ("Focus live SilisIDE panes/layers/heatmaps or capture calibrated PNG viewport snapshot.", _obj({
+                "action": {"type": "string", "enum": ["focus", "snapshot"]},
+                "world": {"type": "integer"}, "tab": {"type": "string"}, "artifact_path": {"type": "string"},
+                "heatmap": {"type": "string"}, "search_instance": {"type": "string"}, "layer_visibility": {"type": "object"},
+                "view": {"type": "string"}, "zoom_box": {"type": "array", "items": {"type": "number"}},
+                "overlays": {"type": "array", "items": {"type": "object"}}, "max_width": {"type": "integer"},
+            }, ["action"]), self._c_gui),
+
+            # --- Hidden Backward-Compatible Legacy Aliases (callable via call_tool) ---
             "project_manage": ("List, load, create, register, or summarize Silis ASIC projects and sync IDE.", _obj({
                 "action": {"type": "string", "enum": ["list", "load", "create", "register", "summary"]},
                 "name": {"type": "string"}, "path": {"type": "string"},
@@ -2067,30 +2551,6 @@ class SilisMCPContext:
                 "symbol": {"type": "string"},
                 "kind": {"type": "string", "enum": ["any", "module", "function", "task", "always", "instance", "typedef", "param", "package", "interface"]},
             }, ["action"]), self._t_workspace_file),
-            "rtl_verify": ("Unified Verilator lint, simulation, and VCD/FST waveform debugger (wave_signals, wave_sample, wave_find, wave_window, wave_assert).", _obj({
-                "action": {"type": "string", "enum": ["lint", "simulate", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
-                "files": {"type": "array", "items": {"type": "string"}}, "strict": {"type": "boolean"},
-                "defines": {"type": "object"}, "top_tb": {"type": "string"},
-                "plusargs": {"type": "array", "items": {"type": "string"}},
-                "timeout_sec": {"type": "number"}, "wait_seconds": {"type": "number"},
-                "trace": {"type": "boolean"}, "coverage": {"type": "boolean"},
-                "wave_path": {"type": "string"}, "scope": {"type": "string"}, "pattern": {"type": "string"},
-                "max_signals": {"type": "integer"}, "signals": {"type": "array", "items": {"type": "string"}},
-                "at_time": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                "times": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}},
-                "radix": {"type": "string", "enum": ["hex", "bin", "dec", "signed"]},
-                "signal": {"type": "string"}, "expr": {"type": "string"},
-                "edge": {"type": "string", "enum": ["any", "posedge", "negedge", "change"]},
-                "value": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
-                "t_start": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                "t_end": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                "occurrence": {"type": "string", "enum": ["first", "last", "all"]},
-                "limit": {"type": "integer"}, "clock": {"type": "string"},
-                "context_signals": {"type": "array", "items": {"type": "string"}},
-                "context_cycles": {"type": "integer"},
-                "max_rows": {"type": "integer"}, "changes_only": {"type": "boolean"},
-                "checks": {"type": "array", "items": {"type": "object"}},
-            }, ["action"]), self._t_rtl_verify),
             "def_inspect": ("Deep physical DEF inspection via DefInspector (summary, check, pdn, placement, trace_electrons, verify_all, map, components).", _obj({
                 "action": {"type": "string", "enum": ["summary", "check", "pdn", "placement", "trace_electrons", "verify_all", "map", "components"]},
                 "stage": {"type": "string", "enum": ["auto", "preview", "floorplan", "placed", "cts", "routed", "filled"]},

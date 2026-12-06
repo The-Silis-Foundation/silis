@@ -2596,6 +2596,8 @@ class Pipeline:
         without invoking OpenROAD.
         """
         _ = explicit_pin_coords  # reserved for WYSIWYG pin overrides
+        if getattr(self, "_custom_fps_tcl", None):
+            return self._custom_fps_tcl
         spec = getattr(self, "_spec_fps", {})
         fp_spec = spec.get("floorplan", {})
         io_spec = spec.get("iopins", {"mode": "chip"})

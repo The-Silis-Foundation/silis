@@ -185,14 +185,11 @@ class TestSilisMCPLiveGUI(unittest.TestCase):
         self.assertEqual(ncode, 202)
 
         _, _, tools_res = _rpc(self.mcp_url, "tools/list", req_id=2)
-        tool_names = {t["name"] for t in tools_res["result"]["tools"]}
-        for required in (
-            "project_manage", "sources_manage", "define_sdc", "floorplan_patch",
-            "power_intent", "enquire_core_budget", "enquire_power_domain_utilization",
-            "enquire_fence_or_region", "inspect_hierarchy_and_netlist", "inspect_qor",
-            "get_gui_snapshot", "gui_focus", "decode_eda_error", "flow_run", "job_control",
-        ):
-            self.assertIn(required, tool_names)
+        tool_names = [t["name"] for t in tools_res["result"]["tools"]]
+        self.assertEqual(
+            tool_names,
+            ["pdk", "project", "workspace", "rtl", "constraints", "rtl_verify", "fps", "flow", "debug", "gui"],
+        )
 
         _, _, res_list = _rpc(self.mcp_url, "resources/list", req_id=3)
         uris = {r["uri"] for r in res_list["result"]["resources"]}

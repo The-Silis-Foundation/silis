@@ -53,17 +53,22 @@ class _MCPSession:
             pass
 
 
-def _is_local_origin(value: Optional[str]) -> bool:
+def _is_local_origin(value: Optional[str], extra_origins: Optional[Set[str]] = None) -> bool:
     if not value:
         return True
     try:
         parsed = urllib.parse.urlparse(value.strip())
     except Exception:
         return False
-    if (parsed.scheme or "").lower() not in ("http", "https"):
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
         return False
     host = (parsed.hostname or "").lower()
-    return host in _LOCAL_HOSTS
+    if host in _LOCAL_HOSTS:
+        return True
+    if extra_origins and f"{scheme}://{host}" in extra_origins:
+        return True
+    return False
 
 
 def _is_allowed_host(host_header: Optional[str], extra_hosts: Optional[Set[str]] = None) -> bool:
@@ -90,21 +95,38 @@ class SilisMCPServer:
         token: Optional[str] = None,
         server_name: str = "silis-eda-mcp",
         server_version: str = "2.1.0",
+        oauth_provider: Optional[Any] = None,
+        tunnel_host: Optional[str] = None,
     ):
         self.context = context
         self.host = "127.0.0.1"
         self.port = int(port)
         self.token = token
+        self.oauth_provider = oauth_provider
         self.server_name = server_name
         self.server_version = server_version
         self._sessions: Dict[str, _MCPSession] = {}
         self._sess_lock = threading.RLock()
         self._allowed_hosts: Set[str] = set()
+        self._allowed_origins: Set[str] = set()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        if tunnel_host:
+            self.enable_tunnel_host(tunnel_host)
 
         if hasattr(self.context, "set_notifier"):
             self.context.set_notifier(self.broadcast_notification)
+
+    def enable_tunnel_host(self, tunnel_host: str) -> None:
+        h = (tunnel_host or "").lower().strip()
+        if h:
+            self._allowed_hosts.add(h)
+            self._allowed_origins.update({
+                f"https://{h}",
+                "https://claude.ai",
+                "https://chatgpt.com",
+                "https://chat.openai.com",
+            })
 
     def broadcast_notification(self, method: str, params: Dict[str, Any]) -> None:
         with self._sess_lock:
@@ -235,20 +257,33 @@ class SilisMCPServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def _check_security(self) -> bool:
+            def _cors_headers(self) -> None:
                 origin = self.headers.get("Origin")
-                if origin and not _is_local_origin(origin):
+                if origin and _is_local_origin(origin, mcp_srv._allowed_origins):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, Accept")
+                    self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+
+            def _check_security(self, require_auth: bool = True) -> bool:
+                origin = self.headers.get("Origin")
+                if origin and not _is_local_origin(origin, mcp_srv._allowed_origins):
                     self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden cross-origin request"}})
                     return False
                 host_hdr = self.headers.get("Host")
                 if host_hdr and not _is_allowed_host(host_hdr, mcp_srv._allowed_hosts):
                     self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden Host header"}})
                     return False
-                if mcp_srv.token:
+                if require_auth and (mcp_srv.token or mcp_srv.oauth_provider):
                     auth = self.headers.get("Authorization", "")
-                    expected = f"Bearer {mcp_srv.token}"
-                    if not hmac.compare_digest(auth.encode("utf-8"), expected.encode("utf-8")):
-                        self._send_json(401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}})
+                    ok_static = bool(mcp_srv.token and hmac.compare_digest(auth.encode("utf-8"), f"Bearer {mcp_srv.token}".encode("utf-8")))
+                    ok_oauth = bool(mcp_srv.oauth_provider and mcp_srv.oauth_provider.verify_bearer_token(auth))
+                    if not (ok_static or ok_oauth):
+                        hdrs: Dict[str, str] = {}
+                        if mcp_srv.oauth_provider:
+                            hdrs["WWW-Authenticate"] = f'Bearer resource_metadata="{mcp_srv.oauth_provider.issuer}/.well-known/oauth-protected-resource"'
+                        self._send_json(401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}}, headers=hdrs)
                         return False
                 return True
 
@@ -258,6 +293,8 @@ class SilisMCPServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self._cors_headers()
                 if headers:
                     for k, v in headers.items():
                         self.send_header(k, v)
@@ -265,21 +302,50 @@ class SilisMCPServer:
                 if raw:
                     self.wfile.write(raw)
 
+            def _send_html(self, code: int, html_body: str) -> None:
+                raw = html_body.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+
             def do_OPTIONS(self) -> None:
-                if not self._check_security():
+                if not self._check_security(require_auth=False):
                     return
                 self.send_response(204)
                 self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+                self._cors_headers()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_GET(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp") and mcp_srv.oauth_provider:
+                    if not self._check_security(require_auth=False):
+                        return
+                    self._send_json(200, mcp_srv.oauth_provider.protected_resource_metadata())
+                    return
+                if path == "/.well-known/oauth-authorization-server" and mcp_srv.oauth_provider:
+                    if not self._check_security(require_auth=False):
+                        return
+                    self._send_json(200, mcp_srv.oauth_provider.authorization_server_metadata())
+                    return
+                if path == "/oauth/authorize" and mcp_srv.oauth_provider:
+                    if not self._check_security(require_auth=False):
+                        return
+                    q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+                    self._send_html(200, mcp_srv.oauth_provider.render_authorize_page(q))
+                    return
+
                 if not self._check_security():
                     return
-                if self.path == "/health":
+                if path == "/health":
                     self._send_json(200, {"status": "ok", "server": mcp_srv.server_name, "port": mcp_srv.port})
                     return
-                if not self.path.startswith("/mcp"):
+                if not path.startswith("/mcp"):
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 
@@ -333,9 +399,55 @@ class SilisMCPServer:
                 self.end_headers()
 
             def do_POST(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+
+                if path in ("/oauth/register", "/oauth/authorize", "/oauth/token") and mcp_srv.oauth_provider:
+                    if not self._check_security(require_auth=False):
+                        return
+                    raw_len = self.headers.get("Content-Length", "0") or "0"
+                    try:
+                        length = int(raw_len)
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_request"})
+                        return
+                    if length < 0 or length > MAX_PAYLOAD_BYTES:
+                        self._send_json(413 if length > MAX_PAYLOAD_BYTES else 400, {"error": "invalid_request"})
+                        return
+                    body_bytes = self.rfile.read(length) if length > 0 else b""
+                    if path == "/oauth/register":
+                        try:
+                            reg_in = json.loads(body_bytes.decode("utf-8") or "{}")
+                            self._send_json(201, mcp_srv.oauth_provider.register_client(reg_in))
+                        except Exception as exc:
+                            self._send_json(400, {"error": "invalid_client_metadata", "error_description": str(exc)})
+                        return
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if "application/json" in ctype:
+                        try:
+                            form = {str(k): str(v) for k, v in json.loads(body_bytes.decode("utf-8") or "{}").items()}
+                        except Exception:
+                            form = {}
+                    else:
+                        form = {k: v[0] for k, v in urllib.parse.parse_qs(body_bytes.decode("utf-8", errors="replace")).items()}
+                    if path == "/oauth/authorize":
+                        code_st, html_out, redir_loc = mcp_srv.oauth_provider.handle_authorize_post(form)
+                        if code_st == 302 and redir_loc:
+                            self.send_response(302)
+                            self.send_header("Location", redir_loc)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                        else:
+                            self._send_html(code_st, html_out)
+                        return
+                    if path == "/oauth/token":
+                        st_code, tok_body = mcp_srv.oauth_provider.exchange_token(form)
+                        self._send_json(st_code, tok_body)
+                        return
+
                 if not self._check_security():
                     return
-                if not self.path.startswith("/mcp"):
+                if not path.startswith("/mcp"):
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 

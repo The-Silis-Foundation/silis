@@ -3729,6 +3729,9 @@ if __name__ == "__main__":
         if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+    if "--headless" in sys.argv and not os.environ.get("QT_QPA_PLATFORM"):
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
     try:
         app = QApplication(sys.argv)
     except Exception as _e_app:
@@ -3762,6 +3765,9 @@ if __name__ == "__main__":
     mcp_enabled = False
     mcp_port = 8765
     mcp_token = os.environ.get("SILIS_MCP_TOKEN")
+    mcp_tunnel = False
+    mcp_no_auth = False
+    mcp_headless = False
     argv_copy = list(sys.argv[1:])
     idx = 0
     while idx < len(argv_copy):
@@ -3771,6 +3777,15 @@ if __name__ == "__main__":
             argv_copy.pop(idx)
         elif arg in ["-mcp", "--mcp"]:
             mcp_enabled = True
+            argv_copy.pop(idx)
+        elif arg == "--tunnel":
+            mcp_tunnel = True
+            argv_copy.pop(idx)
+        elif arg == "--no-auth":
+            mcp_no_auth = True
+            argv_copy.pop(idx)
+        elif arg == "--headless":
+            mcp_headless = True
             argv_copy.pop(idx)
         elif arg in ["-p", "--port"] and idx + 1 < len(argv_copy):
             mcp_port = int(argv_copy[idx + 1])
@@ -3796,6 +3811,7 @@ if __name__ == "__main__":
     window = SilisIDE(project_file=proj_to_open, agent_mode=mcp_enabled)
 
     mcp_server = None
+    mcp_tunnel_obj = None
     if mcp_enabled:
         from core.mcp import SilisMCPContext, start_mcp_server
         mcp_ctx = SilisMCPContext(ide=window, project_path=proj_to_open)
@@ -3806,6 +3822,24 @@ if __name__ == "__main__":
         msg = f"Silis MCP Streamable HTTP listening at http://127.0.0.1:{mcp_server.port}/mcp"
         print(f"[SILIS-MCP] {msg}")
         window.log_system(msg, "SYS")
+        if mcp_tunnel:
+            import urllib.parse as _up
+            from core.mcp.tunnel import CloudflareQuickTunnel
+            from core.mcp.oauth import LocalOAuth2Provider
+            mcp_tunnel_obj = CloudflareQuickTunnel(mcp_server.port)
+            pub_url = mcp_tunnel_obj.start()
+            app.aboutToQuit.connect(mcp_tunnel_obj.stop)
+            pub_host = _up.urlparse(pub_url).hostname or ""
+            mcp_server.enable_tunnel_host(pub_host)
+            if not mcp_no_auth:
+                oauth_prov = LocalOAuth2Provider(issuer=pub_url)
+                mcp_server.oauth_provider = oauth_prov
+                print(f"Remote MCP URL : {pub_url}/mcp")
+                print(f"Pairing PIN    : {oauth_prov.pin_display}")
+                window.log_system(f"Remote MCP URL : {pub_url}/mcp | Pairing PIN : {oauth_prov.pin_display}", "SYS")
+            else:
+                print(f"Remote MCP URL : {pub_url}/mcp (no-auth)")
+                window.log_system(f"Remote MCP URL : {pub_url}/mcp (no-auth)", "SYS")
     
     # If standalone backend mode requested via --bend / --backend
     if launch_backend_standalone:
@@ -3843,8 +3877,9 @@ if __name__ == "__main__":
             if hasattr(window, 'tab_compile') and hasattr(window.tab_compile, 'bottom_tabs'):
                 window.tab_compile.bottom_tabs.setCurrentIndex(1) # LOG TAB
 
-    window.show()
-    window.raise_()
-    window.activateWindow()
+    if not mcp_headless:
+        window.show()
+        window.raise_()
+        window.activateWindow()
     
     sys.exit(app.exec())
