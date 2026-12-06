@@ -1,38 +1,79 @@
 """
 silis/core/mcp/oauth.py
-Built-in local OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591 / 8414 / 9728)
-with 6-digit pairing PIN for zero-setup remote web MCP access.
+Hardened local OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591 / 8414 / 9728 / 8707 / 9207)
+with 8-char pairing code, CSRF protection, AI-provider allowlist, and GNU AGPLv3 risk confirmation.
 """
 
 import base64
 import hashlib
 import hmac
 import html
+import re
 import secrets
+import sys
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from .security import validate_ai_redirect_uri
+
+
+_PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # Unambiguous uppercase alphanumeric
+_PIN_TTL_S = 600.0        # 10 minutes
+_LOCKOUT_TTL_S = 300.0    # 5 minutes
+_TOKEN_TTL_S = 14400.0    # 4 hours
+_SILIS_REPO_URL = "https://github.com/The-Silis-Foundation/silis"
+
+
+def _generate_pairing_code() -> Tuple[str, str]:
+    raw = "".join(secrets.choice(_PAIRING_ALPHABET) for _ in range(8))
+    return raw, f"{raw[:4]}-{raw[4:]}"
+
+
+def _normalize_code(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", raw or "").upper()
 
 
 class LocalOAuth2Provider:
-    def __init__(self, issuer: str, pin: Optional[str] = None):
+    def __init__(
+        self,
+        issuer: str,
+        pin: Optional[str] = None,
+        allowed_ai_hosts: Optional[Iterable[str]] = None,
+    ):
         self.issuer = issuer.rstrip("/")
-        raw_digits = "".join(ch for ch in (pin or "") if ch.isdigit())
-        if len(raw_digits) != 6:
-            raw_digits = f"{secrets.randbelow(1000000):06d}"
-        self.pin_digits = raw_digits
-        self.pin_display = f"{raw_digits[:3]}-{raw_digits[3:]}"
+        self.expected_resource = f"{self.issuer}/mcp"
+        self.allowed_ai_hosts = list(allowed_ai_hosts or [])
+
+        norm_pin = _normalize_code(pin or "")
+        if len(norm_pin) >= 6:
+            self.pin_digits = norm_pin
+            self.pin_display = (
+                f"{norm_pin[:4]}-{norm_pin[4:]}" if len(norm_pin) == 8 else f"{norm_pin[:3]}-{norm_pin[3:]}"
+            )
+        else:
+            self.pin_digits, self.pin_display = _generate_pairing_code()
 
         self._lock = threading.RLock()
+        self._pin_issued_at = time.time()
+        self._pin_used = False
+        self._lockout_until = 0.0
+        self._failed_count = 0
+
         self._clients: Dict[str, Dict[str, Any]] = {}
+        self._csrf_tokens: Dict[str, float] = {}
         self._codes: Dict[str, Dict[str, Any]] = {}
-        self._tokens: Dict[str, float] = {}  # access_token -> expires_at
-        self._failed_attempts: List[float] = []
+        self._tokens: Dict[str, Dict[str, Any]] = {}  # access_token -> {expires_at, aud}
+
+    def _rotate_pin_locked(self) -> None:
+        self.pin_digits, self.pin_display = _generate_pairing_code()
+        self._pin_issued_at = time.time()
+        self._pin_used = False
 
     def protected_resource_metadata(self) -> Dict[str, Any]:
         return {
-            "resource": f"{self.issuer}/mcp",
+            "resource": self.expected_resource,
             "authorization_servers": [self.issuer],
             "bearer_methods_supported": ["header"],
         }
@@ -47,18 +88,23 @@ class LocalOAuth2Provider:
             "grant_types_supported": ["authorization_code"],
             "code_challenge_methods_supported": ["S256"],
             "token_endpoint_auth_methods_supported": ["none"],
+            "authorization_response_iss_parameter_supported": True,
         }
 
     def register_client(self, body: Dict[str, Any]) -> Dict[str, Any]:
         redirects = body.get("redirect_uris") or []
         if not isinstance(redirects, list) or not redirects:
             raise ValueError("Dynamic client registration requires non-empty 'redirect_uris'.")
+        validated_redirects: List[str] = []
+        for u in redirects:
+            validated_redirects.append(validate_ai_redirect_uri(str(u), extra_hosts=self.allowed_ai_hosts))
+
         cid = f"silis_web_{secrets.token_hex(8)}"
         cname = str(body.get("client_name") or "MCP Web Client")[:120]
         rec = {
             "client_id": cid,
             "client_name": cname,
-            "redirect_uris": [str(u) for u in redirects],
+            "redirect_uris": validated_redirects,
             "token_endpoint_auth_method": "none",
             "grant_types": ["authorization_code"],
             "response_types": ["code"],
@@ -67,78 +113,157 @@ class LocalOAuth2Provider:
             self._clients[cid] = rec
         return rec
 
-    def _check_pin_rate_limit_locked(self) -> None:
+    def _verify_pin(self, user_pin: str) -> str:
+        norm = _normalize_code(user_pin)
         now = time.time()
-        self._failed_attempts = [t for t in self._failed_attempts if (now - t) < 60.0]
-        if len(self._failed_attempts) >= 5:
-            raise PermissionError("Too many failed PIN attempts. Wait 60 seconds and try again.")
-
-    def _verify_pin(self, user_pin: str) -> bool:
-        digits = "".join(ch for ch in (user_pin or "") if ch.isdigit())
         with self._lock:
-            self._check_pin_rate_limit_locked()
-            ok = hmac.compare_digest(digits.encode("utf-8"), self.pin_digits.encode("utf-8"))
+            if self._lockout_until > now:
+                rem = int(self._lockout_until - now) + 1
+                raise PermissionError(f"Pairing locked out after repeated failures. Try again in {rem}s.")
+            if self._pin_used:
+                raise PermissionError("Pairing code already used. Restart server or request a new code.")
+            if (now - self._pin_issued_at) > _PIN_TTL_S:
+                raise PermissionError("Pairing code expired (10-minute TTL). Restart server to issue a fresh code.")
+            ok = bool(norm) and hmac.compare_digest(norm.encode("utf-8"), self.pin_digits.encode("utf-8"))
             if not ok:
-                self._failed_attempts.append(time.time())
-            return ok
+                self._failed_count += 1
+                if self._failed_count >= 5:
+                    self._lockout_until = now + _LOCKOUT_TTL_S
+                    self._failed_count = 0
+                    self._rotate_pin_locked()
+                    sys.stderr.write(
+                        "[SECURITY ALERT] 5 failed OAuth pairing attempts detected; "
+                        "locked out for 300s and rotated pairing code.\n"
+                    )
+                    sys.stderr.flush()
+                    raise PermissionError("Too many failed pairing attempts (5-minute lockout). Pairing code rotated.")
+                return "bad_pin"
+            self._failed_count = 0
+            self._pin_used = True
+            return "ok"
+
+    def _issue_csrf_locked(self) -> str:
+        now = time.time()
+        expired = [k for k, exp in self._csrf_tokens.items() if exp < now]
+        for k in expired:
+            self._csrf_tokens.pop(k, None)
+        tok = secrets.token_urlsafe(24)
+        self._csrf_tokens[tok] = now + _PIN_TTL_S
+        return tok
+
+    def _consume_csrf_locked(self, tok: str) -> bool:
+        exp = self._csrf_tokens.pop(tok, None)
+        return bool(exp is not None and exp >= time.time())
+
+    def _validate_resource_param(self, resource: str) -> None:
+        if not resource:
+            return
+        r = resource.strip().rstrip("/")
+        if r not in (self.expected_resource, self.issuer):
+            raise ValueError(f"Invalid resource '{resource}'; expected '{self.expected_resource}'.")
 
     def render_authorize_page(self, params: Dict[str, str], error_msg: str = "") -> str:
         cid = params.get("client_id", "")
+        redir = params.get("redirect_uri", "")
+        if redir:
+            try:
+                validate_ai_redirect_uri(redir, extra_hosts=self.allowed_ai_hosts)
+            except Exception as exc:
+                error_msg = error_msg or str(exc)
+
         with self._lock:
             cinfo = self._clients.get(cid, {})
+            csrf_tok = self._issue_csrf_locked()
+
         cname = html.escape(str(cinfo.get("client_name") or cid or "MCP Client"))
-        redir = params.get("redirect_uri", "")
-        redir_host = html.escape(urllib.parse.urlparse(redir).netloc or redir)
+        redir_host = html.escape(urllib.parse.urlparse(redir).netloc or redir or "unknown")
         err_html = f'<p class="err">{html.escape(error_msg)}</p>' if error_msg else ""
         hidden_inputs = "\n".join(
             f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}" />'
             for k, v in params.items()
-            if k in ("client_id", "redirect_uri", "response_type", "state", "code_challenge", "code_challenge_method", "scope")
+            if k in ("client_id", "redirect_uri", "response_type", "state", "code_challenge", "code_challenge_method", "scope", "resource")
         )
         return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Silis MCP Pairing</title>
 <style>
-body{{background:#111418;color:#e6edf3;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}}
-.card{{background:#181c22;border:1px solid #30363d;border-radius:8px;padding:24px;width:360px}}
+body{{background:#111418;color:#e6edf3;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px}}
+.card{{background:#181c22;border:1px solid #30363d;border-radius:8px;padding:24px;width:420px;max-width:100%}}
 h2{{margin:0 0 12px;font-size:18px}} p{{font-size:13px;color:#8b949e;margin:6px 0}}
+.warn{{background:#2a1c12;border:1px solid #d29922;border-radius:6px;padding:10px 12px;margin:12px 0;font-size:12px;color:#f0c674;line-height:1.45}}
 .err{{color:#f85149;font-weight:600}} code{{color:#79c0ff}}
-input[type=text]{{width:100%;box-sizing:border-box;padding:10px;margin:12px 0;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;font-size:16px;letter-spacing:2px;text-align:center}}
+input[type=text]{{width:100%;box-sizing:border-box;padding:10px;margin:12px 0;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;font-size:16px;letter-spacing:2px;text-align:center;text-transform:uppercase}}
+.chk{{display:flex;gap:8px;align-items:flex-start;font-size:12px;color:#c9d1d9;margin:10px 0 14px;cursor:pointer;line-height:1.4}}
+.chk input{{margin-top:2px}}
 button{{width:100%;padding:10px;background:#238636;color:#fff;border:0;border-radius:6px;font-size:14px;font-weight:600;cursor:pointer}}
+.footer{{margin-top:14px;padding-top:10px;border-top:1px solid #30363d;font-size:11px;color:#8b949e;text-align:center}}
+.footer a{{color:#79c0ff;text-decoration:none}}
 </style></head><body><div class="card">
 <h2>Authorize Silis MCP Access</h2>
 <p>Client: <code>{cname}</code></p>
 <p>Redirect Host: <code>{redir_host}</code></p>
+<div class="warn">
+<strong>Security &amp; AGPLv3 Risk Notice:</strong> Granting access allows remote AI client
+<code>{redir_host}</code> to read/write files and execute EDA tools inside your jailed Silis workspace.
+Under <strong>GNU AGPLv3 Sections 15 (Disclaimer of Warranty) and 16 (Limitation of Liability)</strong>,
+Silis is provided <strong>&ldquo;AS IS&rdquo; without warranty of any kind</strong>; you assume sole
+responsibility for all security and operational risk.
+</div>
 {err_html}
 <form method="POST" action="/oauth/authorize">
 {hidden_inputs}
-<input type="text" name="pin" placeholder="XXX-XXX" autocomplete="off" autofocus required />
+<input type="hidden" name="csrf_token" value="{html.escape(csrf_tok)}" />
+<input type="text" name="pin" placeholder="XXXX-XXXX" autocomplete="off" autofocus required />
+<label class="chk">
+<input type="checkbox" name="accept_risk" value="on" required />
+<span>I confirm the operational security risks under GNU AGPLv3 Sections 15 &amp; 16: Silis is provided &ldquo;AS IS&rdquo; without warranty, and I accept sole responsibility for remote AI access.</span>
+</label>
 <button type="submit">Pair &amp; Authorize</button>
-</form></div></body></html>"""
+</form>
+<div class="footer">Licensed under GNU AGPLv3 &mdash; <a href="{_SILIS_REPO_URL}" target="_blank" rel="noopener">Source Repository</a></div>
+</div></body></html>"""
 
     def handle_authorize_post(self, form: Dict[str, str]) -> Tuple[int, str, Optional[str]]:
         cid = form.get("client_id", "")
         redir = form.get("redirect_uri", "")
         challenge = form.get("code_challenge", "")
-        method = (form.get("code_challenge_method") or "S256").upper()
+        method = (form.get("code_challenge_method") or "").upper()
         state = form.get("state", "")
         pin = form.get("pin", "")
+        csrf = form.get("csrf_token", "")
+        resource = form.get("resource", "")
+
+        try:
+            validate_ai_redirect_uri(redir, extra_hosts=self.allowed_ai_hosts)
+        except Exception as exc:
+            return 400, self.render_authorize_page(form, str(exc)), None
 
         with self._lock:
+            if not self._consume_csrf_locked(csrf):
+                return 403, self.render_authorize_page(form, "Invalid or expired CSRF token."), None
             client = self._clients.get(cid)
             if not client:
                 return 400, self.render_authorize_page(form, "Unknown client_id."), None
             if redir not in client.get("redirect_uris", []):
                 return 400, self.render_authorize_page(form, "redirect_uri mismatch."), None
+
+        if form.get("accept_risk") != "on":
+            return 400, self.render_authorize_page(form, "You must check the AGPLv3 risk acknowledgement box to authorize."), None
+
         if not challenge or method != "S256":
             return 400, self.render_authorize_page(form, "PKCE S256 code_challenge required."), None
 
         try:
-            pin_ok = self._verify_pin(pin)
+            self._validate_resource_param(resource)
+        except ValueError as exc:
+            return 400, self.render_authorize_page(form, str(exc)), None
+
+        try:
+            pin_st = self._verify_pin(pin)
         except PermissionError as exc:
             return 429, self.render_authorize_page(form, str(exc)), None
 
-        if not pin_ok:
-            return 403, self.render_authorize_page(form, "Invalid 6-digit pairing PIN."), None
+        if pin_st != "ok":
+            return 403, self.render_authorize_page(form, "Invalid pairing code."), None
 
         code = secrets.token_urlsafe(32)
         with self._lock:
@@ -146,9 +271,10 @@ button{{width:100%;padding:10px;background:#238636;color:#fff;border:0;border-ra
                 "client_id": cid,
                 "redirect_uri": redir,
                 "code_challenge": challenge,
+                "resource": resource.strip().rstrip("/") if resource else self.expected_resource,
                 "expires_at": time.time() + 120.0,
             }
-        q: Dict[str, str] = {"code": code}
+        q: Dict[str, str] = {"code": code, "iss": self.issuer}
         if state:
             q["state"] = state
         sep = "&" if "?" in redir else "?"
@@ -162,6 +288,7 @@ button{{width:100%;padding:10px;background:#238636;color:#fff;border:0;border-ra
         cid = form.get("client_id", "")
         redir = form.get("redirect_uri", "")
         verifier = form.get("code_verifier", "")
+        resource = form.get("resource", "")
 
         with self._lock:
             rec = self._codes.pop(code, None)
@@ -169,6 +296,13 @@ button{{width:100%;padding:10px;background:#238636;color:#fff;border:0;border-ra
             return 400, {"error": "invalid_grant", "error_description": "Invalid or expired authorization code."}
         if rec["client_id"] != cid or rec["redirect_uri"] != redir:
             return 400, {"error": "invalid_grant", "error_description": "client_id or redirect_uri mismatch."}
+        if resource:
+            try:
+                self._validate_resource_param(resource)
+            except ValueError as exc:
+                return 400, {"error": "invalid_target", "error_description": str(exc)}
+            if resource.strip().rstrip("/") != rec.get("resource"):
+                return 400, {"error": "invalid_target", "error_description": "resource mismatch with authorization request."}
         if not verifier:
             return 400, {"error": "invalid_request", "error_description": "Missing PKCE code_verifier."}
 
@@ -179,11 +313,14 @@ button{{width:100%;padding:10px;background:#238636;color:#fff;border:0;border-ra
 
         token = secrets.token_urlsafe(32)
         with self._lock:
-            self._tokens[token] = time.time() + 86400.0
+            self._tokens[token] = {
+                "expires_at": time.time() + _TOKEN_TTL_S,
+                "aud": rec.get("resource") or self.expected_resource,
+            }
         return 200, {
             "access_token": token,
             "token_type": "Bearer",
-            "expires_in": 86400,
+            "expires_in": int(_TOKEN_TTL_S),
         }
 
     def verify_bearer_token(self, auth_header: str) -> bool:
@@ -192,10 +329,12 @@ button{{width:100%;padding:10px;background:#238636;color:#fff;border:0;border-ra
         tok = auth_header[7:].strip()
         now = time.time()
         with self._lock:
-            exp = self._tokens.get(tok)
-            if exp is None:
+            rec = self._tokens.get(tok)
+            if rec is None:
                 return False
-            if exp < now:
+            if rec["expires_at"] < now:
                 self._tokens.pop(tok, None)
+                return False
+            if rec.get("aud") not in (self.expected_resource, self.issuer):
                 return False
             return True

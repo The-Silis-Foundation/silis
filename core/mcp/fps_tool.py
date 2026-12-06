@@ -105,6 +105,14 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
         return out
 
     if action == "write_tcl":
+        if getattr(ctx, "remote_mode", False):
+            if not getattr(ctx, "allow_remote_tcl", False):
+                raise PermissionError(
+                    "fps(action='write_tcl') is disabled in remote MCP mode unless --allow-remote-tcl is set; "
+                    "use declarative fps(action='declare') instead."
+                )
+            from .security import validate_remote_tcl
+            validate_remote_tcl(str(args.get("content") or ""), source="fps.write_tcl")
         target = (args.get("target") or "fp").lower()
         if target not in ("fp", "place", "cts", "route", "fill", "dft"):
             raise ValueError(f"Unsupported write_tcl target '{target}'. Use fp|place|cts|route|fill|dft.")

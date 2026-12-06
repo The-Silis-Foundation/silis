@@ -5,6 +5,7 @@ Serialized asynchronous EDA job queue and OpenROAD/Yosys/Silis error forensics.
 
 import os
 import re
+import sys
 import json
 import time
 import uuid
@@ -190,6 +191,8 @@ class MCPJobManager:
                     pass
 
         def _worker():
+            from .loader import SilisAsciiLoader
+            loader: Optional[SilisAsciiLoader] = None
             try:
                 with self._flow_lock:
                     if cancel_ev.is_set():
@@ -199,9 +202,15 @@ class MCPJobManager:
                         return
                     with self._lock:
                         rec["status"] = "RUNNING"
+                    loader = SilisAsciiLoader(f"{name}: starting...", stream=sys.stderr).start()
                     _update_progress(0.0, f"Started {name}")
                     try:
-                        res = fn(_update_progress, cancel_ev)
+                        def _prog_with_loader(pct: Optional[float], msg: str, log_path: Optional[str] = None, raw_lines: Optional[List[str]] = None):
+                            if loader is not None and msg:
+                                loader.set_message(f"{name}: {msg}")
+                            _update_progress(pct, msg, log_path=log_path, raw_lines=raw_lines)
+
+                        res = fn(_prog_with_loader, cancel_ev)
                         self.release_project_lock(norm_proj, job_id)
                         with self._lock:
                             rec["status"] = "CANCELLED" if cancel_ev.is_set() else "DONE"
@@ -235,6 +244,10 @@ class MCPJobManager:
                             except Exception:
                                 pass
             finally:
+                if loader is not None:
+                    with self._lock:
+                        st = rec.get("status", "DONE")
+                    loader.stop(final_msg=f"{name} {st}", ok=(st == "DONE"))
                 self.release_project_lock(norm_proj, job_id)
                 done_ev.set()
 

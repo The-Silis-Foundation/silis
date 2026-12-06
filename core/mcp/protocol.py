@@ -15,8 +15,15 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Optional, Set
+from typing import Any, Callable, Dict, Iterable, Optional, Set
 import threading
+
+from .security import (
+    ALLOWED_AI_HOSTS,
+    TokenBucketRateLimiter,
+    validate_ai_origin,
+    validate_ai_redirect_uri,
+)
 
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -97,6 +104,7 @@ class SilisMCPServer:
         server_version: str = "2.1.0",
         oauth_provider: Optional[Any] = None,
         tunnel_host: Optional[str] = None,
+        remote_mode: bool = False,
     ):
         self.context = context
         self.host = "127.0.0.1"
@@ -105,10 +113,13 @@ class SilisMCPServer:
         self.oauth_provider = oauth_provider
         self.server_name = server_name
         self.server_version = server_version
+        self.remote_mode = bool(remote_mode or tunnel_host or getattr(context, "remote_mode", False))
         self._sessions: Dict[str, _MCPSession] = {}
         self._sess_lock = threading.RLock()
         self._allowed_hosts: Set[str] = set()
         self._allowed_origins: Set[str] = set()
+        self._extra_ai_hosts: Set[str] = set()
+        self._rate_limiter = TokenBucketRateLimiter(rate_per_sec=1.0, burst=20)
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         if tunnel_host:
@@ -117,16 +128,24 @@ class SilisMCPServer:
         if hasattr(self.context, "set_notifier"):
             self.context.set_notifier(self.broadcast_notification)
 
-    def enable_tunnel_host(self, tunnel_host: str) -> None:
+    def enable_tunnel_host(
+        self,
+        tunnel_host: str,
+        extra_allowed_hosts: Optional[Iterable[str]] = None,
+    ) -> None:
+        self.remote_mode = True
+        for eh in extra_allowed_hosts or []:
+            s = (eh or "").strip().lower()
+            if s:
+                self._extra_ai_hosts.add(s)
+                self._allowed_origins.add(f"https://{s}")
         h = (tunnel_host or "").lower().strip()
         if h:
             self._allowed_hosts.add(h)
-            self._allowed_origins.update({
-                f"https://{h}",
-                "https://claude.ai",
-                "https://chatgpt.com",
-                "https://chat.openai.com",
-            })
+            self._allowed_origins.add(f"https://{h}")
+        for ah in ALLOWED_AI_HOSTS:
+            if ah not in _LOCAL_HOSTS:
+                self._allowed_origins.add(f"https://{ah}")
 
     def broadcast_notification(self, method: str, params: Dict[str, Any]) -> None:
         with self._sess_lock:
@@ -216,6 +235,12 @@ class SilisMCPServer:
                 tname = params.get("name", "")
                 targs = params.get("arguments") or {}
                 result = self.context.call_tool(tname, targs)
+                if self.remote_mode or getattr(self.context, "remote_mode", False):
+                    act = targs.get("action") if isinstance(targs, dict) else None
+                    ok_flag = not bool(isinstance(result, dict) and result.get("isError"))
+                    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    sys.stderr.write(f"[REMOTE-MCP] {ts} tool={tname} action={act} ok={ok_flag}\n")
+                    sys.stderr.flush()
             elif method == "resources/list":
                 result = {"resources": self.context.list_resources()}
             elif method == "resources/read":
@@ -259,7 +284,12 @@ class SilisMCPServer:
 
             def _cors_headers(self) -> None:
                 origin = self.headers.get("Origin")
-                if origin and _is_local_origin(origin, mcp_srv._allowed_origins):
+                ok_orig = (
+                    validate_ai_origin(origin, tunnel_hosts=mcp_srv._allowed_hosts, extra_hosts=mcp_srv._extra_ai_hosts)
+                    if (mcp_srv.remote_mode or mcp_srv._allowed_hosts)
+                    else _is_local_origin(origin, mcp_srv._allowed_origins)
+                )
+                if origin and ok_orig:
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Vary", "Origin")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
@@ -268,9 +298,15 @@ class SilisMCPServer:
 
             def _check_security(self, require_auth: bool = True) -> bool:
                 origin = self.headers.get("Origin")
-                if origin and not _is_local_origin(origin, mcp_srv._allowed_origins):
-                    self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden cross-origin request"}})
-                    return False
+                if origin:
+                    ok_orig = (
+                        validate_ai_origin(origin, tunnel_hosts=mcp_srv._allowed_hosts, extra_hosts=mcp_srv._extra_ai_hosts)
+                        if (mcp_srv.remote_mode or mcp_srv._allowed_hosts)
+                        else _is_local_origin(origin, mcp_srv._allowed_origins)
+                    )
+                    if not ok_orig:
+                        self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden cross-origin request"}})
+                        return False
                 host_hdr = self.headers.get("Host")
                 if host_hdr and not _is_allowed_host(host_hdr, mcp_srv._allowed_hosts):
                     self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden Host header"}})
@@ -285,31 +321,41 @@ class SilisMCPServer:
                             hdrs["WWW-Authenticate"] = f'Bearer resource_metadata="{mcp_srv.oauth_provider.issuer}/.well-known/oauth-protected-resource"'
                         self._send_json(401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}}, headers=hdrs)
                         return False
+                if require_auth and mcp_srv.remote_mode:
+                    if not mcp_srv._rate_limiter.allow():
+                        self._send_json(429, {"jsonrpc": "2.0", "id": None, "error": {"code": -32029, "message": "Rate limit exceeded (60 req/min, burst 20)."}})
+                        return False
                 return True
 
             def _send_json(self, code: int, body: Any, headers: Optional[Dict[str, str]] = None) -> None:
                 raw = json.dumps(body, default=str).encode("utf-8") if body is not None else b""
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Accel-Buffering", "no")
-                self._cors_headers()
-                if headers:
-                    for k, v in headers.items():
-                        self.send_header(k, v)
-                self.end_headers()
-                if raw:
-                    self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self._cors_headers()
+                    if headers:
+                        for k, v in headers.items():
+                            self.send_header(k, v)
+                    self.end_headers()
+                    if raw:
+                        self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
 
             def _send_html(self, code: int, html_body: str) -> None:
                 raw = html_body.encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
 
             def do_OPTIONS(self) -> None:
                 if not self._check_security(require_auth=False):
@@ -337,6 +383,13 @@ class SilisMCPServer:
                     if not self._check_security(require_auth=False):
                         return
                     q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+                    redir = q.get("redirect_uri", "")
+                    if redir:
+                        try:
+                            validate_ai_redirect_uri(redir, extra_hosts=mcp_srv.oauth_provider.allowed_ai_hosts)
+                        except Exception as exc:
+                            self._send_html(400, mcp_srv.oauth_provider.render_authorize_page(q, str(exc)))
+                            return
                     self._send_html(200, mcp_srv.oauth_provider.render_authorize_page(q))
                     return
 

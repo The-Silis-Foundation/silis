@@ -307,8 +307,10 @@ def handle_cli(args_list):
         print(
             "Silis - ASIC Physical Design Studio, MCP Server, Python SDK & Headless Flow CLI\n\n"
             "1. MCP Server & Python SDK:\n"
-            "  silis -mcp [-p PORT] [--mcp-token TOKEN] [PROJECT]   Start Streamable HTTP MCP server (default 127.0.0.1:8765)\n"
-            "  silis -mcp --tunnel [-p PORT] [--headless] [--no-auth]  Expose remote HTTPS MCP tunnel with 6-digit OAuth PIN\n"
+            "  silis -mcp [-p PORT] [--mcp-token TOKEN] [PROJECT]   Start local Streamable HTTP MCP server (127.0.0.1:8765)\n"
+            "  silis -mcp --tunnel [-p PORT] [--headless]           Expose HTTPS MCP via Tailscale Funnel (OAuth 2.1 + 8-char PIN)\n"
+            "         [--public-url URL] [--workspace-root DIR]     Optional custom HTTPS URL & remote workspace jail\n"
+            "         [--allow-ai-host HOST]... [--allow-remote-tcl] [--accept-remote-risk]\n"
             "  silis --mcp-bridge URL [--mcp-token TOKEN]           Stdio-to-HTTP JSON-RPC relay for stdio MCP clients\n"
             "  silis --install-sdk                                  Install host Python SDK bridge (silis.pth) & CLI symlink\n"
             "  silis <script.py>                                    Execute a Python SDK automation script\n\n"

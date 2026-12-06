@@ -3768,6 +3768,11 @@ if __name__ == "__main__":
     mcp_tunnel = False
     mcp_no_auth = False
     mcp_headless = False
+    mcp_public_url = None
+    mcp_workspace_root = None
+    mcp_allow_ai_hosts = []
+    mcp_allow_remote_tcl = False
+    mcp_accept_remote_risk = False
     argv_copy = list(sys.argv[1:])
     idx = 0
     while idx < len(argv_copy):
@@ -3787,6 +3792,24 @@ if __name__ == "__main__":
         elif arg == "--headless":
             mcp_headless = True
             argv_copy.pop(idx)
+        elif arg == "--allow-remote-tcl":
+            mcp_allow_remote_tcl = True
+            argv_copy.pop(idx)
+        elif arg == "--accept-remote-risk":
+            mcp_accept_remote_risk = True
+            argv_copy.pop(idx)
+        elif arg == "--public-url" and idx + 1 < len(argv_copy):
+            mcp_public_url = argv_copy[idx + 1].rstrip("/")
+            argv_copy.pop(idx)
+            argv_copy.pop(idx)
+        elif arg == "--workspace-root" and idx + 1 < len(argv_copy):
+            mcp_workspace_root = argv_copy[idx + 1]
+            argv_copy.pop(idx)
+            argv_copy.pop(idx)
+        elif arg == "--allow-ai-host" and idx + 1 < len(argv_copy):
+            mcp_allow_ai_hosts.append(argv_copy[idx + 1])
+            argv_copy.pop(idx)
+            argv_copy.pop(idx)
         elif arg in ["-p", "--port"] and idx + 1 < len(argv_copy):
             mcp_port = int(argv_copy[idx + 1])
             argv_copy.pop(idx)
@@ -3805,6 +3828,14 @@ if __name__ == "__main__":
         else:
             idx += 1
 
+    remote_mode = bool(mcp_enabled and (mcp_tunnel or mcp_public_url))
+    if remote_mode and mcp_no_auth:
+        print("[SECURITY ERROR] --no-auth is forbidden when --tunnel or --public-url is active.", file=sys.stderr)
+        sys.exit(2)
+    if remote_mode:
+        from core.mcp.tunnel import ensure_remote_risk_consent
+        ensure_remote_risk_consent(accept_flag=mcp_accept_remote_risk)
+
     # Pre-load alias database so IDE doesn't block later
     SSAForge.load_aliases()
     
@@ -3814,7 +3845,13 @@ if __name__ == "__main__":
     mcp_tunnel_obj = None
     if mcp_enabled:
         from core.mcp import SilisMCPContext, start_mcp_server
-        mcp_ctx = SilisMCPContext(ide=window, project_path=proj_to_open)
+        mcp_ctx = SilisMCPContext(
+            ide=window,
+            project_path=proj_to_open,
+            remote_mode=remote_mode,
+            remote_workspace_root=mcp_workspace_root,
+            allow_remote_tcl=mcp_allow_remote_tcl,
+        )
         window._mcp_context = mcp_ctx
         mcp_server = start_mcp_server(mcp_ctx, port=mcp_port, token=mcp_token)
         window._mcp_server = mcp_server
@@ -3822,24 +3859,26 @@ if __name__ == "__main__":
         msg = f"Silis MCP Streamable HTTP listening at http://127.0.0.1:{mcp_server.port}/mcp"
         print(f"[SILIS-MCP] {msg}")
         window.log_system(msg, "SYS")
-        if mcp_tunnel:
+        if remote_mode:
             import urllib.parse as _up
-            from core.mcp.tunnel import CloudflareQuickTunnel
+            from core.mcp.tunnel import TailscaleFunnel
             from core.mcp.oauth import LocalOAuth2Provider
-            mcp_tunnel_obj = CloudflareQuickTunnel(mcp_server.port)
-            pub_url = mcp_tunnel_obj.start()
-            app.aboutToQuit.connect(mcp_tunnel_obj.stop)
-            pub_host = _up.urlparse(pub_url).hostname or ""
-            mcp_server.enable_tunnel_host(pub_host)
-            if not mcp_no_auth:
-                oauth_prov = LocalOAuth2Provider(issuer=pub_url)
-                mcp_server.oauth_provider = oauth_prov
-                print(f"Remote MCP URL : {pub_url}/mcp")
-                print(f"Pairing PIN    : {oauth_prov.pin_display}")
-                window.log_system(f"Remote MCP URL : {pub_url}/mcp | Pairing PIN : {oauth_prov.pin_display}", "SYS")
+            if mcp_tunnel:
+                mcp_tunnel_obj = TailscaleFunnel(mcp_server.port, headless=mcp_headless)
+                pub_url = mcp_tunnel_obj.prepare()
+                app.aboutToQuit.connect(mcp_tunnel_obj.stop)
             else:
-                print(f"Remote MCP URL : {pub_url}/mcp (no-auth)")
-                window.log_system(f"Remote MCP URL : {pub_url}/mcp (no-auth)", "SYS")
+                pub_url = str(mcp_public_url).rstrip("/")
+            pub_host = _up.urlparse(pub_url).hostname or ""
+            mcp_server.remote_mode = True
+            mcp_server.enable_tunnel_host(pub_host, extra_allowed_hosts=mcp_allow_ai_hosts)
+            oauth_prov = LocalOAuth2Provider(issuer=pub_url, allowed_ai_hosts=mcp_allow_ai_hosts)
+            mcp_server.oauth_provider = oauth_prov
+            if mcp_tunnel_obj is not None:
+                pub_url = mcp_tunnel_obj.start()
+            print(f"Remote MCP URL : {pub_url}/mcp")
+            print(f"Pairing Code   : {oauth_prov.pin_display} (expires in 10 min, single-use, 5-attempt lockout)")
+            window.log_system(f"Remote MCP URL : {pub_url}/mcp | Pairing Code : {oauth_prov.pin_display}", "SYS")
     
     # If standalone backend mode requested via --bend / --backend
     if launch_backend_standalone:

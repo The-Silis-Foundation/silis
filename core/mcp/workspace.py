@@ -170,6 +170,10 @@ def _collect_workspace_files(
 def handle_define_rtl(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     filename = _strip_subdir_prefix(args["filename"], "rtl")
     content = args["content"]
+    if getattr(ctx, "remote_mode", False):
+        from .security import sanitize_defines, validate_remote_hdl
+        validate_remote_hdl(content, filename=filename)
+        sanitize_defines(args.get("defines"))
     subdir = (args.get("subdir") or "").strip()
     rel_sub = os.path.join("rtl", subdir) if subdir else "rtl"
     dest = jail_path(proj.root_dir, filename, subdir=rel_sub)
@@ -231,6 +235,10 @@ def handle_define_rtl(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
 def handle_define_tb(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     filename = _strip_subdir_prefix(args["filename"], "tb")
     content = args["content"]
+    if getattr(ctx, "remote_mode", False):
+        from .security import sanitize_defines, validate_remote_hdl
+        validate_remote_hdl(content, filename=filename)
+        sanitize_defines(args.get("defines"))
     subdir = (args.get("subdir") or "").strip()
     rel_sub = os.path.join("tb", subdir) if subdir else "tb"
     dest = jail_path(proj.root_dir, filename, subdir=rel_sub)
@@ -277,6 +285,9 @@ def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
     raw_content = args.get("content")
     if raw_content is not None:
         sdc_text = str(raw_content)
+        if getattr(ctx, "remote_mode", False):
+            from .security import validate_remote_tcl
+            validate_remote_tcl(sdc_text, source="define_sdc")
     else:
         from core.sdk.sdc import SDCBuilder
         sdc = SDCBuilder(proj.top_module)
@@ -369,6 +380,9 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
     raw_content = args.get("content")
     if raw_content is not None:
         upf_text = str(raw_content)
+        if getattr(ctx, "remote_mode", False):
+            from .security import validate_remote_tcl
+            validate_remote_tcl(upf_text, source="write_upf")
         wmeta = atomic_write_text(proj.root_dir, dest, upf_text, overwrite=bool(args.get("overwrite", True)))
         proj.import_upf(dest, copy=False)
     else:
@@ -588,6 +602,14 @@ def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str
         ))
         if bool(args.get("dry_run", False)):
             return {"ok": True, "action": "patch", "dry_run": True, "diff": diff_txt, "sha256": cur_sha}
+        if getattr(ctx, "remote_mode", False):
+            low_p = str(target).lower()
+            if low_p.endswith((".tcl", ".sdc", ".upf")):
+                from .security import validate_remote_tcl
+                validate_remote_tcl(new_full, source=args["path"])
+            elif low_p.endswith((".v", ".sv", ".vh", ".svh")):
+                from .security import validate_remote_hdl
+                validate_remote_hdl(new_full, filename=args["path"])
         wmeta = atomic_write_text(proj.root_dir, target, new_full, overwrite=True)
         _refresh_ide_workspace(ctx)
         return {"ok": True, "action": "patch", "dry_run": False, "diff": diff_txt, "file": wmeta}

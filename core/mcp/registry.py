@@ -204,8 +204,22 @@ class SilisMCPContext:
     Thread-safe via project RLock and queued Qt main-thread GUI dispatch.
     """
 
-    def __init__(self, ide: Any = None, project_path: Optional[str] = None):
+    def __init__(
+        self,
+        ide: Any = None,
+        project_path: Optional[str] = None,
+        remote_mode: bool = False,
+        remote_workspace_root: Optional[str] = None,
+        allow_remote_tcl: bool = False,
+    ):
         self.ide = ide
+        self.remote_mode = bool(remote_mode)
+        self.allow_remote_tcl = bool(allow_remote_tcl)
+        if self.remote_mode:
+            from .security import resolve_remote_workspace_root
+            self.remote_workspace_root: Optional[str] = resolve_remote_workspace_root(remote_workspace_root)
+        else:
+            self.remote_workspace_root = remote_workspace_root
         self._lock = threading.RLock()
         self._dispatcher = _GuiDispatcher(ide if isinstance(ide, QObject) else None)
         self._notifier: Optional[Callable[[str, Dict[str, Any]], None]] = None
@@ -482,7 +496,7 @@ class SilisMCPContext:
             if name in self._tools:
                 desc, schema, _ = self._tools[name]
                 out.append({"name": name, "description": desc, "inputSchema": schema})
-        if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") == "1" and "execute_sdk_python" in self._tools:
+        if (not self.remote_mode) and os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") == "1" and "execute_sdk_python" in self._tools:
             desc, schema, _ = self._tools["execute_sdk_python"]
             out.append({"name": "execute_sdk_python", "description": desc, "inputSchema": schema})
         return out
@@ -678,6 +692,9 @@ class SilisMCPContext:
             return {"ok": True, "projects": projs, "count": len(projs)}
         if action == "register":
             path = args["path"]
+            if self.remote_mode and self.remote_workspace_root:
+                from .security import ensure_inside_remote_workspace
+                ensure_inside_remote_workspace(path, self.remote_workspace_root)
             project_registry.register_project(path)
             return {"ok": True, "registered": os.path.abspath(path)}
         if action == "create":
@@ -687,7 +704,12 @@ class SilisMCPContext:
                 os.chdir(os.path.expanduser("~"))
             import uuid as _uuid
             raw_loc = args.get("loc") or args.get("location") or args.get("path")
-            if not raw_loc:
+            if self.remote_mode and self.remote_workspace_root:
+                from .security import ensure_inside_remote_workspace
+                if not raw_loc:
+                    raw_loc = os.path.join(self.remote_workspace_root, str(args["name"]))
+                raw_loc = ensure_inside_remote_workspace(str(raw_loc), self.remote_workspace_root)
+            elif not raw_loc:
                 safe_base = os.path.join(os.path.expanduser("~"), "silis_projects")
                 os.makedirs(safe_base, exist_ok=True)
                 raw_loc = os.path.join(safe_base, str(args["name"]))
@@ -750,11 +772,22 @@ class SilisMCPContext:
                     self.jobs.release_project_lock(_cur_root, _cur_lock)
         if action == "load":
             import uuid as _uuid
+            path_or_name = args.get("path") or args.get("name")
+            if self.remote_mode and self.remote_workspace_root and path_or_name:
+                from .security import ensure_inside_remote_workspace
+                cand_s = str(path_or_name)
+                if os.path.isabs(cand_s) or os.sep in cand_s or cand_s.startswith("."):
+                    ensure_inside_remote_workspace(cand_s, self.remote_workspace_root)
+                else:
+                    cand_dir = os.path.join(self.remote_workspace_root, cand_s)
+                    if os.path.exists(cand_dir):
+                        path_or_name = cand_dir
+                    else:
+                        ensure_inside_remote_workspace(cand_dir, self.remote_workspace_root)
             if self._project is not None:
                 _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
                 self.jobs.acquire_project_lock(self._project.root_dir, _cur_lock, "project_manage_load")
                 self.jobs.release_project_lock(self._project.root_dir, _cur_lock)
-            path_or_name = args.get("path") or args.get("name")
             with self._lock:
                 proj, _ = self._bind_project(path_or_name)
             self._sync_ide_project(proj.root_dir, proj.pdk)
@@ -1640,6 +1673,8 @@ class SilisMCPContext:
         return decode_eda_error(args.get("code_or_log_line", ""))
 
     def _t_execute_sdk_python(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        if self.remote_mode:
+            raise PermissionError("execute_sdk_python is permanently disabled in remote MCP mode.")
         if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") != "1":
             raise PermissionError("execute_sdk_python is disabled by default; set SILIS_MCP_ALLOW_EXEC=1 to enable.")
         import contextlib, io, uuid as _uuid
@@ -2041,6 +2076,19 @@ class SilisMCPContext:
         t0 = time.time()
         act = args["action"]
         proj, _ = self._require_project()
+        if act == "import_local":
+            if self.remote_mode:
+                raise PermissionError("rtl(action='import_local') is disabled in remote MCP mode; use define_rtl or define_tb instead.")
+            res = self._t_sources_manage({
+                "action": "add",
+                "kind": args.get("kind", "rtl"),
+                "paths": args.get("paths") or [],
+                "macro_name": args.get("macro_name"),
+                "lef": args.get("lef"),
+                "lib": args.get("lib"),
+                "gds": args.get("gds"),
+            })
+            return self._canonical_envelope("rtl", act, t0, data=self._strip_legacy_meta(res), gui_view=res.get("gui_view"))
         import uuid as _uuid
         _lock_owner = f"sync_rtl_{_uuid.uuid4().hex[:8]}"
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"rtl_{act}")
@@ -2049,17 +2097,6 @@ class SilisMCPContext:
                 res = handle_define_rtl(self, proj, args)
             elif act == "define_tb":
                 res = handle_define_tb(self, proj, args)
-            elif act == "import_local":
-                res = self._t_sources_manage({
-                    "action": "add",
-                    "kind": args.get("kind", "rtl"),
-                    "paths": args.get("paths") or [],
-                    "macro_name": args.get("macro_name"),
-                    "lef": args.get("lef"),
-                    "lib": args.get("lib"),
-                    "gds": args.get("gds"),
-                })
-                return self._canonical_envelope("rtl", act, t0, data=self._strip_legacy_meta(res), gui_view=res.get("gui_view"))
             else:
                 raise ValueError(f"Unsupported rtl action '{act}'.")
             gv = res.pop("gui_view", None)
@@ -2148,9 +2185,12 @@ class SilisMCPContext:
         t0 = time.time()
         act = args["action"]
         if act == "run":
+            wait_s = float(args.get("wait_seconds", 20.0 if self.remote_mode else 30.0))
+            if self.remote_mode:
+                wait_s = min(wait_s, 20.0)
             run_args = {
                 "steps": args.get("steps"),
-                "wait_seconds": float(args.get("wait_seconds", 30.0)),
+                "wait_seconds": wait_s,
                 "step_options": args.get("step_options"),
                 "macro_name": args.get("macro_name"),
                 "word_size": args.get("word_size"),
@@ -2182,7 +2222,10 @@ class SilisMCPContext:
         if act in ("wait", "status", "cancel"):
             jc_args = {"action": act, "job_id": args["job_id"], "tail_lines": int(args.get("tail_lines", 30))}
             if act == "wait":
-                jc_args["timeout_s"] = float(args.get("timeout_s", 30.0))
+                ts = float(args.get("timeout_s", 20.0 if self.remote_mode else 30.0))
+                if self.remote_mode:
+                    ts = min(ts, 20.0)
+                jc_args["timeout_s"] = ts
             res = self._t_job_control(jc_args)
             return self._canonical_envelope("flow", act, t0, data={"job": res["job"], **{k: v for k, v in res.items() if k not in ("ok", "job", "flow_state")}})
 

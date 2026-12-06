@@ -24,7 +24,7 @@ for _p in (_SILIS_DIR, _CORE_DIR):
 from mcp.oauth import LocalOAuth2Provider
 from mcp.protocol import SilisMCPServer
 from mcp.registry import SilisMCPContext
-from mcp.tunnel import CloudflareQuickTunnel, parse_trycloudflare_url
+from mcp.tunnel import TailscaleFunnel, parse_funnel_consent_url
 
 
 def _check_no_empty_props(schema: dict) -> list:
@@ -176,12 +176,14 @@ class TestMCPHierarchyAndOAuth(unittest.TestCase):
         self.assertEqual(r_fp["structuredContent"]["data"]["job"]["status"], "DONE")
 
     def test_03_oauth_2_1_pkce_dcr_end_to_end(self) -> None:
+        import re as _re
         ctx = SilisMCPContext(ide=None)
         self._ctxs.append(ctx)
-        oauth = LocalOAuth2Provider(issuer="http://127.0.0.1", pin="482917")
-        srv = SilisMCPServer(context=ctx, port=0, oauth_provider=oauth, tunnel_host="demo-test.trycloudflare.com")
+        oauth = LocalOAuth2Provider(issuer="http://127.0.0.1", pin="AB12-CD34")
+        srv = SilisMCPServer(context=ctx, port=0, oauth_provider=oauth, tunnel_host="mybox.tailnet.ts.net")
         port = srv.start()
         oauth.issuer = f"http://127.0.0.1:{port}"
+        oauth.expected_resource = f"http://127.0.0.1:{port}/mcp"
         base = f"http://127.0.0.1:{port}"
         try:
             # 1. Unauthenticated /mcp -> 401 + RFC 9728 WWW-Authenticate
@@ -215,23 +217,35 @@ class TestMCPHierarchyAndOAuth(unittest.TestCase):
                 self.assertEqual(r.status, 201)
                 cid = json.loads(r.read().decode())["client_id"]
 
-            # 4. PKCE S256 challenge + wrong PIN -> 403, right PIN -> 302 code
+            def _get_csrf(redir_uri: str, ch: str) -> str:
+                q = urllib.parse.urlencode({"client_id": cid, "redirect_uri": redir_uri, "code_challenge": ch, "code_challenge_method": "S256"})
+                with urllib.request.urlopen(f"{base}/oauth/authorize?{q}", timeout=5) as rg:
+                    page = rg.read().decode()
+                m = _re.search(r'name="csrf_token"\s+value="([^"]+)"', page)
+                self.assertIsNotNone(m)
+                return m.group(1)  # type: ignore[union-attr]
+
+            # 4. PKCE S256 challenge + wrong PIN -> 403, right PIN + accept_risk=on -> 302 code
             verifier = secrets.token_urlsafe(32)
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
             redir = "https://claude.ai/api/mcp/auth_callback"
 
+            csrf1 = _get_csrf(redir, challenge)
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             bad_form = urllib.parse.urlencode({
                 "client_id": cid, "redirect_uri": redir, "code_challenge": challenge,
-                "code_challenge_method": "S256", "state": "s1", "pin": "000-000",
+                "code_challenge_method": "S256", "state": "s1", "pin": "0000-0000",
+                "accept_risk": "on", "csrf_token": csrf1,
             })
             conn.request("POST", "/oauth/authorize", body=bad_form, headers={"Content-Type": "application/x-www-form-urlencoded"})
             self.assertEqual(conn.getresponse().status, 403)
             conn.close()
 
+            csrf2 = _get_csrf(redir, challenge)
             good_form = urllib.parse.urlencode({
                 "client_id": cid, "redirect_uri": redir, "code_challenge": challenge,
-                "code_challenge_method": "S256", "state": "s1", "pin": "482-917",
+                "code_challenge_method": "S256", "state": "s1", "pin": "AB12-CD34",
+                "accept_risk": "on", "csrf_token": csrf2,
             })
             conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
             conn2.request("POST", "/oauth/authorize", body=good_form, headers={"Content-Type": "application/x-www-form-urlencoded"})
@@ -241,7 +255,7 @@ class TestMCPHierarchyAndOAuth(unittest.TestCase):
             conn2.close()
             code = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)["code"][0]
 
-            # 5. Token exchange: bad verifier -> 400, valid verifier -> 200 Bearer token
+            # 5. Token exchange: bad verifier -> 400, fresh code + valid verifier -> 200 Bearer token
             bad_tok = urllib.parse.urlencode({
                 "grant_type": "authorization_code", "code": code,
                 "client_id": cid, "redirect_uri": redir, "code_verifier": "wrong_verifier",
@@ -252,9 +266,17 @@ class TestMCPHierarchyAndOAuth(unittest.TestCase):
             except urllib.error.HTTPError as he:
                 self.assertEqual(he.code, 400)
 
-            # Re-issue a fresh code for valid token exchange
+            with oauth._lock:
+                oauth._rotate_pin_locked()
+                fresh_pin = oauth.pin_display
+            csrf3 = _get_csrf(redir, challenge)
+            good_form2 = urllib.parse.urlencode({
+                "client_id": cid, "redirect_uri": redir, "code_challenge": challenge,
+                "code_challenge_method": "S256", "state": "s2", "pin": fresh_pin,
+                "accept_risk": "on", "csrf_token": csrf3,
+            })
             conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn3.request("POST", "/oauth/authorize", body=good_form, headers={"Content-Type": "application/x-www-form-urlencoded"})
+            conn3.request("POST", "/oauth/authorize", body=good_form2, headers={"Content-Type": "application/x-www-form-urlencoded"})
             loc2 = conn3.getresponse().getheader("Location")
             conn3.close()
             code2 = urllib.parse.parse_qs(urllib.parse.urlparse(loc2).query)["code"][0]
@@ -274,7 +296,7 @@ class TestMCPHierarchyAndOAuth(unittest.TestCase):
                     "Content-Type": "application/json",
                     "Authorization": f"Bearer {access_token}",
                     "Origin": "https://claude.ai",
-                    "Host": "demo-test.trycloudflare.com",
+                    "Host": "mybox.tailnet.ts.net",
                 },
                 method="POST",
             )
@@ -288,23 +310,15 @@ class TestMCPHierarchyAndOAuth(unittest.TestCase):
 
     def test_04_tunnel_url_parser_and_help_flags(self) -> None:
         self.assertEqual(
-            parse_trycloudflare_url("INF | +--- https://alpha-beta-123.trycloudflare.com ---+"),
-            "https://alpha-beta-123.trycloudflare.com",
+            parse_funnel_consent_url("To enable Funnel visit https://login.tailscale.com/f/funnel?node=n12345"),
+            "https://login.tailscale.com/f/funnel?node=n12345",
         )
-        fake_proc = mock.MagicMock()
-        fake_proc.stdout = iter(["INF starting\n", "INF https://mock-silis-99.trycloudflare.com\n"])
-        fake_proc.poll.return_value = 0
-        with mock.patch("mcp.tunnel.ensure_cloudflared_bin", return_value="/usr/bin/true"), \
-             mock.patch("mcp.tunnel.subprocess.Popen", return_value=fake_proc):
-            tun = CloudflareQuickTunnel(8765, timeout_s=5.0)
-            self.assertEqual(tun.start(), "https://mock-silis-99.trycloudflare.com")
-            tun.stop()
-
         silis_py = os.path.join(_SILIS_DIR, "silis.py")
         res = subprocess.run(["/usr/bin/python3", silis_py, "-h"], capture_output=True, text=True, timeout=15)
         self.assertEqual(res.returncode, 0)
         self.assertIn("--tunnel", res.stdout)
         self.assertIn("--headless", res.stdout)
+        self.assertIn("--public-url", res.stdout)
         self.assertNotIn("AI Agents", res.stdout)
 
     def _call(self, ctx: SilisMCPContext, name: str, args: dict) -> dict:

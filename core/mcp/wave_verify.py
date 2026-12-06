@@ -182,6 +182,9 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
     action = args["action"]
 
     if action == "lint":
+        if getattr(ctx, "remote_mode", False):
+            from .security import sanitize_defines
+            sanitize_defines(args.get("defines"))
         files = args.get("files")
         if files:
             abs_files = [jail_path(proj.root_dir, f) for f in files]
@@ -198,7 +201,12 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
         return {"ok": res["ok"], "action": "lint", "lint": res, "gui_view": gv}
 
     if action == "simulate":
-        wait_s = float(args.get("wait_seconds", 45.0))
+        if getattr(ctx, "remote_mode", False):
+            from .security import sanitize_cli_args
+            sanitize_cli_args(args.get("plusargs"), label="plusargs")
+        wait_s = float(args.get("wait_seconds", 20.0 if getattr(ctx, "remote_mode", False) else 45.0))
+        if getattr(ctx, "remote_mode", False):
+            wait_s = min(wait_s, 20.0)
         timeout_sec = max(5.0, min(600.0, float(args.get("timeout_sec", 120.0))))
         trace_fmt = "vcd" if bool(args.get("trace", True)) else "none"
         cov = bool(args.get("coverage", True))
