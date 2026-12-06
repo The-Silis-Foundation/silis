@@ -170,7 +170,7 @@ Silis natively ingests, translates, and verifies heterogeneous digital hardware 
 - **Polyglot RTL Lowering**:
   - **SystemVerilog (IEEE 1800-2017)**: Lowered via bundled `sv2v` into synthesizable Verilog-2005 (handling interfaces, structs, packages, typedefs, and generate blocks).
   - **VHDL (IEEE 1076-1993 / 2008)**: Lowered via GHDL with Synopsys package support (`-fsynopsys`) and explicit latch preservation.
-  - **C/C++ High-Level Synthesis (HLS)**: Algorithmic blocks compiled into cycle-accurate synthesizable Verilog via Bambu HLS.
+  - **C/C++ High-Level Synthesis (HLS)**: Algorithmic blocks compiled into cycle-accurate synthesizable Verilog via Bambu HLS [COMING SOON].
 - **Cycle-Accurate Simulation**:
   - Multithreaded compilation and execution via bundled **Verilator** with native timing, coverage analysis, and direct UVM 1.2 package linking (`uvm_pkg.sv`, `uvm_dpi.cc`).
   - Fallback functional simulation via Icarus Verilog (`iverilog` / `vvp`).
