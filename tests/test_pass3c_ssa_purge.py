@@ -91,6 +91,70 @@ class TestPass3CSSAPurge(unittest.TestCase):
             with open(bundled, "r") as fb, open(upstream, "r") as fu:
                 self.assertEqual(json.load(fb), json.load(fu), f"Manifest mismatch for {pdk}")
 
+    def test_05_fill_widest_first_and_nonverbose_check(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from core.sdk.pipeline import Pipeline
+
+        with tempfile.TemporaryDirectory(prefix="silis_fill_unit_") as td:
+            os.makedirs(os.path.join(td, "results"), exist_ok=True)
+            open(os.path.join(td, "results", "temp.def"), "w").write("DESIGN top ;\nEND DESIGN\n")
+            captured = {}
+
+            class _FakeRunner:
+                _design_loaded = True
+
+                def run_step(self, step_name, tcl_arg=None):
+                    captured["step"] = step_name
+                    captured["tcl"] = tcl_arg
+                    return True
+
+            class _FakePipe(Pipeline):
+                def __init__(self):
+                    self.project = SimpleNamespace(
+                        pdk="sky130A",
+                        results_dir=os.path.join(td, "results"),
+                        get_floorplan=lambda: SimpleNamespace(core_width=100.0, core_height=100.0, die_width=140.0, die_height=140.0),
+                    )
+                    self.runner = _FakeRunner()
+
+                def process_events(self):
+                    pass
+
+            p = _FakePipe()
+            self.assertTrue(p.fill())
+
+            tcl = captured["tcl"]
+            self.assertIn("catch { check_placement }", tcl)
+            self.assertNotIn("check_placement -verbose", tcl)
+            m_line = next(l for l in tcl.splitlines() if l.startswith("set fill_masters "))
+            masters = m_line.split('"')[1].split()
+            self.assertEqual(masters, [
+                "sky130_fd_sc_hd__decap_12",
+                "sky130_fd_sc_hd__decap_8",
+                "sky130_fd_sc_hd__decap_6",
+                "sky130_fd_sc_hd__decap_4",
+                "sky130_fd_sc_hd__decap_3",
+                "sky130_fd_sc_hd__fill_8",
+                "sky130_fd_sc_hd__fill_4",
+                "sky130_fd_sc_hd__fill_2",
+                "sky130_fd_sc_hd__fill_1",
+            ])
+
+            # Large sparse die (>250k sites) restricts to >=4 width masters
+            open(os.path.join(td, "results", "temp.def"), "w").write("DESIGN top ;\nEND DESIGN\n")
+            p.project.get_floorplan = lambda: SimpleNamespace(core_width=2600.0, core_height=2600.0, die_width=3100.0, die_height=3100.0)
+            self.assertTrue(p.fill())
+            m_line2 = next(l for l in captured["tcl"].splitlines() if l.startswith("set fill_masters "))
+            self.assertEqual(m_line2.split('"')[1].split(), [
+                "sky130_fd_sc_hd__decap_12",
+                "sky130_fd_sc_hd__decap_8",
+                "sky130_fd_sc_hd__decap_6",
+                "sky130_fd_sc_hd__decap_4",
+                "sky130_fd_sc_hd__fill_8",
+                "sky130_fd_sc_hd__fill_4",
+            ])
+
 
 if __name__ == "__main__":
     unittest.main()

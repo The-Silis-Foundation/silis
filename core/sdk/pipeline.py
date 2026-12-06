@@ -4373,14 +4373,60 @@ write_def "{cts_def}"
             pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
             raw_fill = SSAForge.get_alias_category(pdk_name, "fillers")
             raw_decap = SSAForge.get_alias_category(pdk_name, "decaps")
-            f_list = list(raw_fill.values()) if isinstance(raw_fill, dict) and raw_fill else (SSAForge.get(pdk_name, "fillers", default=[]) or [])
-            d_list = [v for k, v in raw_decap.items() if k != "default" and "kapwr" not in str(v)] if isinstance(raw_decap, dict) and raw_decap else (SSAForge.get(pdk_name, "decaps", default=[]) or [])
-            fill_masters = " ".join((d_list + f_list) if insert_decap else f_list)
+            f_list = list(raw_fill.values()) if isinstance(raw_fill, dict) and raw_fill else list(SSAForge.get(pdk_name, "fillers", default=[]) or [])
+            d_list = [v for k, v in raw_decap.items() if k != "default" and "kapwr" not in str(v)] if isinstance(raw_decap, dict) and raw_decap else list(SSAForge.get(pdk_name, "decaps", default=[]) or [])
 
-            safe_cp_tcl = self._tcl_safe_check_placement()
+            def _trailing_width(master_name: str) -> int:
+                m = re.search(r"_(\d+)$", str(master_name).strip())
+                return int(m.group(1)) if m else 0
+
+            d_list = sorted(d_list, key=_trailing_width, reverse=True)
+            f_list = sorted(f_list, key=_trailing_width, reverse=True)
+            ordered_masters = (d_list + f_list) if insert_decap else f_list
+
+            # Lightweight pre-fill guard for large sparse dies or low available host memory
+            est_sites = 0
+            try:
+                fp_obj = self.project.get_floorplan() if hasattr(self.project, "get_floorplan") else None
+                if fp_obj is not None:
+                    cw = max(0.0, float(getattr(fp_obj, "core_width", 0.0) or 0.0))
+                    ch = max(0.0, float(getattr(fp_obj, "core_height", 0.0) or 0.0))
+                    if cw <= 0.0 or ch <= 0.0:
+                        dw = float(getattr(fp_obj, "die_width", 0.0) or 0.0)
+                        dh = float(getattr(fp_obj, "die_height", 0.0) or 0.0)
+                        cw, ch = max(0.0, dw - 40.0), max(0.0, dh - 40.0)
+                    site_cfg = SSAForge.get_site_config(pdk_name)
+                    sw = max(0.01, float(site_cfg.get("width", 0.46) or 0.46))
+                    sh = max(0.01, float(site_cfg.get("height", 2.72) or 2.72))
+                    est_sites = int((cw * ch) / (sw * sh))
+            except Exception:
+                est_sites = 0
+
+            mem_avail_kb = None
+            try:
+                if os.path.isfile("/proc/meminfo"):
+                    with open("/proc/meminfo", "r") as _mf:
+                        for _line in _mf:
+                            if _line.startswith("MemAvailable:"):
+                                mem_avail_kb = int(_line.split()[1])
+                                break
+            except Exception:
+                mem_avail_kb = None
+
+            if (est_sites > 250000) or (mem_avail_kb is not None and mem_avail_kb < 2000000):
+                wide_only = [m for m in ordered_masters if _trailing_width(m) >= 4]
+                if wide_only:
+                    ordered_masters = wide_only
+                    print(
+                        f"[SILIS WARN] Pre-fill OOM guard (est_sites={est_sites}, "
+                        f"mem_avail_kb={mem_avail_kb}): restricting filler_placement to wide masters (>=4)."
+                    )
+
+            fill_masters = " ".join(ordered_masters)
+
             if not fill_masters.strip():
                 tcl = f"""# No filler/decap masters defined for PDK '{pdk_name}'; skipping filler_placement
-{safe_cp_tcl}
+catch {{ check_placement }}
 write_def "{def_path}"
 puts "SILIS_FILL_DONE"
 """
@@ -4388,7 +4434,7 @@ puts "SILIS_FILL_DONE"
                 tcl = f"""# Universal Decap & Standard Cell Gap Filler Synthesis
 set fill_masters "{fill_masters}"
 filler_placement $fill_masters
-{safe_cp_tcl}
+catch {{ check_placement }}
 write_def "{def_path}"
 puts "SILIS_FILL_DONE"
 """
