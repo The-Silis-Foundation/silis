@@ -2947,15 +2947,17 @@ class Pipeline:
                     lines.append(_fp_cmd)
             else:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins')
+            _min_sep = max(1.0, float(_pdn_def.get("ring_spacing") or 1.6))
             _s_w = float(pdn_spec.get("v_stripe_width") or _pdn_def.get("v_width") or s_width)
             _s_p = float(pdn_spec.get("v_stripe_pitch") or _pdn_def.get("v_pitch") or s_pitch)
             _s_sp = pdn_spec.get("v_spacing") if pdn_spec.get("v_spacing") is not None else _pdn_def.get("v_spacing")
             if _s_sp is not None:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -spacing {{{_s_sp}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -extend_to_core_ring')
             else:
+                _safe_vp = max(_s_p, (2.0 * _s_w) + (2.0 * _min_sep))
                 lines.extend([
-                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{VDD}}',
-                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{s_offset + (_s_p / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_safe_vp}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{VDD}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_safe_vp}}} -offset {{{s_offset + (_safe_vp / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
                 ])
             if pdn_spec.get("enable_h_stripes", True):
                 _hs_l = pdn_spec.get("h_stripe_layer") or _pdn_def.get("h_layer") or ic_cfg.get("h_stripe_layer") or ring_h
@@ -2966,9 +2968,10 @@ class Pipeline:
                 if _hs_sp is not None:
                     lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -spacing {{{_hs_sp}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring')
                 else:
+                    _safe_hp = max(_hs_p, (2.0 * _hs_w) + (2.0 * _min_sep))
                     lines.extend([
-                        f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o}}} -extend_to_core_ring -nets {{VDD}}',
-                        f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_hs_p}}} -offset {{{_hs_o + (_hs_p / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+                        f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_safe_hp}}} -offset {{{_hs_o}}} -extend_to_core_ring -nets {{VDD}}',
+                        f'add_pdn_stripe -grid {{grid_top}} -layer {_hs_l} -width {{{_hs_w}}} -pitch {{{_safe_hp}}} -offset {{{_hs_o + (_safe_hp / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
                     ])
             _conn_pairs = pdn_spec.get("connect_pairs") or _pdn_def.get("connect_pairs") or []
             if _conn_pairs:
@@ -2992,16 +2995,18 @@ class Pipeline:
                     lines.append(_fp_cmd)
             else:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins')
+            _min_sep = max(1.0, float(_pdn_def.get("ring_spacing") or 1.6))
             _s_w = float(pdn_spec.get("v_stripe_width") or _pdn_def.get("v_width") or s_width)
             _s_p = float(pdn_spec.get("v_stripe_pitch") or _pdn_def.get("v_pitch") or s_pitch)
             _s_sp = pdn_spec.get("v_spacing") if pdn_spec.get("v_spacing") is not None else _pdn_def.get("v_spacing")
             if _s_sp is not None:
                 lines.append(f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -spacing {{{_s_sp}}} -pitch {{{_s_p}}} -offset {{{s_offset}}}')
             else:
-                off_vss = s_offset + (_s_p / 2.0)
+                _safe_vp = max(_s_p, (2.0 * _s_w) + (2.0 * _min_sep))
+                off_vss = s_offset + (_safe_vp / 2.0)
                 lines.extend([
-                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{s_offset}}} -nets {{VDD}}',
-                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_s_p}}} -offset {{{off_vss}}} -nets {{VSS}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_safe_vp}}} -offset {{{s_offset}}} -nets {{VDD}}',
+                    f'add_pdn_stripe -grid {{grid_top}} -layer $_pdn_top -width {{{_s_w}}} -pitch {{{_safe_vp}}} -offset {{{off_vss}}} -nets {{VSS}}',
                 ])
             _conn_pairs = pdn_spec.get("connect_pairs") or _pdn_def.get("connect_pairs") or []
             if _conn_pairs:
@@ -3039,10 +3044,12 @@ class Pipeline:
                     _drh = min(_dom_rw, float(ring_hw))
                     _dro = min(_dom_ro, float(ring_off))
                     lines.append(f'add_pdn_ring -grid {{{grid_n}}} -layers "{ring_v} {ring_h}" -widths {{{_drw} {_drh}}} -spacings {{{_dom_rs} {_dom_rs}}} -core_offsets {{{_dro} {_dro}}}')
+                _dom_ext = "-extend_to_boundary" if d_pwr != "VDD" else "-extend_to_core_ring"
+                _dom_vp = max(float(s_pitch), (2.0 * float(s_width)) + (2.0 * max(1.0, float(_dom_rs))))
                 lines.extend([
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins',
-                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset}}} -extend_to_core_ring -nets {{{d_pwr}}}',
-                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{s_pitch}}} -offset {{{s_offset + (s_pitch / 2.0)}}} -extend_to_core_ring -nets {{VSS}}',
+                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{_dom_vp}}} -offset {{{s_offset}}} {_dom_ext} -nets {{{d_pwr}}}',
+                    f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{_dom_vp}}} -offset {{{s_offset + (_dom_vp / 2.0)}}} {_dom_ext} -nets {{VSS}}',
                     f'add_pdn_connect -grid {{{grid_n}}} -layers "$_pdn_bot $_pdn_top"',
                     f'add_pdn_connect -grid {{{grid_n}}} -layers "{ring_v} {ring_h}"',
                 ])

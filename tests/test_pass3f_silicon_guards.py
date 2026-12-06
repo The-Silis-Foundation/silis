@@ -138,6 +138,107 @@ class TestPass3FSiliconGuards(unittest.TestCase):
             gate_clean = intro.inspect_signoff_gate()
             self.assertEqual(gate_clean["gates"]["ANTENNA"]["status"], "PASS")
 
+    def test_04_domain_pdn_extend_to_boundary_and_pad_continuity(self):
+        from silis.core.sdk.def_inspector import DefInspector
+        from silis.core.sdk.pipeline import Pipeline
+
+        with tempfile.TemporaryDirectory() as td:
+            p = object.__new__(Pipeline)
+            p.project = SimpleNamespace(
+                root_dir=td,
+                results_dir=os.path.join(td, "results"),
+                netlist_dir=os.path.join(td, "netlist"),
+                power_dir=os.path.join(td, "power"),
+                macros_dir=os.path.join(td, "macros"),
+                top_module="top",
+                pdk="sky130A",
+                get_floorplan=lambda: SimpleNamespace(
+                    die_width=1000.0,
+                    die_height=1000.0,
+                    core_width=600.0,
+                    core_height=600.0,
+                    get_macros=lambda: [],
+                ),
+            )
+            p._spec_fps = {
+                "floorplan": {"die_area": [0.0, 0.0, 1000.0, 1000.0], "core_area": [200.0, 200.0, 800.0, 800.0]},
+                "iopins": {"mode": "core"},
+                "pdn": {"enable_ring": True, "enable_trunks": True},
+            }
+            p._resolve_power_and_shifter_config = lambda: {
+                "pdk_name": "sky130A",
+                "regions": [{"name": "PD_ALU", "box": [250.0, 250.0, 550.0, 550.0], "elements": ["u_alu"]}],
+                "active_pds": [
+                    {
+                        "name": "PD_ALU",
+                        "box": [250.0, 250.0, 550.0, 550.0],
+                        "elements": ["u_alu"],
+                        "primary_power_net": "VDD_PD_ALU",
+                    }
+                ],
+                "ls_rules": [],
+                "iso_rules": [],
+                "pdn_spec": {},
+                "power_pads": [],
+            }
+            p._persist_fps_power_spec = lambda _res: None
+            p._build_global_connect_tcl = lambda _res, force=True: []
+            p._build_level_shifter_tcl = lambda _res: []
+            p.project.get_netlist = lambda: None
+            p.project.get_sdc = lambda: None
+            p.project.get_upf = lambda: None
+            pdn_tcl = p.render_fps_tcl()
+            dom_lines = [ln for ln in pdn_tcl.splitlines() if "grid_pd_alu" in ln and "add_pdn_stripe" in ln and "VDD_PD_ALU" in ln]
+            self.assertTrue(dom_lines)
+            for ln in dom_lines:
+                self.assertIn("-extend_to_boundary", ln)
+                self.assertNotIn("-extend_to_core_ring", ln)
+
+            # DefInspector domain-aware pad check: connected pad_vccd_alu on VDD_PD_ALU vs disconnected pad_vccd_disp
+            insp = object.__new__(DefInspector)
+            insp.def_path = os.path.join(td, "results", "temp.def")
+            insp.pwr_master_rx = "vccd"
+            insp.gnd_master_rx = "vssd"
+            insp.switch_master = ""
+            insp.tap_master_rx = ""
+            insp.top_layer = "met5"
+            insp.die_area_um = (0.0, 0.0, 1000.0, 1000.0)
+            insp.macros = []
+            insp.regions = {
+                "PD_ALU": {"type": "FENCE", "boxes": [(250.0, 250.0, 550.0, 550.0)]},
+                "PD_DISP": {"type": "FENCE", "boxes": [(600.0, 250.0, 800.0, 550.0)]},
+            }
+            _insts = [
+                {"name": "pad_vccd_alu", "master": "sky130_ef_io__vccd_hvc_pad", "type": "PAD", "x1": 100.0, "y1": 10.0, "x2": 150.0, "y2": 80.0},
+                {"name": "pad_vccd_disp", "master": "sky130_ef_io__vccd_hvc_pad", "type": "PAD", "x1": 200.0, "y1": 10.0, "x2": 250.0, "y2": 80.0},
+            ]
+            insp.get_placed_instances = lambda filter_macros=False: _insts
+            _s_nets = {
+                "VDD_PD_ALU": [
+                    {"layer": "met4", "shape": "STRIPE", "is_via": False, "box": (110.0, 20.0, 140.0, 90.0)},
+                    {"layer": "met4", "shape": "RING", "is_via": False, "box": (250.0, 250.0, 550.0, 550.0)},
+                ],
+                "VDD_PD_DISP": [
+                    {"layer": "met4", "shape": "RING", "is_via": False, "box": (600.0, 250.0, 800.0, 550.0)},
+                ],
+            }
+            insp.get_special_nets_geometry = lambda: _s_nets
+            insp.parse_upf = lambda _p: {"domains": {"PD_ALU": {}, "PD_DISP": {}}, "level_shifters": [], "isolations": []}
+            res = insp.check_pdn_continuity_and_domains()
+            self.assertEqual(res["pad_continuity"]["connected_pads"], 1)
+            unconn = res["pad_continuity"]["unconnected_pads"]
+            self.assertEqual(len(unconn), 1)
+            self.assertEqual(unconn[0]["pad_name"], "pad_vccd_disp")
+            self.assertEqual(unconn[0]["target_net"], "VDD_PD_DISP")
+
+    def test_05_readme_no_volare_or_cloudflare(self):
+        with open(os.path.join(SILIS_DIR, "README.md"), "r", encoding="utf-8") as f:
+            txt = f.read().lower()
+        for banned in ("volare", "cloudflared", "trycloudflare"):
+            self.assertNotIn(banned, txt)
+        self.assertIn("ssaforge", txt)
+        self.assertIn("tailscale funnel", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

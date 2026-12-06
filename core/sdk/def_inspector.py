@@ -998,6 +998,28 @@ class DefInspector:
         results["pad_continuity"]["total_power_pads"] = len(power_pads)
         dx1, dy1, dx2, dy2 = self.die_area_um or (0.0, 0.0, 2000.0, 2000.0)
 
+        # Build domain power net candidates (e.g. PD_ALU -> ("alu", "VDD_PD_ALU"))
+        _dom_net_map = {}
+        for dname in list(self.regions.keys()) + list((upf_data.get("domains") or {}).keys()):
+            if not dname or dname.upper() == "PD_TOP":
+                continue
+            cand_net = f"VDD_{dname}"
+            if cand_net not in special_nets:
+                for sn in special_nets:
+                    if sn.upper().startswith("VDD_") and dname.lower() in sn.lower():
+                        cand_net = sn
+                        break
+            short = dname[3:].lower() if dname.upper().startswith("PD_") else dname.lower()
+            if short:
+                _dom_net_map[short] = cand_net
+            _dom_net_map[dname.lower()] = cand_net
+        for sn in special_nets:
+            if sn.upper().startswith("VDD_PD_"):
+                short = sn[7:].lower()
+                if short:
+                    _dom_net_map.setdefault(short, sn)
+                _dom_net_map.setdefault(sn[4:].lower(), sn)
+
         # Check if pad terminal has overlapping SBox or trunk
         for pad in power_pads:
             pad_name = pad["name"]
@@ -1008,6 +1030,10 @@ class DefInspector:
                 target_net = "VSSIO" if "VSSIO" in special_nets else "VSS"
             elif any(k in p_low for k in _vdd_keys):
                 target_net = "VDD"
+                for dom_tok, dom_net in sorted(_dom_net_map.items(), key=lambda kv: len(kv[0]), reverse=True):
+                    if re.search(rf"(?:^|_){re.escape(dom_tok)}(?:_|\d|$)", p_low):
+                        target_net = dom_net
+                        break
             else:
                 target_net = "VSS"
 

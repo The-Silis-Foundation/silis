@@ -222,7 +222,17 @@ Silis decouples physical design algorithms from foundry-specific PDK conventions
   - **IHP 130nm BiCMOS** (`ihp130_sg13g2`)
   - **ASAP7 7nm FinFET** (`asap7`)
   - **FreePDK45** (`FreePDK45`)
-- **Volare PDK Management**: Embedded Volare interface for automatic downloading, version pinning, and switching of foundry PDK builds.
+- **Supported PDK Profiles (5 SSA Configs)**: `sky130A`, `sky130B`, `gf180mcuD`, `asap7`, `freepdk45`
+- **SSAForge / `silis-pdk-configs` Multi-PDK Management**: Declarative PDK registry and toolchain verification (`silis pdk sync`, `silis pdk install <pdk>`, `silis pdk verify <pdk>`) backed by versioned JSON manifests in `silis-pdk-configs` with SHA-256 integrity checks.
+
+---
+
+## 10-Tool Silis MCP Server & Tailscale Funnel Remote Mode
+
+Silis exposes a unified **10-tool Model Context Protocol (MCP)** server (`project`, `sources`, `fps`, `flow`, `debug`, `gui`, `pdk`, `waveform`, `checkpoint`, `workspace`) for autonomous RTL-to-GDSII physical design with live **Cursor-style Monaco diff highlights** in the IDE:
+
+- **Local Mode (`silis -mcp`)**: Unrestricted local stdio/HTTP MCP binding on `127.0.0.1` for local agents and scripts.
+- **Remote Mode (`silis -mcp --tunnel`)**: Automated first-run **Tailscale Funnel** permanent HTTPS endpoint secured with **OAuth 2.1 + PKCE (`S256`)**, an AI-provider host allowlist, persistent SHA-256-hashed token reconnection (`~/.silis/mcp_oauth_state.json`), workspace jail (`~/silis_projects`), Tcl/Verilog RCE sandboxing, and mandatory **GNU AGPLv3 Sections 15 & 16** clickwrap risk acknowledgement.
 
 ---
 
@@ -293,8 +303,8 @@ Execute a complete end-to-end RTL-to-GDSII pipeline from Python:
 ```python
 import silis
 
-# 1. Initialize Pipeline with RTL source and target PDK
-pipe = silis.Pipeline("sram_soc_system", pdk="sky130")
+# 1. Initialize Pipeline with RTL source and target PDK (sky130A, sky130B, gf180mcuD, asap7, freepdk45)
+pipe = silis.Pipeline("sram_soc_system", pdk="sky130A")
 pipe.add_source("rtl/sram_soc_top.v")
 pipe.add_source("rtl/alu.v")
 
