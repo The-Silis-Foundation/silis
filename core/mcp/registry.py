@@ -351,7 +351,7 @@ class SilisMCPContext:
                     self._bind_project(self.ide.cwd)
             if self._project is None or self._pipeline is None:
                 detail = f" (startup bind error: {self._bind_error})" if self._bind_error else ""
-                raise RuntimeError(f"No active Silis project. Call project_manage(action='load' or 'create') first.{detail}")
+                raise RuntimeError(f"No active Silis project. Call project(action='open' or 'create') first.{detail}")
             return self._project, self._pipeline
 
     def _sync_ide_project(self, proj_root: str, pdk_id: Optional[str] = None) -> None:
@@ -529,37 +529,14 @@ class SilisMCPContext:
                 res.setdefault("ok", False)
                 return _text_content(res, is_error=True)
             return _text_content(res)
-        except PermissionError as exc:
-            err_msg = str(exc)
-            decoded = decode_eda_error(err_msg)
-            if name in _CANONICAL_SET:
-                act = args.get("action") if isinstance(args, dict) else None
-                enum_vals = ((schema or {}).get("properties", {}).get("action", {}) or {}).get("enum")
-                hint = f"Valid actions for '{name}': {enum_vals}." if enum_vals else f"Check '{name}' inputSchema parameters."
-                payload = self._canonical_envelope(
-                    tool=name,
-                    action=act,
-                    t0=t0,
-                    data={},
-                    ok=False,
-                    error={
-                        "code": "PERMISSIONERROR",
-                        "message": err_msg,
-                        "hint": hint,
-                        "decoded": decoded,
-                    },
-                )
-                return _text_content(payload, is_error=True)
-            return _text_content({
-                "ok": False,
-                "error": err_msg,
-                "error_code": "PERMISSIONERROR",
-                "error_decoded": decoded,
-            }, is_error=True)
         except Exception as exc:
-            import sys, traceback
-            traceback.print_exc(file=sys.stderr)
             err_msg = str(exc)
+            is_expected = isinstance(exc, (PermissionError, ValueError, FileNotFoundError)) or (
+                isinstance(exc, RuntimeError) and "No active Silis project" in err_msg
+            )
+            if not is_expected:
+                import sys, traceback
+                traceback.print_exc(file=sys.stderr)
             decoded = decode_eda_error(err_msg)
             if name in _CANONICAL_SET:
                 act = args.get("action") if isinstance(args, dict) else None
@@ -816,6 +793,12 @@ class SilisMCPContext:
                         path_or_name = cand_dir
                     else:
                         ensure_inside_remote_workspace(cand_dir, self.remote_workspace_root)
+            if self._project is not None and self._pipeline is not None and path_or_name:
+                cand_s = str(path_or_name)
+                cand_dir_real = os.path.realpath(cand_s) if os.path.exists(cand_s) else None
+                cur_root_real = os.path.realpath(self._project.root_dir)
+                if (cand_dir_real and cand_dir_real == cur_root_real) or cand_s == getattr(self._project, "name", None):
+                    return self._envelope("project_load", t0, {"project": self._project.to_dict()})
             if self._project is not None:
                 _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
                 self.jobs.acquire_project_lock(self._project.root_dir, _cur_lock, "project_manage_load")

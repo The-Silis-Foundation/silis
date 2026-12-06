@@ -3007,10 +3007,20 @@ class SilisIDE(QMainWindow):
                 active_def = next((p for p in def_cands if os.path.isfile(p)), None)
                 if active_def:
                     bw._active_def_path = active_def
-                    if hasattr(bw, "fast_peeker"):
-                        bw.fast_peeker.load_def_file(active_def)
-                    if hasattr(bw, "layer_panel"):
-                        bw.layer_panel.load_layout_from_opendb(active_def)
+                    try:
+                        _def_bytes = os.path.getsize(active_def)
+                    except OSError:
+                        _def_bytes = 0
+                    if _def_bytes > 15 * 1024 * 1024:
+                        _notice = f"Large layout ready ({_def_bytes / (1024.0 * 1024.0):.1f} MB) — click 'Refresh View' to load"
+                        self.log_system(_notice, "SYS")
+                        if hasattr(self, "statusBar") and self.statusBar():
+                            self.statusBar().showMessage(_notice, 5000)
+                    else:
+                        if hasattr(bw, "fast_peeker"):
+                            bw.fast_peeker.load_def_file(active_def)
+                        if hasattr(bw, "layer_panel") and bw.layer_panel.isVisible():
+                            bw.layer_panel.load_layout_from_opendb(active_def)
         except Exception as e:
             if not getattr(self, "headless", False):
                 QMessageBox.critical(self, "Error", f"Failed to load project:\n{e}")

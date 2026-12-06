@@ -360,6 +360,54 @@ class TestPass3CSSAPurge(unittest.TestCase):
             self.assertEqual(fail_spawns["n"], 1)
             self.assertIn("[ERROR ODB-0292]", stderr_buf.getvalue())
 
+    def test_10_project_open_idempotent_large_def_guard_and_clean_hint(self):
+        import io
+        import json
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+        from unittest import mock
+        from silis.core.layer_viewer.layer_viewer_panel import LayerViewerPanel
+        from silis.core.mcp.registry import SilisMCPContext
+
+        # 1. fps(inspect) with no active project -> clean JSON mentioning project(action='open' or 'create') without stderr traceback
+        ctx = SilisMCPContext(ide=None)
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            res = ctx.call_tool("fps", {"action": "inspect"})
+        self.assertTrue(res.get("isError"))
+        self.assertEqual(stderr_buf.getvalue(), "")
+        txt = res["content"][0]["text"]
+        self.assertIn("project(action='open' or 'create')", txt)
+        self.assertNotIn("project_manage", txt)
+
+        # 2. Repeated project(action='open') on already-open project does not re-bind or re-sync IDE
+        with tempfile.TemporaryDirectory() as td:
+            ctx._project = SimpleNamespace(root_dir=td, name="demo_proj", pdk="sky130A", to_dict=lambda: {"name": "demo_proj", "root_dir": td})
+            ctx._pipeline = object()
+            bind_calls = {"n": 0}
+            sync_calls = {"n": 0}
+            ctx._bind_project = lambda *_a, **_kw: bind_calls.__setitem__("n", bind_calls["n"] + 1)
+            ctx._sync_ide_project = lambda *_a, **_kw: sync_calls.__setitem__("n", sync_calls["n"] + 1)
+            res_open = ctx.call_tool("project", {"action": "open", "path": td})
+            self.assertFalse(res_open.get("isError", False))
+            self.assertEqual(bind_calls["n"], 0)
+            self.assertEqual(sync_calls["n"], 0)
+
+            # 3. LayerViewerPanel skips > 15 MB DEF auto-load
+            big_def = os.path.join(td, "big_routed.def")
+            with open(big_def, "wb") as bf:
+                bf.truncate(16 * 1024 * 1024)
+            logs = []
+            lp = SimpleNamespace(
+                ide=SimpleNamespace(log_system=lambda m, _t="SYS": logs.append(m), statusBar=lambda: None),
+                _load_worker=None,
+                isVisible=lambda: True,
+            )
+            with mock.patch("silis.core.layer_viewer.layer_viewer_panel.LayerLoadWorker") as mock_worker:
+                LayerViewerPanel.load_layout_from_opendb(lp, big_def)
+                mock_worker.assert_not_called()
+            self.assertTrue(any("Large layout ready" in m for m in logs))
+
 
 if __name__ == "__main__":
     unittest.main()

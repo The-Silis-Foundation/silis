@@ -129,11 +129,33 @@ if not loaded:
             except Exception: pass
 
     proj_dir = "{self.proj_dir}"
-    for sdir in [os.path.join(proj_dir, "source"), os.path.join(proj_dir, "rtl"), os.path.join(proj_dir, "constr"), proj_dir]:
-        for f in glob.glob(f"{{sdir}}/*.lef"):
+    for sdir in [os.path.join(proj_dir, "source"), os.path.join(proj_dir, "rtl"), os.path.join(proj_dir, "macros"), os.path.join(proj_dir, "constr"), proj_dir]:
+        for f in sorted(glob.glob(f"{{sdir}}/*.lef")):
             if os.path.isfile(f):
                 try: odb.read_lef(db, f)
                 except Exception: pass
+    try:
+        from silis.core.sdk.project import Project, find_project_file
+        _pf = find_project_file(proj_dir)
+        if _pf:
+            _po = Project.load(_pf)
+            if hasattr(_po, "get_macro_lefs_and_libs"):
+                _mlefs, _ = _po.get_macro_lefs_and_libs()
+                for _ml in (_mlefs or []):
+                    if os.path.isfile(_ml):
+                        try: odb.read_lef(db, _ml)
+                        except Exception: pass
+            for _m in (getattr(_po, "macros", None) or []):
+                for _mc in (
+                    os.path.expanduser(f"~/.silis/macrocache/{{pdk_name or 'sky130A'}}/openram/{{_m}}/{{_m}}.lef"),
+                    os.path.expanduser(f"~/.silis/macrocache/{{pdk_name or 'sky130A'}}/{{_m}}/{{_m}}.lef"),
+                    os.path.expanduser(f"~/.silis/macrocache/{{pdk_name or 'sky130A'}}/{{_m}}.lef"),
+                ):
+                    if os.path.isfile(_mc):
+                        try: odb.read_lef(db, _mc)
+                        except Exception: pass
+    except Exception:
+        pass
 
     chip = odb.read_def(db.getTech(), def_path)
 
@@ -432,9 +454,12 @@ print("___SILIS_LAYER_JSON_END___")
                 return
             else:
                 if p.returncode != 0 or p.stderr:
-                    err_msg = (p.stderr or p.stdout or "").strip()
-                    last_line = err_msg.splitlines()[-1] if err_msg.splitlines() else f"exit code {p.returncode}"
-                    print(f"[SILIS LAYER VIEWER] OpenROAD extraction error ({last_line})")
+                    err_lines = [ln.strip() for ln in f"{p.stdout or ''}\n{p.stderr or ''}".splitlines() if ln.strip()]
+                    err_pick = next(
+                        (ln for ln in err_lines if "[ERROR " in ln or ln.startswith("ERROR:") or ln.startswith("ERR:") or "what():" in ln),
+                        next((ln for ln in reversed(err_lines) if not ln.startswith("[INFO ")), f"exit code {p.returncode}"),
+                    )
+                    print(f"[SILIS LAYER VIEWER] OpenROAD extraction error ({err_pick[:220]})")
         except Exception as e:
             print(f"[SILIS LAYER VIEWER] Worker execution exception: {e}")
 
@@ -544,7 +569,7 @@ class LayerViewerPanel(QWidget):
             self.canvas_widget.power_rail_clicked.connect(self.on_power_rail_selected)
         self.inspector.inspect_net_requested.connect(self.highlight_net)
 
-    def load_layout_from_opendb(self, def_path: str, pdk_root: str = None):
+    def load_layout_from_opendb(self, def_path: str, pdk_root: str = None, force: bool = False):
         """
         Extracts verified geometric layers and instances directly from OpenDB via an asynchronous QThread worker.
         Guarded with mtime & file-size cache checks to eliminate zero-change re-renders.
@@ -554,6 +579,16 @@ class LayerViewerPanel(QWidget):
 
         mtime = os.path.getmtime(def_path)
         size = os.path.getsize(def_path)
+        if not force:
+            if size > 15 * 1024 * 1024:
+                notice = f"Large layout ready ({size / (1024.0 * 1024.0):.1f} MB) — click 'Refresh View' to load"
+                if self.ide and hasattr(self.ide, "log_system"):
+                    self.ide.log_system(notice, "SYS")
+                if self.ide and hasattr(self.ide, "statusBar") and self.ide.statusBar():
+                    self.ide.statusBar().showMessage(notice, 5000)
+                return
+            if hasattr(self, "isVisible") and not self.isVisible():
+                return
 
         # Fast exit if file hasn't changed at all (zero-latency tab switch)
         if (self._last_loaded_path == def_path and 
