@@ -43,10 +43,10 @@ class TestSSAContract(unittest.TestCase):
             f"validate_repo.py failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
-    def test_02_bundled_assets_contain_only_sky130(self):
+    def test_02_bundled_assets_contain_all_5_ssa_pdks(self):
         pdks_dir = SILIS_ROOT / "assets" / "ssa" / "pdks"
         dirs = sorted(p.name for p in pdks_dir.iterdir() if p.is_dir())
-        self.assertEqual(dirs, ["sky130A", "sky130B"])
+        self.assertEqual(dirs, ["asap7", "freepdk45", "gf180mcuD", "sky130A", "sky130B"])
 
     def test_03_all_5_pdks_resolve_required_ssa_blocks(self):
         for pdk in self.ALL_PDKS:

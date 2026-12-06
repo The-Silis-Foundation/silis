@@ -27,8 +27,13 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QPalette, QFontDatabase
 
 
+def _get_silis_home() -> str:
+    env_home = os.environ.get("SILIS_HOME", "").strip()
+    return os.path.abspath(os.path.expanduser(env_home)) if env_home else os.path.expanduser("~/.silis")
+
+
 def _find_pdk_source_candidates(variant: str, source_pdk_dir=None) -> list:
-    """Returns prioritized candidate directories for a PDK variant, preferring full GDS/Verilog installs."""
+    """Returns prioritized candidate directories for an SSA PDK variant."""
     appdir = os.environ.get("APPDIR", "")
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     ext_pdk = os.environ.get("SILIS_EXTERNAL_PDK_ROOT", "")
@@ -36,93 +41,59 @@ def _find_pdk_source_candidates(variant: str, source_pdk_dir=None) -> list:
     raw = [
         os.path.join(source_pdk_dir, variant) if source_pdk_dir else None,
         os.path.join(appdir, "assets", "pdk", variant) if appdir else None,
-        os.path.join(appdir, "third-party", "pdks", variant) if appdir else None,
         os.path.join(repo_root, "assets", "pdk", variant),
-        os.path.join(repo_root, "third-party", "pdks", variant),
         os.path.join(ext_pdk, variant) if ext_pdk else None,
         os.path.join(env_pdk, variant) if env_pdk else None,
-        os.path.expanduser(f"~/.silis_backup_audit/pdks/{variant}"),
     ]
-    # Include Volare versioned installs if present
-    volare_glob = sorted(Path(os.path.expanduser("~/.volare")).glob(f"volare/*/versions/*/{variant}")) if os.path.isdir(os.path.expanduser("~/.volare")) else []
-    for vg in volare_glob:
-        raw.append(str(vg))
-    bundled_volare = os.path.join(repo_root, "third-party", "pdks", "volare")
-    if os.path.isdir(bundled_volare):
-        for vg in sorted(Path(bundled_volare).glob(f"*/versions/*/{variant}")):
-            raw.append(str(vg))
-    return [c for c in raw if c and os.path.isdir(c)]
+    return [c for c in raw if c and os.path.isdir(c) and any(os.scandir(c))]
 
 
-def _score_pdk_source(path_str: str) -> int:
-    """Scores a PDK source tree by completeness (LEF/lib + GDS + Verilog + Magic/Netgen tech)."""
-    score = 0
-    if os.path.isdir(os.path.join(path_str, "libs.ref")):
-        score += 10
-    if os.path.isfile(os.path.join(path_str, "gf180mcu_5LM_1TM_9K_9t_sc.lef")):
-        score += 10
-    if os.path.isdir(os.path.join(path_str, "libs.tech", "magic")):
-        score += 20
-    if os.path.isdir(os.path.join(path_str, "libs.tech", "netgen")):
-        score += 20
-    if os.path.isdir(os.path.join(path_str, "libs.ref", "sky130_fd_io", "gds")):
-        score += 40
-    if os.path.isdir(os.path.join(path_str, "libs.ref", "sky130_sram_macros", "gds")):
-        score += 30
-    if os.path.isdir(os.path.join(path_str, "libs.ref", "sky130_fd_sc_hd", "verilog")):
-        score += 30
-    lib_dir = os.path.join(path_str, "libs.ref", "sky130_fd_sc_hd", "lib")
-    if os.path.isdir(lib_dir) and len(os.listdir(lib_dir)) > 1:
-        score += 20
-    return score
+def _has_installed_ssa_pdk(silis_home: str) -> bool:
+    """Return True if at least one SSA PDK is installed and non-empty under <silis_home>/pdks."""
+    pdks_dir = os.path.join(silis_home, "pdks")
+    if not os.path.isdir(pdks_dir):
+        return False
+    try:
+        from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        agent = PDKSetupAgent(silis_home=silis_home)
+        installed = agent.list_installed()
+        if isinstance(installed, dict):
+            for info in installed.values():
+                if isinstance(info, dict) and info.get("installed"):
+                    return True
+    except Exception:
+        pass
+    for entry in os.listdir(pdks_dir):
+        if entry in ("pdk_master.json", "pdk_aliases.json"):
+            continue
+        pdir = os.path.join(pdks_dir, entry)
+        if os.path.isdir(pdir) and any(os.scandir(pdir)):
+            return True
+    return False
 
 
 def is_first_boot_needed() -> bool:
-    """Check if the user environment has completed full SSAForge-compliant first-boot provisioning."""
-    marker = os.path.expanduser("~/.silis/.initialized")
-    pdk_a = os.path.expanduser("~/.silis/pdks/sky130A")
-    pdk_b = os.path.expanduser("~/.silis/pdks/sky130B")
-    ssa_dir = os.path.expanduser("~/.silis/ssa")
-    ssa_sky = os.path.join(ssa_dir, "sky130a", "config.json")
-    tlef_a = os.path.join(pdk_a, "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef")
-    tlef_b = os.path.join(pdk_b, "libs.ref", "sky130_fd_sc_hd", "techlef", "sky130_fd_sc_hd__nom.tlef")
-    sram_a = os.path.join(pdk_a, "libs.ref", "sky130_sram_macros", "lef")
-    sram_b = os.path.join(pdk_b, "libs.ref", "sky130_sram_macros", "lef")
-    desktop_file = os.path.expanduser("~/.local/share/applications/silis.desktop")
-    cli_bin = os.path.expanduser("~/.local/bin/silis")
-
-    has_pdk = (
-        os.path.isdir(pdk_a) and (os.path.isfile(tlef_a) or os.path.isdir(os.path.join(pdk_a, "libs.tech")))
-        and os.path.isdir(pdk_b) and (os.path.isfile(tlef_b) or os.path.isdir(os.path.join(pdk_b, "libs.tech")))
-        and os.path.isdir(sram_a) and os.path.isdir(sram_b)
-    )
-    has_ssa = os.path.isdir(ssa_dir) and os.path.isfile(ssa_sky)
-    if has_ssa:
-        try:
-            with open(ssa_sky, "r") as f:
-                has_ssa = "gds_dirs" in f.read()
-        except Exception:
-            has_ssa = False
-
-    # If installed PDK lacks full GDS/Verilog/Netgen while a richer host/bundle source exists, trigger hydration
-    dest_score = _score_pdk_source(pdk_a) if os.path.isdir(pdk_a) else 0
-    best_src_score = max([_score_pdk_source(c) for c in _find_pdk_source_candidates("sky130A")], default=0)
-    needs_pdk_hydration = best_src_score > dest_score and dest_score < 120
-
-    has_desktop = os.path.isfile(desktop_file) and (os.path.isfile(cli_bin) or os.path.islink(cli_bin))
-    return not (os.path.isfile(marker) and has_pdk and has_ssa and has_desktop and not needs_pdk_hydration)
+    """Check if the user environment has completed SSA-native first-boot provisioning."""
+    silis_home = _get_silis_home()
+    marker = os.path.join(silis_home, ".initialized")
+    if not os.path.isfile(marker):
+        return True
+    if not _has_installed_ssa_pdk(silis_home):
+        return True
+    return False
 
 
 class SetupWorker(QThread):
-    """Background worker thread performing directory creation and PDK asset staging."""
+    """Background worker thread performing SSA-native directory creation and PDK provisioning."""
 
     progress_updated = pyqtSignal(int, str)
     finished_success = pyqtSignal()
     failed = pyqtSignal(str)
 
-    def __init__(self, source_pdk_dir=None, parent=None):
+    def __init__(self, source_pdk_dir=None, selected_pdk: str = "sky130A", parent=None):
         super().__init__(parent)
         self.source_pdk_dir = source_pdk_dir
+        self.selected_pdk = selected_pdk
 
     def run(self):
         try:
@@ -134,9 +105,8 @@ class SetupWorker(QThread):
     def _do_setup(self):
         self.progress_updated.emit(5, "Creating user directory structures...")
         home_silis = os.path.expanduser("~/silis")
-        dot_silis = os.path.expanduser("~/.silis")
-        
-        # Subdirectories for user workspace and app data
+        dot_silis = _get_silis_home()
+
         subdirs = [
             os.path.join(home_silis, "projects"),
             os.path.join(home_silis, "templates"),
@@ -145,107 +115,22 @@ class SetupWorker(QThread):
             os.path.join(dot_silis, "macrocache"),
             os.path.join(dot_silis, "reports"),
             os.path.join(dot_silis, "ssa"),
-            os.path.join(dot_silis, "pdks", "sky130A"),
-            os.path.join(dot_silis, "pdks", "sky130B"),
-            os.path.join(dot_silis, "pdks", "gf180mcu"),
+            os.path.join(dot_silis, "pdks"),
         ]
         for d in subdirs:
             os.makedirs(d, exist_ok=True)
             time.sleep(0.01)
 
-        self.progress_updated.emit(15, "Resolving PDK source assets...")
-        
-        # Locate source PDK bundle
         appdir = os.environ.get("APPDIR", "")
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        
-        variants = ["sky130A", "sky130B", "gf180mcu"]
-        dest_dirs = {}
 
-        for v_idx, variant in enumerate(variants):
-            pct_base = 20 + v_idx * 18  # 20..38 for sky130A, 38..56 for sky130B, 56..74 for gf180mcu
-            dest_var = os.path.expanduser(f"~/.silis/pdks/{variant}")
-            dest_dirs[variant] = dest_var
-
-            candidates = _find_pdk_source_candidates(variant, source_pdk_dir=self.source_pdk_dir)
-            candidates = sorted(candidates, key=_score_pdk_source, reverse=True)
-
-            found_src = None
-            for c in candidates:
-                if c and os.path.isdir(c) and (
-                    os.path.isdir(os.path.join(c, "libs.ref"))
-                    or os.path.isfile(os.path.join(c, "gf180mcu_5LM_1TM_9K_9t_sc.lef"))
-                ):
-                    found_src = c
-                    break
-
-            if found_src and os.path.abspath(found_src) != os.path.abspath(dest_var):
-                self.progress_updated.emit(pct_base, f"Installing {variant} from {found_src}...")
-                all_files = []
-                for root, _, files in os.walk(found_src):
-                    for f in files:
-                        all_files.append(os.path.join(root, f))
-
-                total_files = len(all_files)
-                if total_files > 0:
-                    for idx, src_file in enumerate(all_files):
-                        rel_path = os.path.relpath(src_file, found_src)
-                        dst_file = os.path.join(dest_var, rel_path)
-                        os.makedirs(os.path.dirname(dst_file), exist_ok=True)
-                        if not os.path.exists(dst_file) or os.path.getsize(dst_file) != os.path.getsize(src_file):
-                            shutil.copy2(src_file, dst_file)
-                        if idx % 25 == 0:
-                            pct = pct_base + int((idx / total_files) * 16)
-                            self.progress_updated.emit(pct, f"Installing {variant}: {os.path.basename(rel_path)}")
-
-            # Ensure power switch cell LEF is present in each PDK variant
-            lef_dir = os.path.join(dest_var, "libs.ref", "sky130_fd_sc_hd", "lef")
-            psw_dir = os.path.join(dest_var, "libs.ref", "sky130_power_switch", "lef")
-            os.makedirs(lef_dir, exist_ok=True)
-            os.makedirs(psw_dir, exist_ok=True)
-            psw_lef = os.path.join(lef_dir, "sky130_power_switch.lef")
-
-            known_psw_paths = [
-                os.path.join(dest_var, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef"),
-                os.path.join(appdir, "assets", "pdk", variant, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef") if appdir else None,
-                os.path.join(appdir, "third-party", "OpenROAD", "src", "pdn", "test", "sky130_power_switch", "power_switch.lef") if appdir else None,
-                os.path.join(repo_root, "third-party", "OpenROAD", "src", "pdn", "test", "sky130_power_switch", "power_switch.lef"),
-                os.path.join(repo_root, "core", "sky130_power_switch.lef"),
-                os.path.join(appdir, "assets", "sky130_power_switch.lef") if appdir else None,
-            ]
-            for kp in known_psw_paths:
-                if kp and os.path.isfile(kp):
-                    try:
-                        shutil.copy2(kp, psw_lef)
-                        shutil.copy2(kp, os.path.join(psw_dir, "power_switch.lef"))
-                        break
-                    except Exception:
-                        pass
-
-            # Ensure SRAM memory macros are copied if available in backup/appdir/source
-            dst_sram_lef = os.path.join(dest_var, "libs.ref", "sky130_sram_macros", "lef")
-            if not os.path.isdir(dst_sram_lef) or not os.listdir(dst_sram_lef):
-                sram_candidates = [
-                    os.path.join(appdir, "assets", "pdk", variant, "libs.ref", "sky130_sram_macros") if appdir else None,
-                    os.path.join(repo_root, "assets", "pdk", variant, "libs.ref", "sky130_sram_macros"),
-                ]
-                for sc in sram_candidates:
-                    if sc and os.path.isdir(sc):
-                        try:
-                            shutil.copytree(sc, os.path.join(dest_var, "libs.ref", "sky130_sram_macros"), dirs_exist_ok=True)
-                            break
-                        except Exception:
-                            pass
-
-        # Stage complete SSA configs into ~/.silis/ssa
-        self.progress_updated.emit(75, "Provisioning SSA family configuration profiles...")
+        # Stage bundled SSA configs into <silis_home>/ssa
+        self.progress_updated.emit(20, "Provisioning SSA family configuration profiles...")
         ssa_dst = os.path.join(dot_silis, "ssa")
-        os.makedirs(ssa_dst, exist_ok=True)
-        ssa_candidates = [
+        for s_cand in (
             os.path.join(appdir, "assets", "ssa") if appdir else None,
             os.path.join(repo_root, "assets", "ssa"),
-        ]
-        for s_cand in ssa_candidates:
+        ):
             if s_cand and os.path.isdir(s_cand):
                 try:
                     shutil.copytree(s_cand, ssa_dst, dirs_exist_ok=True)
@@ -254,13 +139,10 @@ class SetupWorker(QThread):
                     pass
 
         # Provision pdk_aliases.json
-        alias_candidates = [
+        for ac in (
             os.path.join(appdir, "assets", "ssa", "pdk_aliases.json") if appdir else None,
-            os.path.join(appdir, "assets", "pdk", "pdk_aliases.json") if appdir else None,
             os.path.join(repo_root, "assets", "ssa", "pdk_aliases.json"),
-            os.path.join(repo_root, "core", "pdkmanagers", "pdk", "pdk_aliases.json"),
-        ]
-        for ac in alias_candidates:
+        ):
             if ac and os.path.isfile(ac):
                 try:
                     shutil.copy2(ac, os.path.join(dot_silis, "ssa", "pdk_aliases.json"))
@@ -269,98 +151,26 @@ class SetupWorker(QThread):
                 except Exception:
                     pass
 
-        # Register master PDK configuration manifest
-        self.progress_updated.emit(78, "Writing multi-variant PDK configuration registry...")
-        pdk_master_json = os.path.expanduser("~/.silis/pdks/pdk_master.json")
-        master_candidates = [
-            os.path.join(appdir, "assets", "pdk", "pdk_master.json") if appdir else None,
-            os.path.join(repo_root, "assets", "pdk", "pdk_master.json"),
-        ]
-        master_copied = False
-        for mc in master_candidates:
-            if mc and os.path.isfile(mc):
-                try:
-                    shutil.copy2(mc, pdk_master_json)
-                    master_copied = True
-                    break
-                except Exception:
-                    pass
+        # Provision PDK via PDKSetupAgent (sync + local/online install)
+        self.progress_updated.emit(40, "Synchronizing SSA PDK catalog...")
+        from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        agent = PDKSetupAgent(silis_home=dot_silis)
+        try:
+            agent.sync()
+        except Exception as sync_err:
+            self.progress_updated.emit(45, f"Catalog sync skipped (offline): {sync_err}")
 
-        if not master_copied:
-            import json
-            manifest = {
-                "version": "1.0",
-                "default_pdk": "sky130A",
-                "pdks": {
-                    "sky130A": {
-                        "path": dest_dirs.get("sky130A", os.path.expanduser("~/.silis/pdks/sky130A")),
-                        "type": "skywater130",
-                        "status": "installed",
-                        "standard_cells": ["sky130_fd_sc_hd", "sky130_fd_sc_hvl"],
-                        "sram_macros": ["sky130_sram_macros"],
-                        "io_cells": ["sky130_fd_io"],
-                        "power_switches": ["sky130_power_switch"]
-                    },
-                    "sky130B": {
-                        "path": dest_dirs.get("sky130B", os.path.expanduser("~/.silis/pdks/sky130B")),
-                        "type": "skywater130",
-                        "status": "installed",
-                        "standard_cells": ["sky130_fd_sc_hd", "sky130_fd_sc_hvl"],
-                        "sram_macros": ["sky130_sram_macros"],
-                        "io_cells": ["sky130_fd_io"],
-                        "power_switches": ["sky130_power_switch"]
-                    },
-                    "gf180mcu": {
-                        "path": dest_dirs.get("gf180mcu", os.path.expanduser("~/.silis/pdks/gf180mcu")),
-                        "type": "gf180mcu",
-                        "status": "installed",
-                        "standard_cells": ["gf180mcu_fd_sc_mcu9t5v0", "gf180mcu_fd_sc_mcu7t5v0"]
-                    }
-                },
-                "families": {
-                    "sky130": {
-                        "display_name": "SkyWater 130nm",
-                        "variants": {
-                            "sky130A": {
-                                "name": "Sky130A (High Density)",
-                                "tech_lef": "sky130A/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef",
-                                "std_cell_lef": "sky130A/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef",
-                                "gds": "sky130A/libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds",
-                                "magic_tech": "sky130A/libs.tech/magic/sky130A.tech",
-                                "default_corner": "tt_025C_1v80",
-                                "corners": {
-                                    "tt": {
-                                        "tt_025C_1v80": {
-                                            "lib": "sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib",
-                                            "temp": 25,
-                                            "volt": 1.8
-                                        }
-                                    }
-                                }
-                            },
-                            "sky130B": {
-                                "name": "Sky130B (High Density)",
-                                "tech_lef": "sky130B/libs.ref/sky130_fd_sc_hd/techlef/sky130_fd_sc_hd__nom.tlef",
-                                "std_cell_lef": "sky130B/libs.ref/sky130_fd_sc_hd/lef/sky130_fd_sc_hd.lef",
-                                "gds": "sky130B/libs.ref/sky130_fd_sc_hd/gds/sky130_fd_sc_hd.gds",
-                                "magic_tech": "sky130B/libs.tech/magic/sky130B.tech",
-                                "default_corner": "tt_025C_1v80",
-                                "corners": {
-                                    "tt": {
-                                        "tt_025C_1v80": {
-                                            "lib": "sky130B/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib",
-                                            "temp": 25,
-                                            "volt": 1.8
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            with open(pdk_master_json, "w") as f:
-                json.dump(manifest, f, indent=2)
+        if not _has_installed_ssa_pdk(dot_silis):
+            target_pdk = self.selected_pdk or "sky130A"
+            local_cands = _find_pdk_source_candidates(target_pdk, source_pdk_dir=self.source_pdk_dir)
+            if local_cands:
+                self.progress_updated.emit(60, f"Installing {target_pdk} from {local_cands[0]}...")
+                agent.install_from_path(target_pdk, local_cands[0], set_default=True)
+            else:
+                self.progress_updated.emit(60, f"Installing {target_pdk} via SSA setup agent...")
+                agent.install(target_pdk, set_default=True)
+        else:
+            self.progress_updated.emit(75, "Existing SSA PDK installation verified.")
 
         # 85%: Desktop integration & System Icons
         self.progress_updated.emit(85, "Installing desktop menu shortcuts and application icons...")
@@ -453,7 +263,7 @@ StartupWMClass=silis
 
         # Mark initialization complete
         self.progress_updated.emit(99, "Writing initialization marker...")
-        marker_file = os.path.expanduser("~/.silis/.initialized")
+        marker_file = os.path.join(dot_silis, ".initialized")
         with open(marker_file, "w") as f:
             f.write(f"SILIS_INITIALIZED=1\nTIMESTAMP={time.time()}\nVERSION=1.0.0\n")
 
@@ -488,7 +298,7 @@ class FirstBootSetupDialog(QDialog):
 
         desc_label = QLabel(
             "Setting up user workspace at ~/silis, provisioning application data at ~/.silis,\n"
-            "and verifying Sky130 semiconductor process design kit libraries."
+            "and provisioning SSA semiconductor process design kit libraries."
         )
         desc_label.setWordWrap(True)
         layout.addWidget(desc_label)

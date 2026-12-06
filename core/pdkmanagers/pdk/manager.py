@@ -10,10 +10,10 @@ try:
         QLabel, QGroupBox, QComboBox, QCheckBox, QScrollArea, QWidget,
         QHeaderView, QAbstractItemView, QFrame, QPlainTextEdit
     )
-    from PyQt6.QtCore import Qt, pyqtSignal
+    from PyQt6.QtCore import Qt, QThread, pyqtSignal
     from PyQt6.QtGui import QFont, QColor, QBrush
 except ImportError:
-    QDialog = QWidget = object
+    QDialog = QWidget = QThread = object
     def pyqtSignal(*args, **kwargs):
         return None
 
@@ -626,12 +626,12 @@ class SSAForge:
             cfg_root = os.path.expanduser(os.path.expandvars(cfg_root))
         if pdk_base and os.path.isdir(pdk_base):
             base_leaf = os.path.basename(os.path.normpath(pdk_base)).lower()
-            if os.path.isdir(os.path.join(pdk_base, "libs.ref")) or base_leaf in (variant_dir.lower(), str(family).lower()):
+            if base_leaf in (variant_dir.lower(), str(family).lower()) or os.path.isdir(os.path.join(pdk_base, "lef")):
                 cfg_root = pdk_base
             else:
                 for sub in (variant_dir, str(family), "sky130A", "sky130B"):
                     cand_sub = os.path.join(pdk_base, sub)
-                    if sub and os.path.isdir(os.path.join(cand_sub, "libs.ref")):
+                    if sub and os.path.isdir(cand_sub) and any(os.scandir(cand_sub)):
                         cfg_root = cand_sub
                         break
                 else:
@@ -769,7 +769,7 @@ class PDKManager:
         loaded = self.load_master_catalog()
         if not loaded or not self.configs:
             self.load_cache()
-            self.crawl_volare()
+            self.discover_ssa_pdks()
         self.load_ssa_configs()
 
     def load_ssa_configs(self):
@@ -1028,7 +1028,7 @@ class PDKManager:
         self.save_cache()
 
     def _discover_pdk_path(self, pdk_path, name_prefix):
-        """Scans a standard open_pdks/volare PDK directory for LEF, LIB, and TECH."""
+        """Scans an SSA PDK directory for LEF, LIB, GDS, and TECH."""
         if not os.path.isdir(pdk_path):
             return None
 
@@ -1039,11 +1039,8 @@ class PDKManager:
         if _ssa_tlef and os.path.isfile(_ssa_tlef):
             tlef = [_ssa_tlef]
         else:
-            tlef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*.tlef"))
-            tlef_candidates += glob.glob(os.path.join(pdk_path, "*.tlef"))
-            tlef_candidates += glob.glob(os.path.join(pdk_path, "*tech*.lef"))
-            tlef_candidates += glob.glob(os.path.join(pdk_path, "lef", "*tech*.lef"))
-            tlef_candidates += glob.glob(os.path.join(pdk_path, "libs.ref", "*", "techlef", "*tech*.lef"))
+            tlef_candidates = glob.glob(os.path.join(pdk_path, "**", "*.tlef"), recursive=True)
+            tlef_candidates += glob.glob(os.path.join(pdk_path, "**", "*tech*.lef"), recursive=True)
             tlef_candidates.sort(key=lambda x: (
                 0 if ("nom" in x and "rram" not in x) else
                 1 if "tech" in os.path.basename(x).lower() else
@@ -1054,15 +1051,7 @@ class PDKManager:
         if _ssa_lef and os.path.isfile(_ssa_lef):
             lef = [_ssa_lef]
         else:
-            lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "stdcell_lib", "lef", "*.lef"))
-            if not lef_candidates:
-                lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*sc*", "lef", "*.lef"))
-            if not lef_candidates:
-                lef_candidates = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "lef", "*.lef"))
-            if not lef_candidates:
-                lef_candidates = glob.glob(os.path.join(pdk_path, "lef", "*.lef"))
-            lef_candidates += glob.glob(os.path.join(pdk_path, "*.lef"))
-
+            lef_candidates = glob.glob(os.path.join(pdk_path, "**", "*.lef"), recursive=True)
             lef_candidates = [l for l in lef_candidates if not l.endswith(".tlef") and "tech" not in os.path.basename(l).lower()]
             lef_candidates.sort(key=lambda x: (
                 0 if ("stdcell_lib.lef" in os.path.basename(x) or "_fd_sc_" in os.path.basename(x)) and "power_switch" not in x and "ef_" not in x and "pr" not in x else
@@ -1070,32 +1059,22 @@ class PDKManager:
             ))
             lef = [lef_candidates[0]] if lef_candidates else []
 
-        gds = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "gds", "*.gds"))
+        gds = list(_ssa_pp.get("gds_files") or [])
         if not gds:
-            gds = glob.glob(os.path.join(pdk_path, "*.gds"))
-        tech = glob.glob(os.path.join(pdk_path, "libs.tech", "magic", "*.tech"))
-        if not tech:
-            tech = glob.glob(os.path.join(pdk_path, "*.tech"))
+            gds = glob.glob(os.path.join(pdk_path, "**", "*.gds"), recursive=True)
+        _ssa_tech = _ssa_pp.get("magic_tech")
+        tech = [_ssa_tech] if (_ssa_tech and os.path.isfile(_ssa_tech)) else glob.glob(os.path.join(pdk_path, "**", "*.tech"), recursive=True)
 
-        # Identify primary standard cell library directory matching the selected LEF to restrict corners to standard cells
-        primary_lib_dir = None
-        if lef:
-            # e.g., sky130_fd_sc_hd
-            lef_dir_name = os.path.basename(os.path.dirname(os.path.dirname(lef[0])))
-            cand_lib_dir = os.path.join(pdk_path, "libs.ref", lef_dir_name, "lib")
-            if os.path.isdir(cand_lib_dir):
-                primary_lib_dir = cand_lib_dir
-
-        if primary_lib_dir:
-            libs = glob.glob(os.path.join(primary_lib_dir, "*.lib"))
-        else:
-            libs = glob.glob(os.path.join(pdk_path, "libs.ref", "*sc*", "lib", "*.lib"))
-            if not libs:
-                libs = glob.glob(os.path.join(pdk_path, "libs.ref", "*", "lib", "*.lib"))
+        _ssa_corners = _ssa_pp.get("corners") or {}
+        libs = [p for p in _ssa_corners.values() if p and os.path.isfile(p)]
+        if not libs and _ssa_pp.get("liberty") and os.path.isfile(_ssa_pp["liberty"]):
+            libs = [_ssa_pp["liberty"]]
+        if not libs and lef:
+            sibling_lib_dir = os.path.join(os.path.dirname(os.path.dirname(lef[0])), "lib")
+            if os.path.isdir(sibling_lib_dir):
+                libs = glob.glob(os.path.join(sibling_lib_dir, "*merged*.lib")) or glob.glob(os.path.join(sibling_lib_dir, "*.lib"))
         if not libs:
-            libs = glob.glob(os.path.join(pdk_path, "lib", "*merged*.lib")) or glob.glob(os.path.join(pdk_path, "lib", "*.lib"))
-        if not libs:
-            libs = glob.glob(os.path.join(pdk_path, "*.lib"))
+            libs = glob.glob(os.path.join(pdk_path, "**", "*.lib"), recursive=True)
 
         if not libs or not lef:
             return None
@@ -1103,7 +1082,7 @@ class PDKManager:
         corners = {}
         for l in libs:
             bn = os.path.basename(l).replace('.lib', '')
-            if "ccsnoise" in bn or "sram" in bn.lower() or "_io" in bn.lower(): continue
+            if "ccsnoise" in bn or "sram" in bn.lower() or "_io" in bn.lower() or "fakeram" in bn.lower() or "fakeregfile" in bn.lower(): continue
             parts = bn.split("__")
             if len(parts) > 1:
                 corners[parts[1]] = l
@@ -1137,7 +1116,8 @@ class PDKManager:
             "rc_corners": {"nom": "default"}
         }
 
-    def crawl_volare(self):
+    def discover_ssa_pdks(self):
+        """Discovers installed SSA PDKs under PDK_ROOT and ~/.silis/pdks."""
         found_any = False
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -1147,55 +1127,22 @@ class PDKManager:
         silis_pdks = os.path.expanduser("~/.silis/pdks")
         if os.path.isdir(silis_pdks) and silis_pdks not in pdk_roots_to_scan:
             pdk_roots_to_scan.append(silis_pdks)
-        bundled_pdks = os.path.join(repo_root, "third-party", "pdks")
+        bundled_pdks = os.path.join(repo_root, "assets", "pdk")
         if os.path.isdir(bundled_pdks) and bundled_pdks not in pdk_roots_to_scan:
             pdk_roots_to_scan.append(bundled_pdks)
 
         for pdk_root in pdk_roots_to_scan:
-            if os.path.isdir(pdk_root):
-                for item in os.listdir(pdk_root):
-                    if item == "volare" or item == "pdk_master.json": continue
-                    item_path = os.path.join(pdk_root, item)
-                    if os.path.isdir(item_path):
-                        if os.path.isdir(os.path.join(item_path, "libs.ref")) or os.path.isdir(os.path.join(item_path, "lef")):
-                            cfg = self._discover_pdk_path(item_path, f"Bundled_{item}")
-                            if cfg:
-                                self.update_config(cfg)
-                                found_any = True
-
-                local_volare = os.path.join(pdk_root, "volare")
-                if os.path.isdir(local_volare):
-                    for family in sorted(os.listdir(local_volare)):
-                        fam_dir = os.path.join(local_volare, family, "versions")
-                        if os.path.isdir(fam_dir) and os.listdir(fam_dir):
-                            versions = os.listdir(fam_dir)
-                            versions.sort(key=lambda v: os.path.getmtime(os.path.join(fam_dir, v)), reverse=True)
-                            latest = versions[0]
-                            ver_dir = os.path.join(fam_dir, latest)
-                            for variant_name in sorted(os.listdir(ver_dir)):
-                                pdk_path = os.path.join(ver_dir, variant_name)
-                                if os.path.isdir(pdk_path):
-                                    cfg = self._discover_pdk_path(pdk_path, f"Local_{family}_{latest[:8]}")
-                                    if cfg:
-                                        self.update_config(cfg)
-                                        found_any = True
-
-        user_volare = os.path.expanduser("~/.volare/volare")
-        if os.path.isdir(user_volare):
-            for family in sorted(os.listdir(user_volare)):
-                fam_dir = os.path.join(user_volare, family, "versions")
-                if os.path.isdir(fam_dir) and os.listdir(fam_dir):
-                    versions = os.listdir(fam_dir)
-                    versions.sort(key=lambda v: os.path.getmtime(os.path.join(fam_dir, v)), reverse=True)
-                    latest = versions[0]
-                    ver_dir = os.path.join(fam_dir, latest)
-                    for variant_name in sorted(os.listdir(ver_dir)):
-                        pdk_path = os.path.join(ver_dir, variant_name)
-                        if os.path.isdir(pdk_path):
-                            cfg = self._discover_pdk_path(pdk_path, f"Volare_{family}_{latest[:8]}")
-                            if cfg:
-                                self.update_config(cfg)
-                                found_any = True
+            if not os.path.isdir(pdk_root):
+                continue
+            for item in sorted(os.listdir(pdk_root)):
+                if item in ("pdk_master.json", "pdk_aliases.json", "third-party"):
+                    continue
+                item_path = os.path.join(pdk_root, item)
+                if os.path.isdir(item_path) and any(os.scandir(item_path)):
+                    cfg = self._discover_pdk_path(item_path, f"SSA_{item}")
+                    if cfg:
+                        self.update_config(cfg)
+                        found_any = True
 
         if not found_any:
             bundled_sky130 = os.path.join(repo_root, "third-party", "OpenROAD", "test", "sky130hd")
@@ -1265,6 +1212,37 @@ class ManualPDKDialog(QDialog):
             "corners": {"Manual": self.e_lib.text()},
             "corner_groups": {"manual": {"Manual": {"lib": self.e_lib.text(), "temp": 25, "volt": 1.8}}}
         }
+
+
+class PDKAgentWorker(QThread):
+    """Non-blocking background worker for SSA PDKSync / Install / Verify actions."""
+
+    finished_op = pyqtSignal(bool, str, object)
+
+    def __init__(self, action: str, pdk_id: str = "", parent=None):
+        super().__init__(parent)
+        self.action = action
+        self.pdk_id = pdk_id
+
+    def run(self):
+        try:
+            from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+            agent = PDKSetupAgent()
+            if self.action == "sync":
+                synced = agent.sync()
+                self.finished_op.emit(True, f"Synced SSA catalog ({len(synced)} PDK manifests).", synced)
+            elif self.action == "install":
+                res = agent.install(self.pdk_id)
+                self.finished_op.emit(True, f"Installed SSA PDK '{self.pdk_id}' cleanly.", res)
+            elif self.action == "verify":
+                res = agent.verify(self.pdk_id, deep=True)
+                ok = bool(res.get("ok", False))
+                msg = f"Verify '{self.pdk_id}': {'PASS' if ok else 'FAIL'} ({res.get('status', 'done')})"
+                self.finished_op.emit(ok, msg, res)
+            else:
+                self.finished_op.emit(False, f"Unknown SSA action '{self.action}'.", None)
+        except Exception as e:
+            self.finished_op.emit(False, f"{self.action} error: {e}", None)
 
 
 class PDKSelector(QDialog):
@@ -1414,22 +1392,40 @@ class PDKSelector(QDialog):
         splitter.setStretchFactor(1, 5)
         main_layout.addWidget(splitter)
 
-        # 3. Action Toolbar
+        # 3. Action Toolbar & SSA Status
+        self.lbl_ssa_status = QLabel("SSA Catalog Ready")
+        self.lbl_ssa_status.setStyleSheet("font-family: monospace; font-size: 11px;")
+        main_layout.addWidget(self.lbl_ssa_status)
+
         btn_bar = QHBoxLayout()
-        btn_add = QPushButton("Add Custom PDK...")
-        btn_add.clicked.connect(self.trigger_add)
+        self.btn_add = QPushButton("Add Custom PDK...")
+        self.btn_add.clicked.connect(self.trigger_add)
 
-        btn_crawl = QPushButton("Rescan PDKs")
-        btn_crawl.clicked.connect(self.trigger_crawl)
+        self.btn_crawl = QPushButton("Rescan PDKs")
+        self.btn_crawl.clicked.connect(self.trigger_crawl)
 
-        btn_del = QPushButton("Delete Custom")
-        btn_del.setStyleSheet("color: #f85149;")
-        btn_del.clicked.connect(self.trigger_delete)
+        self.btn_sync_catalog = QPushButton("Sync Catalog")
+        self.btn_sync_catalog.clicked.connect(self.trigger_sync_catalog)
 
-        btn_bar.addWidget(btn_add)
-        btn_bar.addWidget(btn_crawl)
-        btn_bar.addWidget(btn_del)
+        self.btn_install_pdk = QPushButton("Install Selected PDK")
+        self.btn_install_pdk.clicked.connect(self.trigger_install_pdk)
+
+        self.btn_verify_pdk = QPushButton("Verify PDK")
+        self.btn_verify_pdk.clicked.connect(self.trigger_verify_pdk)
+
+        self.btn_del = QPushButton("Delete Custom")
+        self.btn_del.setStyleSheet("color: #f85149;")
+        self.btn_del.clicked.connect(self.trigger_delete)
+
+        btn_bar.addWidget(self.btn_add)
+        btn_bar.addWidget(self.btn_crawl)
+        btn_bar.addWidget(self.btn_sync_catalog)
+        btn_bar.addWidget(self.btn_install_pdk)
+        btn_bar.addWidget(self.btn_verify_pdk)
+        btn_bar.addWidget(self.btn_del)
         btn_bar.addStretch()
+
+        self._ssa_worker = None
 
         btn_cancel = QPushButton("Cancel")
         btn_cancel.clicked.connect(self.reject)
@@ -1694,13 +1690,53 @@ class PDKSelector(QDialog):
             lines.append(f'read_liberty -corner {name} "{lib_base}"')
         self.txt_mcmm_tcl.setPlainText("\n".join(lines))
 
+    def _selected_pdk_id(self) -> str:
+        if self.current_variant_cfg:
+            cand = self.current_variant_cfg.get("variant") or self.current_variant_cfg.get("name") or ""
+            canon = SSAForge.resolve_pdk_key(cand)
+            if canon:
+                return canon
+            if cand:
+                return str(cand)
+        return SSAForge.DEFAULT_PDK
+
+    def _set_ssa_busy(self, busy: bool, status_msg: str = "") -> None:
+        for b in (self.btn_add, self.btn_crawl, self.btn_sync_catalog, self.btn_install_pdk, self.btn_verify_pdk, self.btn_del):
+            b.setEnabled(not busy)
+        if status_msg:
+            self.lbl_ssa_status.setText(status_msg)
+
+    def _start_ssa_worker(self, action: str, pdk_id: str = "") -> None:
+        if self._ssa_worker is not None and self._ssa_worker.isRunning():
+            return
+        self._set_ssa_busy(True, f"Running SSA {action}{f' ({pdk_id})' if pdk_id else ''}...")
+        self._ssa_worker = PDKAgentWorker(action=action, pdk_id=pdk_id, parent=self)
+        self._ssa_worker.finished_op.connect(self._on_ssa_worker_done)
+        self._ssa_worker.start()
+
+    def _on_ssa_worker_done(self, ok: bool, msg: str, _payload: object) -> None:
+        self._set_ssa_busy(False, msg)
+        self.mgr.discover_ssa_pdks()
+        self.mgr.load_ssa_configs()
+        self.populate_tree()
+
+    def trigger_sync_catalog(self):
+        self._start_ssa_worker("sync")
+
+    def trigger_install_pdk(self):
+        self._start_ssa_worker("install", self._selected_pdk_id())
+
+    def trigger_verify_pdk(self):
+        self._start_ssa_worker("verify", self._selected_pdk_id())
+
     def trigger_crawl(self):
+        self.mgr.discover_ssa_pdks()
         self.mgr.load_ssa_configs()
         if self.mgr.configs:
-            QMessageBox.information(self, "Success", "Refreshed SSA PDKs successfully.")
+            self.lbl_ssa_status.setText("Refreshed SSA PDKs successfully.")
             self.populate_tree()
         else:
-            QMessageBox.warning(self, "Notice", "No SSA PDKs discovered.")
+            self.lbl_ssa_status.setText("No SSA PDKs discovered.")
 
     def trigger_add(self):
         d = ManualPDKDialog(self)

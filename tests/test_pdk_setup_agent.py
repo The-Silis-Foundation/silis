@@ -93,7 +93,7 @@ class TestPDKSetupAgent(unittest.TestCase):
     def test_09_sky130_only_bundling_and_6th_pdk_scalability(self):
         import hashlib
         bundled_dir = self.repo_root / "silis" / "assets" / "ssa" / "pdks"
-        self.assertLessEqual(set(os.listdir(bundled_dir)), {"sky130A", "sky130B"})
+        self.assertEqual(set(os.listdir(bundled_dir)), {"sky130A", "sky130B", "gf180mcuD", "asap7", "freepdk45"})
         legacy_dirs = [d for d in ("asap7", "freepdk45", "gf180mcu", "sky130a") if (self.repo_root / "silis" / "assets" / "ssa" / d).exists()]
         self.assertEqual(legacy_dirs, [])
 
@@ -148,7 +148,7 @@ class TestPDKSetupAgent(unittest.TestCase):
 
     def test_10_clean_room_silis_home_smoke(self):
         bundled_dir = self.repo_root / "silis" / "assets" / "ssa" / "pdks"
-        self.assertLessEqual(set(os.listdir(bundled_dir)), {"sky130A", "sky130B"})
+        self.assertEqual(set(os.listdir(bundled_dir)), {"sky130A", "sky130B", "gf180mcuD", "asap7", "freepdk45"})
 
         silis_py = self.repo_root / "silis" / "silis.py"
         clean_home = Path(self.tmp.name) / "clean_room_home"
@@ -435,7 +435,7 @@ class TestPDKSetupAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpd:
             ide = FakeIDE(tmpd)
             reg = SilisMCPContext(ide=ide)
-            reg._run_gui = lambda fn: fn()
+            reg._run_gui = lambda fn, **_kw: fn()
             reg._sync_ide_project(tmpd, pdk_id="asap7")
             self.assertEqual(ide.opened, [])
             self.assertEqual(ide.set_calls, ["asap7"])

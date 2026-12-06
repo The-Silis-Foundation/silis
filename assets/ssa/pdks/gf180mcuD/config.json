@@ -1,0 +1,358 @@
+{
+  "schema_version": 1,
+  "id": "gf180mcuD",
+  "family": "gf180mcu",
+  "aliases": [
+    "gf180mcu",
+    "gf180"
+  ],
+  "display_name": "GlobalFoundries GF180MCU-D (180nm)",
+  "node_nm": 180,
+  "license": "Apache-2.0",
+  "nominal_voltage": 5.0,
+  "default_clock_period_ns": 10.0,
+  "default_version": "c6d73a35f524070e85faff4a6a9eef49553ebc2b",
+  "versions": {
+    "c6d73a35f524070e85faff4a6a9eef49553ebc2b": {
+      "date": "2025-08-09",
+      "method": "volare",
+      "family": "gf180mcu",
+      "variant": "gf180mcuD",
+      "commit": "c6d73a35f524070e85faff4a6a9eef49553ebc2b",
+      "volare_repo": "chipfoundry/volare",
+      "archives": [
+        {
+          "name": "common.tar.zst",
+          "url": "https://github.com/chipfoundry/volare/releases/download/gf180mcu-c6d73a35f524070e85faff4a6a9eef49553ebc2b/common.tar.zst",
+          "sha256": "94b61a86fe0280fb9db568d853e3f2830f344579187cccc1af728ca24044a125"
+        },
+        {
+          "name": "gf180mcu_fd_sc_mcu9t5v0.tar.zst",
+          "url": "https://github.com/chipfoundry/volare/releases/download/gf180mcu-c6d73a35f524070e85faff4a6a9eef49553ebc2b/gf180mcu_fd_sc_mcu9t5v0.tar.zst",
+          "sha256": "caeba926dda5adeaa5e6bab526106ea013cbf2f104d470ed8e84e3564d19bc39"
+        },
+        {
+          "name": "gf180mcu_fd_sc_mcu7t5v0.tar.zst",
+          "url": "https://github.com/chipfoundry/volare/releases/download/gf180mcu-c6d73a35f524070e85faff4a6a9eef49553ebc2b/gf180mcu_fd_sc_mcu7t5v0.tar.zst",
+          "sha256": "8aec6566901d803252623fe4e49680d6203b1a94f99cea564a9e56814bc10ad0"
+        },
+        {
+          "name": "gf180mcu_fd_io.tar.zst",
+          "url": "https://github.com/chipfoundry/volare/releases/download/gf180mcu-c6d73a35f524070e85faff4a6a9eef49553ebc2b/gf180mcu_fd_io.tar.zst",
+          "sha256": "44ca9fbd984abdf0109af8d0e9bd2fe1131b6445c0b400833a024da303f7aeca"
+        },
+        {
+          "name": "gf180mcu_fd_ip_sram.tar.zst",
+          "url": "https://github.com/chipfoundry/volare/releases/download/gf180mcu-c6d73a35f524070e85faff4a6a9eef49553ebc2b/gf180mcu_fd_ip_sram.tar.zst",
+          "sha256": "d61f680b38ba64df506bd81ab970fee07cc399f242fd6dd5cde359997678720f"
+        },
+        {
+          "name": "gf180mcu_fd_pr.tar.zst",
+          "url": "https://github.com/chipfoundry/volare/releases/download/gf180mcu-c6d73a35f524070e85faff4a6a9eef49553ebc2b/gf180mcu_fd_pr.tar.zst",
+          "sha256": "b930662ec308bf3e66507e8abcdd66a6fb54d399b42da3f6603ef9e994f46af2"
+        }
+      ],
+      "notes": "Pinned upstream Volare gf180mcu release with SHA-256 verified archives"
+    }
+  },
+  "tool_support": {
+    "yosys": true,
+    "openroad": true,
+    "magic": false,
+    "klayout": false,
+    "netgen": false
+  },
+  "paths": {
+    "tech_lef": "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_tech.lef",
+    "std_cell_lef": "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_sc.lef",
+    "extra_lefs": [
+      "${PDK_ROOT}/gf180mcu_fd_io.lef"
+    ]
+  },
+  "corners": {
+    "tt_025C_5v00": {
+      "lib": "${PDK_ROOT}/gf180mcu_fd_sc_mcu9t5v0__tt_025C_5v00.lib",
+      "role": "tt",
+      "temp_c": 25,
+      "volt_v": 5.0
+    }
+  },
+  "default_corner": "tt_025C_5v00",
+  "macrocache": {
+    "namespace": "gf180mcuD",
+    "legacy_namespaces": [
+      "gf180mcu",
+      "gf180"
+    ],
+    "openram_subdir": "openram"
+  },
+  "ssa": {
+    "site_config": {
+      "name": "GF018hv5v_green_sc9",
+      "double_height_site": "GF018hv5v_green_sc9",
+      "width": 0.56,
+      "height": 5.04,
+      "double_height": 5.04,
+      "mfg_grid": 0.005,
+      "dbu": 2000,
+      "site_name": "GF018hv5v_green_sc9",
+      "double_site_name": "GF018hv5v_green_sc9"
+    },
+    "metal_stack": [
+      {
+        "name": "Metal1",
+        "direction": "H",
+        "pitch_um": 0.56,
+        "min_width_um": 0.23
+      },
+      {
+        "name": "Metal2",
+        "direction": "V",
+        "pitch_um": 0.56,
+        "min_width_um": 0.28
+      },
+      {
+        "name": "Metal3",
+        "direction": "H",
+        "pitch_um": 0.56,
+        "min_width_um": 0.28
+      },
+      {
+        "name": "Metal4",
+        "direction": "V",
+        "pitch_um": 0.56,
+        "min_width_um": 0.28
+      },
+      {
+        "name": "Metal5",
+        "direction": "H",
+        "pitch_um": 1.12,
+        "min_width_um": 0.44
+      }
+    ],
+    "interconnect": {
+      "rail_layer": "Metal1",
+      "rail_width": 0.6,
+      "v_stripe_layer": "Metal4",
+      "h_stripe_layer": "Metal5",
+      "ring_v_layer": "Metal4",
+      "ring_h_layer": "Metal5",
+      "trunk_layer": "Metal4",
+      "pin_hor_layer": "Metal3",
+      "pin_ver_layer": "Metal2",
+      "pad_pin_hor_layer": "Metal2",
+      "pad_pin_ver_layer": "Metal3",
+      "signal_min_layer": "Metal1",
+      "signal_max_layer": "Metal5",
+      "clock_min_layer": "Metal3",
+      "clock_max_layer": "Metal5",
+      "rc_layer": "Metal3",
+      "default_layer_adjustments": {
+        "Metal1": 0.2,
+        "Metal2": 0.15,
+        "Metal3": 0.15
+      },
+      "min_routing_layer": "Metal1",
+      "max_routing_layer": "Metal5"
+    },
+    "pdn_defaults": {
+      "rail_layer": "Metal1",
+      "rail_width": 0.6,
+      "ring_v_layer": "Metal4",
+      "ring_h_layer": "Metal5",
+      "ring_width": 5.0,
+      "ring_v_width": 5.0,
+      "ring_h_width": 5.0,
+      "ring_spacing": 2.0,
+      "ring_core_offset": 5.0,
+      "v_layer": "Metal4",
+      "v_width": 1.6,
+      "v_pitch": 50.4,
+      "v_offset": 25.2,
+      "v_spacing": 0.0,
+      "h_layer": "Metal5",
+      "h_width": 1.6,
+      "h_pitch": 50.4,
+      "h_offset": 25.2,
+      "h_spacing": 0.0,
+      "trunk_width": 3.2,
+      "macro_halo": 4.0,
+      "row_cut_halo": 10.0,
+      "domain_ring_width": 2.0,
+      "domain_ring_spacing": 2.0,
+      "domain_ring_offset": 2.0,
+      "domain_min_width": 50.4,
+      "macro_connect_layers": [
+        [
+          "Metal3",
+          "Metal4"
+        ],
+        [
+          "Metal4",
+          "Metal5"
+        ]
+      ]
+    },
+    "cells": {
+      "tapcells": {
+        "default": "gf180mcu_fd_sc_mcu9t5v0__filltie",
+        "options": [
+          "gf180mcu_fd_sc_mcu9t5v0__filltie"
+        ]
+      },
+      "endcaps": {
+        "default": "gf180mcu_fd_sc_mcu9t5v0__endcap",
+        "options": [
+          "gf180mcu_fd_sc_mcu9t5v0__endcap"
+        ]
+      },
+      "fillers": [
+        "gf180mcu_fd_sc_mcu9t5v0__fill_1",
+        "gf180mcu_fd_sc_mcu9t5v0__fill_2",
+        "gf180mcu_fd_sc_mcu9t5v0__fill_4"
+      ],
+      "decaps": [
+        "gf180mcu_fd_sc_mcu9t5v0__fillcap_4"
+      ],
+      "clock_tree": {},
+      "ties": {}
+    },
+    "io_pads": {
+      "corner": "gf180mcu_fd_io__cor",
+      "gpio": "gf180mcu_fd_io__bi_t",
+      "vdd_core": "gf180mcu_fd_io__dvdd",
+      "vss_core": "gf180mcu_fd_io__dvss",
+      "vdd_io": "gf180mcu_fd_io__dvdd",
+      "vss_io": "gf180mcu_fd_io__dvss",
+      "fillers": [
+        "gf180mcu_fd_io__fill10",
+        "gf180mcu_fd_io__fill5",
+        "gf180mcu_fd_io__fill1"
+      ],
+      "io_site": "io_pad",
+      "corner_site": "io_corner",
+      "pad_width_um": 75.0,
+      "pad_height_um": 350.0,
+      "corner_width_um": 355.0,
+      "corner_height_um": 355.0,
+      "min_pitch_um": 82.0,
+      "site_offset_um": 360.0,
+      "io_prefix_patterns": [
+        "gf180mcu_fd_io"
+      ],
+      "core_pwr_pins": [
+        "VDD"
+      ],
+      "core_gnd_pins": [
+        "VSS"
+      ],
+      "io_pwr_pins": [
+        "DVDD"
+      ],
+      "io_gnd_pins": [
+        "DVSS"
+      ],
+      "sig_in_pin": "Y",
+      "sig_out_pin": "A",
+      "vdd_master_glob": "*dvdd*",
+      "vss_master_glob": "*dvss*"
+    },
+    "power_cells": {
+      "power_switch": {
+        "master": "gf180mcu_fd_sc_mcu9t5v0__filltie",
+        "site": "GF018hv5v_green_sc9",
+        "width_um": 0.56,
+        "height_um": 5.04,
+        "site_count": 1,
+        "control_pin": "SLEEP",
+        "ack_pin": "SLEEP_OUT",
+        "switchable_pwr_pin": "VDD",
+        "aon_pwr_pin": "VDDG",
+        "gnd_pin": "VSS"
+      },
+      "level_shifters": {
+        "default": "gf180mcu_fd_sc_mcu9t5v0__buf_4",
+        "fallbacks": []
+      },
+      "isolation_cells": {
+        "default": "gf180mcu_fd_sc_mcu9t5v0__and2_1",
+        "clamp_0": "gf180mcu_fd_sc_mcu9t5v0__and2_1",
+        "clamp_1": "gf180mcu_fd_sc_mcu9t5v0__or2_1"
+      }
+    },
+    "grid": {
+      "dbu_per_micron": 2000,
+      "manufacturing_grid_um": 0.005
+    },
+    "power_pins": {
+      "std_power_regex": "^VDD$",
+      "std_ground_regex": "^VSS$",
+      "well_power_regex": "^VNW$",
+      "well_ground_regex": "^VPW$",
+      "macro_pg_power_regex": "^VDD$",
+      "macro_pg_ground_regex": "^VSS$"
+    },
+    "padring": {
+      "site_name": "IO_SITE",
+      "site_w": 1.0,
+      "site_h": 350.0,
+      "corner_site_name": "IO_CSITE",
+      "corner_w": 355.0,
+      "corner_h": 355.0,
+      "corner_offset": 355.0,
+      "pad_width": 75.0,
+      "pad_pitch": 75.0,
+      "pad_snap_um": 1.0,
+      "pin_center_offset": 37.5,
+      "pin_inner_offset": 355.0,
+      "edge_dual_pwr_threshold": 1200.0,
+      "rotations": {
+        "horizontal": "R180",
+        "vertical": "R180",
+        "corner": "R180"
+      },
+      "masters": {
+        "corner": "gf180mcu_fd_io__cor",
+        "sig_in": "gf180mcu_fd_io__in_c",
+        "sig_out": "gf180mcu_fd_io__bi_t",
+        "sig_bi": "gf180mcu_fd_io__bi_t",
+        "pwr_core": "gf180mcu_fd_io__dvdd",
+        "gnd_core": "gf180mcu_fd_io__dvss",
+        "pwr_io": "gf180mcu_fd_io__dvdd",
+        "gnd_io": "gf180mcu_fd_io__dvss",
+        "fillers": [
+          "gf180mcu_fd_io__fill10",
+          "gf180mcu_fd_io__fill5",
+          "gf180mcu_fd_io__fill1"
+        ]
+      },
+      "pins": {
+        "sig_in_pin": "Y",
+        "sig_out_pin": "A",
+        "pwr_master_regex": "dvdd",
+        "gnd_master_regex": "dvss",
+        "pwr_pin_regex": "^DVDD$|^VDD$",
+        "gnd_pin_regex": "^DVSS$|^VSS$",
+        "io_pwr_pin_regex": "^DVDD$",
+        "io_gnd_pin_regex": "^DVSS$",
+        "min_pad_pin_um": 2.0,
+        "trunk_overhang_um": 0.4
+      }
+    }
+  },
+  "verify": {
+    "required_files": [
+      "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_tech.lef",
+      "${PDK_ROOT}/gf180mcu_5LM_1TM_9K_9t_sc.lef"
+    ],
+    "expected_dbu": 2000,
+    "expected_site": "GF018hv5v_green_sc9",
+    "expected_layers": [
+      "Metal1",
+      "Metal2",
+      "Metal3",
+      "Metal4",
+      "Metal5"
+    ]
+  }
+}

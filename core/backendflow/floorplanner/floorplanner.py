@@ -4997,9 +4997,9 @@ class InteractiveFloorplannerWidget(QDialog):
                     except Exception:
                         pdk_cfg = None
             if pdk_cfg and isinstance(pdk_cfg, dict):
-                lib_path = pdk_cfg.get('lib', '')
-                if "libs.ref" in lib_path:
-                    search_dirs.append(lib_path.split("libs.ref")[0])
+                pdk_r = pdk_cfg.get('root', '')
+                if pdk_r and os.path.isdir(pdk_r):
+                    search_dirs.append(pdk_r)
 
             env_pdk = os.environ.get("PDK_ROOT")
             if env_pdk and os.path.isdir(env_pdk):

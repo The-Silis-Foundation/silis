@@ -554,30 +554,16 @@ if {[info commands gds] eq ""} {
                     io_lefs.append(lef)
             return io_lefs
 
-        # Search prioritized candidates for sky130
-        priority_roots = []
-        lib_path = self.ide.active_pdk.get('lib', '') if hasattr(self, 'ide') and getattr(self.ide, 'active_pdk', None) else ''
-        if 'libs.ref' in lib_path:
-            priority_roots.append(lib_path.split('libs.ref')[0])
-        priority_roots.extend([
-            os.path.expanduser('~/.silis/pdks/sky130A'),
-            os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130A'),
-            os.path.expanduser('~/.silis/pdks/sky130B'),
-            os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130B'),
-        ])
-        for root in priority_roots:
-            import glob
-            return sorted(glob.glob(os.path.join(root, 'libs.ref', '*_io', 'lef', '*.lef')))
-            found = []
-            if os.path.isfile(ef_lef):
-                found.append(ef_lef)
-            if os.path.isfile(fd_lef):
-                found.append(fd_lef)
-            if found:
-                for f in found:
-                    if f not in io_lefs:
-                        io_lefs.append(f)
-                break
+        # Fallback via SSAForge extra_lefs
+        try:
+            from pdkmanagers.pdk.manager import SSAForge
+            _pdk_n = self.config.get("pdk", SSAForge.DEFAULT_PDK)
+            for lef in SSAForge.get_pdk_paths(_pdk_n).get("extra_lefs", []):
+                if lef and os.path.isfile(lef) and ("_io" in os.path.basename(lef).lower() or "io" in lef.lower().split(os.sep)):
+                    if lef not in io_lefs:
+                        io_lefs.append(lef)
+        except Exception:
+            pass
         return io_lefs
 
     def _get_macro_lefs_and_libs(self):
@@ -615,13 +601,15 @@ if {[info commands gds] eq ""} {
                     if lef_found and lib_found:
                         break
 
-        # Check for UPF power switch cell LEF in active PDK
-        pdk_lef = self.ide.active_pdk.get('lef', '') if hasattr(self, 'ide') and self.ide and hasattr(self.ide, 'active_pdk') else ''
-        if pdk_lef and "libs.ref" in pdk_lef:
-            pdk_base = pdk_lef.split("libs.ref")[0]
-            sw_cand = os.path.join(pdk_base, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef")
-            if os.path.isfile(sw_cand) and sw_cand not in macro_lefs:
+        # Check for UPF power switch cell LEF in active PDK via SSAForge
+        try:
+            from pdkmanagers.pdk.manager import SSAForge
+            _pdk_n = self.config.get("pdk", SSAForge.DEFAULT_PDK)
+            sw_cand = SSAForge.get_pdk_lef_paths(_pdk_n).get("power_switch_lef", "")
+            if sw_cand and os.path.isfile(sw_cand) and sw_cand not in macro_lefs:
                 macro_lefs.append(sw_cand)
+        except Exception:
+            pass
 
         return macro_lefs, macro_libs
 

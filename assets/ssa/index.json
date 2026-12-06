@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "pdks": {
+    "sky130A": {
+      "id": "sky130A",
+      "display_name": "SkyWater SKY130A (130nm)",
+      "config": "pdks/sky130A/config.json",
+      "config_sha256": "0e945a234ab1ced90ed1d09a9fce6986c94baea8e46add35d4c288b00b2a008f",
+      "fetch": "pdks/sky130A/fetch.py",
+      "fetch_sha256": "905af6e1f8e8c328bd0804150258f47a265336185d6598f3b0a8c8f232707119"
+    },
+    "sky130B": {
+      "id": "sky130B",
+      "display_name": "SkyWater SKY130B (130nm)",
+      "config": "pdks/sky130B/config.json",
+      "config_sha256": "d283e94ffcdd82cdcc0f58bbd481cda1e01fcf58484ea404921c283f690ae1f3",
+      "fetch": "pdks/sky130B/fetch.py",
+      "fetch_sha256": "905af6e1f8e8c328bd0804150258f47a265336185d6598f3b0a8c8f232707119"
+    },
+    "gf180mcuD": {
+      "id": "gf180mcuD",
+      "display_name": "GlobalFoundries GF180MCU-D (180nm)",
+      "config": "pdks/gf180mcuD/config.json",
+      "config_sha256": "21f779f3b4f19e0a02685d9a853fed3a1337f08eb86264f6b3704dfd712f0ac0",
+      "fetch": "pdks/gf180mcuD/fetch.py",
+      "fetch_sha256": "00fd9c40d86b90cb9b433c5888c54610e5d17c95ba27aac1c34b8b382793ad12",
+      "default_version": "c6d73a35f524070e85faff4a6a9eef49553ebc2b"
+    },
+    "asap7": {
+      "id": "asap7",
+      "display_name": "ASAP7 Predictive FinFET (7nm)",
+      "config": "pdks/asap7/config.json",
+      "config_sha256": "1a06c3083f932524515bb152588a3ae0938c7e68bcfb7530440050ca333921cd",
+      "fetch": "pdks/asap7/fetch.py",
+      "fetch_sha256": "1fece1f65b88a1e055eaa991106e20714242915588eaba958294a49cd8ac1d81"
+    },
+    "freepdk45": {
+      "id": "freepdk45",
+      "display_name": "FreePDK45 / NanGate45 (45nm)",
+      "config": "pdks/freepdk45/config.json",
+      "config_sha256": "7cf7e915ce3f7e8f3c834eee3c2853df867748a270b6ab7a1e53356311ab2fd5"
+    }
+  }
+}

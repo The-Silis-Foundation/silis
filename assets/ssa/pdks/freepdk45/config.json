@@ -1,0 +1,289 @@
+{
+  "schema_version": 1,
+  "id": "freepdk45",
+  "family": "freepdk45",
+  "aliases": [
+    "nangate45"
+  ],
+  "display_name": "FreePDK45 / NanGate45 (45nm)",
+  "node_nm": 45,
+  "license": "Custom-Academic",
+  "nominal_voltage": 1.8,
+  "default_clock_period_ns": 10.0,
+  "default_version": "manual_local",
+  "versions": {
+    "manual_local": {
+      "date": "2026-12-03",
+      "method": "manual_local",
+      "family": "freepdk45",
+      "variant": "freepdk45",
+      "commit": "manual_local",
+      "notes": "Pinned freepdk45 release"
+    }
+  },
+  "tool_support": {
+    "yosys": true,
+    "openroad": true,
+    "magic": false,
+    "klayout": false,
+    "netgen": false
+  },
+  "paths": {
+    "tech_lef": "${PDK_ROOT}/lef/NangateOpenCellLibrary.tech.lef",
+    "std_cell_lef": "${PDK_ROOT}/lef/NangateOpenCellLibrary.macro.lef",
+    "extra_lefs": []
+  },
+  "corners": {
+    "typical": {
+      "lib": "${PDK_ROOT}/lib/NangateOpenCellLibrary_typical.lib",
+      "role": "tt",
+      "temp_c": 25,
+      "volt_v": 1.1
+    }
+  },
+  "default_corner": "typical",
+  "macrocache": {
+    "namespace": "freepdk45",
+    "legacy_namespaces": [
+      "nangate45"
+    ],
+    "openram_subdir": "openram"
+  },
+  "ssa": {
+    "site_config": {
+      "site_name": "FreePDK45_38x28_10R_NP_162NW_34O",
+      "name": "FreePDK45_38x28_10R_NP_162NW_34O",
+      "width": 0.19,
+      "height": 1.4,
+      "mfg_grid": 0.005,
+      "dbu": 2000
+    },
+    "metal_stack": [
+      {
+        "name": "met1",
+        "direction": "H",
+        "pitch_um": 0.34,
+        "min_width_um": 0.14
+      },
+      {
+        "name": "met2",
+        "direction": "V",
+        "pitch_um": 0.46,
+        "min_width_um": 0.14
+      },
+      {
+        "name": "met3",
+        "direction": "H",
+        "pitch_um": 0.68,
+        "min_width_um": 0.3
+      },
+      {
+        "name": "met4",
+        "direction": "V",
+        "pitch_um": 0.92,
+        "min_width_um": 0.3
+      },
+      {
+        "name": "met5",
+        "direction": "H",
+        "pitch_um": 3.4,
+        "min_width_um": 1.6
+      }
+    ],
+    "interconnect": {
+      "rail_layer": "met1",
+      "rail_width": 0.48,
+      "v_stripe_layer": "met4",
+      "h_stripe_layer": "met5",
+      "ring_v_layer": "met4",
+      "ring_h_layer": "met5",
+      "trunk_layer": "met4",
+      "pin_hor_layer": "met3",
+      "pin_ver_layer": "met2",
+      "pad_pin_hor_layer": "met2",
+      "pad_pin_ver_layer": "met3",
+      "signal_min_layer": "met1",
+      "signal_max_layer": "met5",
+      "clock_min_layer": "met3",
+      "clock_max_layer": "met5",
+      "rc_layer": "met3",
+      "default_layer_adjustments": {
+        "met1": 0.2,
+        "met2": 0.15,
+        "met3": 0.15
+      },
+      "min_routing_layer": "met1",
+      "max_routing_layer": "met5"
+    },
+    "pdn_defaults": {
+      "rail_layer": "met1",
+      "rail_width": 0.17,
+      "ring_v_layer": "met4",
+      "ring_h_layer": "met5",
+      "ring_width": 2.0,
+      "ring_v_width": 2.0,
+      "ring_h_width": 2.0,
+      "ring_spacing": 1.0,
+      "ring_core_offset": 2.0,
+      "v_layer": "met4",
+      "v_width": 0.8,
+      "v_pitch": 28.0,
+      "v_offset": 14.0,
+      "v_spacing": 0.0,
+      "h_layer": "met5",
+      "h_width": 0.8,
+      "h_pitch": 28.0,
+      "h_offset": 14.0,
+      "h_spacing": 0.0,
+      "trunk_width": 1.6,
+      "macro_halo": 2.0,
+      "row_cut_halo": 5.0,
+      "domain_ring_width": 1.0,
+      "domain_ring_spacing": 1.0,
+      "domain_ring_offset": 1.0,
+      "domain_min_width": 28.0,
+      "macro_connect_layers": [
+        [
+          "met4",
+          "met5"
+        ]
+      ]
+    },
+    "cells": {
+      "tapcells": {
+        "default": "sky130_fd_sc_hd__tapvpwrvgnd_1",
+        "options": [
+          "sky130_fd_sc_hd__tapvpwrvgnd_1",
+          "sky130_fd_sc_hd__tap_1",
+          "sky130_fd_sc_hd__tap_2"
+        ]
+      },
+      "endcaps": {
+        "default": "sky130_fd_sc_hd__decap_4",
+        "options": [
+          "sky130_fd_sc_hd__decap_4",
+          "sky130_fd_sc_hd__fill_1"
+        ]
+      },
+      "fillers": [
+        "sky130_fd_sc_hd__fill_1",
+        "sky130_fd_sc_hd__fill_2",
+        "sky130_fd_sc_hd__fill_4",
+        "sky130_fd_sc_hd__fill_8"
+      ],
+      "decaps": [
+        "sky130_fd_sc_hd__decap_3",
+        "sky130_fd_sc_hd__decap_4",
+        "sky130_fd_sc_hd__decap_6",
+        "sky130_fd_sc_hd__decap_8",
+        "sky130_fd_sc_hd__decap_12"
+      ],
+      "clock_tree": {},
+      "ties": {}
+    },
+    "io_pads": {
+      "corner": "sky130_ef_io__corner_pad",
+      "gpio": "sky130_ef_io__gpiov2_pad_wrapped",
+      "vdd_core": "sky130_ef_io__vccd_lvc_clamped_pad",
+      "vss_core": "sky130_ef_io__vssd_lvc_clamped_pad",
+      "vdd_io": "sky130_ef_io__vddio_hvc_clamped_pad",
+      "vss_io": "sky130_ef_io__vssio_hvc_clamped_pad",
+      "fillers": [
+        "sky130_ef_io__com_bus_slice_20um",
+        "sky130_ef_io__com_bus_slice_10um",
+        "sky130_ef_io__com_bus_slice_5um",
+        "sky130_ef_io__com_bus_slice_1um"
+      ],
+      "io_site": "io_pad",
+      "corner_site": "io_corner",
+      "pad_width_um": 75.0,
+      "pad_height_um": 200.0,
+      "corner_width_um": 200.0,
+      "corner_height_um": 200.0,
+      "min_pitch_um": 82.0,
+      "site_offset_um": 216.0,
+      "io_prefix_patterns": [
+        "sky130_fd_io",
+        "sky130_ef_io"
+      ],
+      "core_pwr_pins": [
+        "P_CORE",
+        "VCCD",
+        "DRN_LVC1",
+        "DRN_LVC2",
+        "OGC_LVC",
+        "VCCHIB",
+        "VDDA"
+      ],
+      "core_gnd_pins": [
+        "VSSD",
+        "VSSIO_Q",
+        "VSSA",
+        "AMUXBUS_A"
+      ],
+      "io_pwr_pins": [
+        "VDDIO",
+        "VDDIO_Q"
+      ],
+      "io_gnd_pins": [
+        "VSSIO"
+      ],
+      "sig_in_pin": "IN",
+      "sig_out_pin": "OUT",
+      "vdd_master_glob": "*vccd*",
+      "vss_master_glob": "*vssd*"
+    },
+    "power_cells": {
+      "power_switch": {
+        "master": "POWER_SWITCH",
+        "site": "unithddbl",
+        "width_um": 4.6,
+        "height_um": 5.44,
+        "site_count": 10,
+        "control_pin": "SLEEP",
+        "ack_pin": "SLEEP_OUT",
+        "switchable_pwr_pin": "VPWR",
+        "aon_pwr_pin": "VDDG",
+        "gnd_pin": "VGND"
+      },
+      "level_shifters": {
+        "default": "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4",
+        "fallbacks": [
+          "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_1",
+          "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_2"
+        ]
+      },
+      "isolation_cells": {
+        "default": "sky130_fd_sc_hd__lpflow_inputiso0p_1",
+        "clamp_0": "sky130_fd_sc_hd__lpflow_inputiso0p_1",
+        "clamp_1": "sky130_fd_sc_hd__lpflow_inputiso1p_1"
+      }
+    },
+    "grid": {
+      "dbu_per_micron": 2000,
+      "manufacturing_grid_um": 0.005
+    },
+    "power_pins": {
+      "std_power_regex": "^VDD$",
+      "std_ground_regex": "^VSS$",
+      "well_power_regex": "^VDD$",
+      "well_ground_regex": "^VSS$",
+      "macro_pg_power_regex": "^VDD$",
+      "macro_pg_ground_regex": "^VSS$"
+    }
+  },
+  "verify": {
+    "required_files": [
+      "${PDK_ROOT}/lef/NangateOpenCellLibrary.tech.lef",
+      "${PDK_ROOT}/lef/NangateOpenCellLibrary.macro.lef"
+    ],
+    "expected_dbu": 1000,
+    "expected_site": "unithd",
+    "expected_layers": [
+      "metal1",
+      "metal2",
+      "metal3",
+      "metal4"
+    ]
+  }
+}

@@ -52,27 +52,36 @@ def setup_environment():
         except Exception as e:
             print(f"[SILIS] Notice: First-launch PDK initialization: {e}")
 
+    def _has_any_pdk(root_dir: str) -> bool:
+        if not root_dir or not os.path.isdir(root_dir):
+            return False
+        for fam in ("sky130A", "sky130B", "gf180mcuD", "asap7", "freepdk45"):
+            cand = os.path.join(root_dir, fam)
+            if os.path.isdir(cand) and any(os.scandir(cand)):
+                return True
+        return os.path.isfile(os.path.join(root_dir, "pdk_master.json"))
+
     # Preserve caller-supplied external PDK_ROOT so first-boot setup can hydrate ~/.silis/pdks from it
     ext_pdk = os.environ.get("PDK_ROOT", "")
-    if ext_pdk and os.path.isdir(os.path.join(ext_pdk, "sky130A", "libs.ref")):
+    if _has_any_pdk(ext_pdk):
         os.environ.setdefault("SILIS_EXTERNAL_PDK_ROOT", ext_pdk)
 
-    # Determine active PDK root with fallback hierarchy:
-    # 1. User local cache (~/.silis/pdks) only when actually populated (libs.ref present)
+    # Determine active PDK root with SSA-neutral fallback hierarchy:
+    # 1. User local cache (~/.silis/pdks) when populated
     # 2. Caller-provided external PDK_ROOT
     # 3. AppDir bundled assets ($APPDIR/assets/pdk)
-    # 4. Source repository third-party / assets pdks
+    # 4. Source repository assets/pdk or third-party/pdks
     appdir = os.environ.get("APPDIR", "")
-    if os.path.isdir(os.path.join(SILIS_PDK_DIR, "sky130A", "libs.ref")):
+    if _has_any_pdk(SILIS_PDK_DIR):
         os.environ["PDK_ROOT"] = SILIS_PDK_DIR
-    elif ext_pdk and os.path.isdir(os.path.join(ext_pdk, "sky130A", "libs.ref")):
+    elif _has_any_pdk(ext_pdk):
         os.environ["PDK_ROOT"] = ext_pdk
-    elif appdir and os.path.isdir(os.path.join(appdir, "assets", "pdk", "sky130A", "libs.ref")):
+    elif appdir and _has_any_pdk(os.path.join(appdir, "assets", "pdk")):
         os.environ["PDK_ROOT"] = os.path.join(appdir, "assets", "pdk")
-    elif os.path.isdir(os.path.join(repo_root, "third-party", "pdks", "sky130A", "libs.ref")):
-        os.environ["PDK_ROOT"] = os.path.join(repo_root, "third-party", "pdks")
-    elif os.path.isdir(os.path.join(repo_root, "assets", "pdk", "sky130A", "libs.ref")):
+    elif _has_any_pdk(os.path.join(repo_root, "assets", "pdk")):
         os.environ["PDK_ROOT"] = os.path.join(repo_root, "assets", "pdk")
+    elif _has_any_pdk(os.path.join(repo_root, "third-party", "pdks")):
+        os.environ["PDK_ROOT"] = os.path.join(repo_root, "third-party", "pdks")
     else:
         os.environ["PDK_ROOT"] = SILIS_PDK_DIR
 

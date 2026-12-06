@@ -1285,10 +1285,16 @@ class Floorplan:
                 if proj_root:
                     for mf in sorted(glob.glob(os.path.join(proj_root, "macros", "*.lef"))):
                         tcl_cmds.append(f'read_lef "{mf}"')
-                for m in getattr(self.project, "macros", []):
-                    mf = os.path.join(pdk_base, pdk_name, "libs.ref", "sram_macro_macros", "lef", f"{m}.lef")
+                for mf in (self.project.get_macro_lefs_and_libs()[0] if hasattr(self.project, "get_macro_lefs_and_libs") else []):
                     if os.path.isfile(mf):
                         tcl_cmds.append(f'read_lef "{mf}"')
+                for m in getattr(self.project, "macros", []):
+                    for mf in (
+                        os.path.expanduser(f"~/.silis/macrocache/{pdk_name}/openram/{m}/{m}.lef"),
+                        os.path.expanduser(f"~/.silis/macrocache/{pdk_name}/{m}/{m}.lef"),
+                    ):
+                        if os.path.isfile(mf):
+                            tcl_cmds.append(f'read_lef "{mf}"')
             pad_cfg = SSAForge.get_padring_config(pdk_name)
             if pad_cfg and (os.path.isfile(fd_io_lef) or os.path.isfile(ef_io_lef)):
                 tcl_cmds.append(f"make_fake_io_site -name {pad_cfg['site_name']} -width {float(pad_cfg['site_w']):g} -height {float(pad_cfg['site_h']):g}")

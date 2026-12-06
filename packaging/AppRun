@@ -12,14 +12,27 @@ fi
 export APPDIR
 export REPO_ROOT="$APPDIR"
 
-# 1. PDK Root resolution (prioritize bundled complete PDKs in AppDir, fallback to user ~/.silis/pdks)
+# 1. PDK Root resolution (SSA-neutral: prefer populated user ~/.silis/pdks, fallback to AppDir assets/pdk)
 if [ -z "${PDK_ROOT:-}" ]; then
-    if [ -d "$APPDIR/assets/pdk/sky130A" ]; then
-        export PDK_ROOT="$APPDIR/assets/pdk"
-    elif [ -d "$HOME/.silis/pdks/sky130A" ]; then
+    _SILIS_PDK_FOUND=""
+    for _p in sky130A sky130B gf180mcuD asap7 freepdk45; do
+        if [ -d "$HOME/.silis/pdks/$_p" ] && [ -n "$(ls -A "$HOME/.silis/pdks/$_p" 2>/dev/null)" ]; then
+            export PDK_ROOT="$HOME/.silis/pdks"
+            _SILIS_PDK_FOUND=1
+            break
+        fi
+    done
+    if [ -z "$_SILIS_PDK_FOUND" ]; then
+        for _p in sky130A sky130B gf180mcuD asap7 freepdk45; do
+            if [ -d "$APPDIR/assets/pdk/$_p" ] && [ -n "$(ls -A "$APPDIR/assets/pdk/$_p" 2>/dev/null)" ]; then
+                export PDK_ROOT="$APPDIR/assets/pdk"
+                _SILIS_PDK_FOUND=1
+                break
+            fi
+        done
+    fi
+    if [ -z "$_SILIS_PDK_FOUND" ]; then
         export PDK_ROOT="$HOME/.silis/pdks"
-    else
-        export PDK_ROOT="$APPDIR/assets/pdk"
     fi
 fi
 mkdir -p "$HOME/.silis/pdks" 2>/dev/null || true

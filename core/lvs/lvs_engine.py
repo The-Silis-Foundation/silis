@@ -25,6 +25,7 @@ import time
 import shutil
 import subprocess
 from datetime import datetime
+from typing import Dict, List
 
 ENV_DIR = os.path.dirname(os.path.abspath(__file__))
 SILIS_ROOT = os.path.dirname(ENV_DIR)
@@ -64,43 +65,106 @@ class LVSEngine:
                 pass
         return "top"
 
+    def _resolve_macro_assets(self) -> dict:
+        """Resolves hard-macro LEF, GDS, and SPICE/CDL files from project dirs and SSA macrocache."""
+        lefs: List[str] = []
+        gds_list: List[str] = []
+        spices: List[str] = []
+        masters: List[str] = []
+
+        proj_file = os.path.join(self.proj_dir, "silis.silisproj")
+        if os.path.isfile(proj_file):
+            try:
+                with open(proj_file, "r") as f:
+                    cfg = json.load(f)
+                masters = [str(m) for m in (cfg.get("macros") or []) if m]
+            except Exception:
+                masters = []
+
+        canon_pdk = str(SSAForge.resolve_pdk_key(self.pdk) or self.pdk or "sky130A")
+        pdk_short = canon_pdk.rstrip("ABCD")
+        search_dirs = [
+            self.source_dir,
+            os.path.join(self.proj_dir, "rtl"),
+            os.path.join(self.proj_dir, "macros"),
+        ]
+        for m in masters:
+            for cd in (
+                os.path.expanduser(f"~/.silis/macrocache/{canon_pdk}/openram/{m}"),
+                os.path.expanduser(f"~/.silis/macrocache/{canon_pdk}/{m}"),
+                os.path.expanduser(f"~/.silis/macrocache/{pdk_short}/openram/{m}"),
+                os.path.expanduser(f"~/.silis/macrocache/{pdk_short}/{m}"),
+            ):
+                if os.path.isdir(cd) and cd not in search_dirs:
+                    search_dirs.append(cd)
+
+        def _add_unique(dst: List[str], cand: str) -> None:
+            ap = os.path.abspath(cand)
+            if os.path.isfile(ap) and ap not in dst:
+                dst.append(ap)
+
+        # Include Project.get_macro_lefs_and_libs() when available
+        if os.path.isfile(proj_file):
+            try:
+                from core.sdk.project import Project
+                proj_obj = Project.open(self.proj_dir)
+                p_lefs, _ = proj_obj.get_macro_lefs_and_libs()
+                for lf in p_lefs:
+                    _add_unique(lefs, lf)
+            except Exception:
+                pass
+
+        for sd in search_dirs:
+            if not sd or not os.path.isdir(sd):
+                continue
+            for lf in sorted(glob.glob(os.path.join(sd, "**", "*.lef"), recursive=True)):
+                if not masters or any(m in os.path.basename(lf) for m in masters):
+                    _add_unique(lefs, lf)
+            for gf in sorted(glob.glob(os.path.join(sd, "**", "*.gds*"), recursive=True)):
+                if not masters or any(m in os.path.basename(gf) for m in masters):
+                    _add_unique(gds_list, gf)
+            for sp_ext in ("*.sp", "*.spice", "*.cdl"):
+                for sf in sorted(glob.glob(os.path.join(sd, "**", sp_ext), recursive=True)):
+                    if not masters or any(m in os.path.basename(sf) for m in masters):
+                        _add_unique(spices, sf)
+
+        return {"lefs": lefs, "gds": gds_list, "spices": spices, "masters": masters}
+
     def _resolve_pdk_paths(self) -> dict:
         ssa_paths = SSAForge.get_pdk_paths(self.pdk)
-        pdk_root = os.environ.get("PDK_ROOT", ssa_paths.get("pdk_root") or os.path.join(SILIS_ROOT, "third-party", "pdks"))
+        ssa_lefs = SSAForge.get_pdk_lef_paths(self.pdk) if hasattr(SSAForge, "get_pdk_lef_paths") else {}
+        pdk_root = os.environ.get("PDK_ROOT", ssa_paths.get("pdk_root") or os.path.expanduser("~/.silis/pdks"))
+        gds_files = list(ssa_paths.get("gds_files", []) or ssa_lefs.get("gds_files", []) or [])
+        macro_assets = self._resolve_macro_assets()
         paths = {
-            "tlef": ssa_paths.get("tech_lef") or None,
-            "lef": ssa_paths.get("std_cell_lef") or None,
-            "extra_lefs": list(ssa_paths.get("extra_lefs", [])),
-            "gds": ssa_paths.get("std_cell_gds") or None,
-            "gds_files": list(ssa_paths.get("gds_files", [])),
+            "tlef": ssa_paths.get("tech_lef") or ssa_lefs.get("tech_lef") or None,
+            "lef": ssa_paths.get("std_cell_lef") or ssa_lefs.get("std_cell_lef") or None,
+            "extra_lefs": list(ssa_paths.get("extra_lefs", []) or ssa_lefs.get("extra_lefs", []) or []),
+            "gds": ssa_paths.get("std_cell_gds") or (gds_files[0] if gds_files else None),
+            "gds_files": gds_files,
             "tech": ssa_paths.get("magic_tech") or None,
             "netgen_setup": ssa_paths.get("netgen_setup") or None,
+            "macro_lefs": macro_assets["lefs"],
+            "macro_gds": macro_assets["gds"],
+            "macro_spices": macro_assets["spices"],
+            "macro_masters": macro_assets["masters"],
         }
 
-        # Fallback filesystem globs only for fields not resolved by SSAForge
-        if not paths["netgen_setup"]:
+        # Fallback filesystem globs only for fields not resolved by SSAForge (no legacy libs.ref paths)
+        if not paths["netgen_setup"] and os.path.isdir(pdk_root):
             netgen_cands = glob.glob(os.path.join(pdk_root, "**", "*_setup.tcl"), recursive=True) or glob.glob(os.path.join(pdk_root, "**", "setup.tcl"), recursive=True)
             if netgen_cands:
                 paths["netgen_setup"] = netgen_cands[0]
 
-        if not paths["tech"]:
+        if not paths["tech"] and os.path.isdir(pdk_root):
             tech_cands = glob.glob(os.path.join(pdk_root, "**", "*.tech"), recursive=True)
             if tech_cands:
                 paths["tech"] = tech_cands[0]
 
-        if not paths["gds"]:
-            gds_cands = glob.glob(os.path.join(pdk_root, "**", "libs.ref", "*", "gds", "*.gds"), recursive=True)
-            if gds_cands:
-                paths["gds"] = gds_cands[0]
-
-        if not paths["tlef"]:
+        if not paths["tlef"] and os.path.isdir(pdk_root):
             tlef_cands = glob.glob(os.path.join(pdk_root, "**", "*__nom.tlef"), recursive=True)
             if tlef_cands:
                 paths["tlef"] = tlef_cands[0]
-        if not paths["lef"]:
-            lef_cands = glob.glob(os.path.join(pdk_root, "**", "libs.ref", "*", "lef", "*.lef"), recursive=True)
-            if lef_cands:
-                paths["lef"] = lef_cands[0]
 
         return paths
 
@@ -139,13 +203,21 @@ class LVSEngine:
         for x_lef in self.pdk_paths.get("extra_lefs", []):
             if x_lef and os.path.isfile(x_lef):
                 tcl_lines.append(f'lef read "{x_lef}"')
-        for m_lef in glob.glob(os.path.join(self.source_dir, "*.lef")):
-            tcl_lines.append(f'lef read "{m_lef}"')
+        seen_lefs = set(self.pdk_paths.get("extra_lefs", []))
+        for m_lef in list(self.pdk_paths.get("macro_lefs", [])) + glob.glob(os.path.join(self.source_dir, "*.lef")):
+            if m_lef and os.path.isfile(m_lef) and m_lef not in seen_lefs:
+                seen_lefs.add(m_lef)
+                tcl_lines.append(f'lef read "{m_lef}"')
 
-        if self.pdk_paths["gds"] and os.path.isfile(self.pdk_paths["gds"]):
-            tcl_lines.append(f'gds read "{self.pdk_paths["gds"]}"')
-        for m_gds in glob.glob(os.path.join(self.source_dir, "*.gds")):
-            tcl_lines.append(f'gds read "{m_gds}"')
+        seen_gds = set()
+        for p_gds in ([self.pdk_paths["gds"]] if self.pdk_paths.get("gds") else []) + list(self.pdk_paths.get("gds_files", [])):
+            if p_gds and os.path.isfile(p_gds) and p_gds not in seen_gds:
+                seen_gds.add(p_gds)
+                tcl_lines.append(f'gds read "{p_gds}"')
+        for m_gds in list(self.pdk_paths.get("macro_gds", [])) + glob.glob(os.path.join(self.source_dir, "*.gds")):
+            if m_gds and os.path.isfile(m_gds) and m_gds not in seen_gds:
+                seen_gds.add(m_gds)
+                tcl_lines.append(f'gds read "{m_gds}"')
 
         tcl_lines.extend([
             f'gds read "{gds_file}"',
@@ -254,8 +326,13 @@ class LVSEngine:
         spice_lines = [
             f"* Silis Schematic SPICE Netlist from Gate Netlist",
             f"* Design: {self.top_module}",
-            f".subckt {self.top_module} " + " ".join(ports)
         ]
+        macro_spices = [sp for sp in self.pdk_paths.get("macro_spices", []) if sp and os.path.isfile(sp)]
+        for sp in macro_spices:
+            spice_lines.append(f'.include "{sp}"')
+        macro_spice_names = {os.path.basename(sp).lower() for sp in macro_spices}
+        macro_stubs_needed: Dict[str, List[str]] = {}
+        spice_lines.append(f".subckt {self.top_module} " + " ".join(ports))
 
         # Filter cell prefixes cleanly from SSAForge + project macros
         pdk_prefix = str(SSAForge.resolve_pdk_key(self.pdk) or "sky130").split("_")[0] + "_"
@@ -284,14 +361,22 @@ class LVSEngine:
 
             # Parse pin connections (collapse multiline/spaced brace vectors e.g. {.DM({_NC1, _NC2})})
             conns = []
+            pin_names = []
             for pm in re.finditer(r'\.([A-Za-z0-9_]+)\s*\(\s*([^)]*)\s*\)', port_map_str):
+                pin_names.append(pm.group(1))
                 pin_net = re.sub(r'\s+', '', pm.group(2)).replace("\\", "").replace("/", "_")
                 conns.append(pin_net if pin_net else "NC")
+
+            if cell_type in self.pdk_paths.get("macro_masters", []) and not any(cell_type.lower() in sn for sn in macro_spice_names):
+                macro_stubs_needed.setdefault(cell_type, pin_names or ["VDD", "VSS"])
 
             conn_str = " ".join(conns) if conns else "VDD VSS"
             spice_lines.append(f"X{inst_name} {conn_str} {cell_type}")
 
         spice_lines.append(f".ends {self.top_module}\n")
+        for m_name, m_pins in macro_stubs_needed.items():
+            spice_lines.append(f".subckt {m_name} {' '.join(m_pins)}")
+            spice_lines.append(f".ends {m_name}\n")
 
         with open(out_spice, "w") as f:
             f.write("\n".join(spice_lines) + "\n")

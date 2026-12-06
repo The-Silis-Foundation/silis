@@ -135,10 +135,13 @@ for mf in sorted(glob.glob(os.path.join("{getattr(proj, 'root_dir', '')}", "macr
     try: odb.read_lef(db, mf)
     except Exception: pass
 proj_macros = {repr(getattr(proj, "macros", []))}
+_canon_pdk = {repr(SSAForge.resolve_pdk_key(getattr(proj, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK) or "sky130A")}
 for m in proj_macros:
-    m_lef1 = os.path.join(pdk_base, "sky130A", "libs.ref", "sram_macro_macros", "lef", f"{{m}}.lef")
-    m_lef2 = os.path.join(pdk_base, "sky130B", "libs.ref", "sram_macro_macros", "lef", f"{{m}}.lef")
-    for mf in [m_lef1, m_lef2]:
+    for mf in (
+        os.path.expanduser(f"~/.silis/macrocache/{{_canon_pdk}}/openram/{{m}}/{{m}}.lef"),
+        os.path.expanduser(f"~/.silis/macrocache/{{_canon_pdk}}/{{m}}/{{m}}.lef"),
+        os.path.expanduser(f"~/.silis/macrocache/{{_canon_pdk}}/{{m}}.lef"),
+    ):
         if os.path.isfile(mf):
             try: odb.read_lef(db, mf)
             except Exception: pass

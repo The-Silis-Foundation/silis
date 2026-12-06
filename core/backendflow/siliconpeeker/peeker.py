@@ -161,9 +161,9 @@ class DEFParser:
                 search_dirs.append(bundled_pdk)
 
             if getattr(self.ide, 'active_pdk', None):
-                lib_path = self.ide.active_pdk.get('lib', '')
-                if "libs.ref" in lib_path:
-                    search_dirs.append(lib_path.split("libs.ref")[0])
+                pdk_r = self.ide.active_pdk.get('root', '')
+                if pdk_r and os.path.isdir(pdk_r):
+                    search_dirs.append(pdk_r)
 
             env_pdk = os.environ.get("PDK_ROOT")
             if env_pdk and os.path.isdir(env_pdk):

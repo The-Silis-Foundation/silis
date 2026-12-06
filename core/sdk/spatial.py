@@ -626,10 +626,18 @@ class SpatialReasoningEngine:
                 if os.path.isdir(d):
                     lef_files.extend(glob.glob(os.path.join(d, "*.lef")))
 
-        pdk_base = os.environ.get("PDK_ROOT", os.path.expanduser("~/.silis/pdks"))
-        if os.path.isdir(pdk_base):
-            for pattern in ["sky130A/libs.ref/*/lef/*.lef", "sky130B/libs.ref/*/lef/*.lef"]:
-                lef_files.extend(glob.glob(os.path.join(pdk_base, pattern)))
+        try:
+            from core.pdkmanagers.pdk.manager import SSAForge
+            _pdk_n = getattr(self.project, "pdk", None) if self.project else None
+            _ssa_p = SSAForge.get_pdk_paths(_pdk_n or SSAForge.DEFAULT_PDK)
+            if _ssa_p.get("std_cell_lef"):
+                lef_files.append(_ssa_p["std_cell_lef"])
+            lef_files.extend(_ssa_p.get("extra_lefs") or [])
+        except Exception:
+            pass
+        _mc_root = os.path.expanduser("~/.silis/macrocache")
+        if os.path.isdir(_mc_root):
+            lef_files.extend(glob.glob(os.path.join(_mc_root, "**", "*.lef"), recursive=True))
 
         # Also check project pdk_paths if present
         if hasattr(self.project, "pdk_paths") and isinstance(self.project.pdk_paths, dict):

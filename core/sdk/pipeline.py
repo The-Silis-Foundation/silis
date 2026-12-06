@@ -705,11 +705,14 @@ class Pipeline:
         if pdk_dir and os.path.isdir(pdk_dir):
             search_dirs.append(pdk_dir)
 
-        home_dir = os.path.expanduser("~")
-        pdk_base = os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
-        if os.path.isdir(pdk_base):
-            search_dirs.append(os.path.join(pdk_base, "sky130A", "libs.ref", "sram_macro_macros", "lef"))
-            search_dirs.append(os.path.join(pdk_base, "sky130B", "libs.ref", "sram_macro_macros", "lef"))
+        _pdk_n = getattr(self.project, "pdk", None) or SSAForge.DEFAULT_PDK
+        _ssa_p = SSAForge.get_pdk_paths(_pdk_n)
+        for _xl in (_ssa_p.get("extra_lefs") or []):
+            if _xl and os.path.isdir(os.path.dirname(_xl)):
+                search_dirs.append(os.path.dirname(_xl))
+        _mc_dir = os.path.expanduser(f"~/.silis/macrocache/{_pdk_n}")
+        if os.path.isdir(_mc_dir):
+            search_dirs.append(_mc_dir)
 
         import glob
         for sdir in search_dirs:
@@ -4288,9 +4291,28 @@ write_def "{cts_def}"
             lines.append(
                 f'global_route -guide_file "{guide_path}" -congestion_iterations {congestion_iterations}{cong_flag} -verbose'
             )
+            safe_dpl_route = "\n".join(self._tcl_safe_detailed_placement("50 50"))
             lines.extend([
                 f'detailed_route -output_drc "{drc_path}"',
-                'catch { repair_antennas -iterations 3; detailed_placement }',
+                "catch { suppress_message DPL 36 }",
+                "set _ant_saved_grps {}",
+                "set _ant_blk [::ord::get_db_block]",
+                "foreach _r [$_ant_blk getRegions] {",
+                "    set _rn [$_r getName]",
+                "    foreach _g [$_r getGroups] {",
+                "        lappend _ant_saved_grps [list $_rn [$_g getName]]",
+                "        $_r removeGroup $_g",
+                "    }",
+                "}",
+                "catch { repair_antennas -iterations 1 }",
+                "foreach _pair $_ant_saved_grps {",
+                "    set _r [$_ant_blk findRegion [lindex $_pair 0]]",
+                "    set _g [$_ant_blk findGroup [lindex $_pair 1]]",
+                '    if {$_r ne "NULL" && $_g ne "NULL"} { catch { $_r addGroup $_g } }',
+                "}",
+                "catch { unsuppress_message DPL 36 }",
+                safe_dpl_route,
+                f'global_route -guide_file "{guide_path}" -congestion_iterations {congestion_iterations}{cong_flag}',
                 f'detailed_route -output_drc "{drc_path}"',
             ])
             lines.extend(self._build_global_connect_tcl(self._load_fps_power_spec()))

@@ -756,11 +756,8 @@ class BackendWidget(QWidget):
         pdk_name = "sky130A"
         pdk_base = None
         if self.active_pdk:
-            pdk_name = self.active_pdk.get("variant") or self.active_pdk.get("name") or self.active_pdk.get("family") or "sky130A"
+            pdk_name = self.active_pdk.get("variant") or self.active_pdk.get("name") or self.active_pdk.get("family") or SSAForge.DEFAULT_PDK
             pdk_base = self.active_pdk.get("root") or None
-            lib_path = self.active_pdk.get("lib", "")
-            if not pdk_base and "libs.ref" in lib_path:
-                pdk_base = lib_path.split("libs.ref")[0].rstrip(os.sep)
         return pdk_name, SSAForge.get_pdk_paths(pdk_name, pdk_base=pdk_base)
 
     def _get_io_lefs(self):
@@ -771,26 +768,6 @@ class BackendWidget(QWidget):
             if ("_io" in os.path.basename(lef).lower() or "io" in lef.lower().split(os.sep)) and os.path.isfile(lef):
                 if lef not in io_lefs:
                     io_lefs.append(lef)
-        if io_lefs:
-            return io_lefs
-
-        # Fallback search across standard PDK roots
-        priority_roots = []
-        lib_path = self.active_pdk.get('lib', '') if self.active_pdk else ''
-        if 'libs.ref' in lib_path:
-            priority_roots.append(lib_path.split('libs.ref')[0])
-        priority_roots.extend([
-            os.path.expanduser('~/.silis/pdks/sky130A'),
-            os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130A'),
-            os.path.expanduser('~/.silis/pdks/sky130B'),
-            os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130B'),
-        ])
-        for root in priority_roots:
-            import glob
-            return sorted(glob.glob(os.path.join(root, 'libs.ref', '*_io', 'lef', '*.lef')))
-            found = [p for p in (ef_lef, fd_lef) if os.path.isfile(p)]
-            if found:
-                return found
         return io_lefs
 
     def _get_io_gds(self):
@@ -812,25 +789,6 @@ class BackendWidget(QWidget):
         for g in ef_list + other_list:
             if os.path.isfile(g) and g not in io_gds:
                 io_gds.append(g)
-        if io_gds:
-            return io_gds
-
-        priority_roots = []
-        lib_path = self.active_pdk.get('lib', '') if self.active_pdk else ''
-        if 'libs.ref' in lib_path:
-            priority_roots.append(lib_path.split('libs.ref')[0])
-        priority_roots.extend([
-            os.path.expanduser('~/.silis/pdks/sky130A'),
-            os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130A'),
-            os.path.expanduser('~/.silis/pdks/sky130B'),
-            os.path.join(REPO_ROOT, 'third-party', 'pdks', 'sky130B'),
-        ])
-        for root in priority_roots:
-            ef_gds = os.path.join(root, 'libs.ref', 'pdk_io', 'gds', 'pdk_io.gds')
-            fd_gds = os.path.join(root, 'libs.ref', 'pdk_io', 'gds', 'pdk_io.gds')
-            found = [p for p in (ef_gds, fd_gds) if os.path.isfile(p)]
-            if found:
-                return found
         return io_gds
 
     def _get_macro_files(self, ext):
@@ -854,9 +812,9 @@ class BackendWidget(QWidget):
         if os.path.isdir(bundled_pdk):
             search_dirs.append(bundled_pdk)
 
-        lib_path = self.active_pdk.get('lib', '') if self.active_pdk else ''
-        if "libs.ref" in lib_path:
-            search_dirs.append(lib_path.split("libs.ref")[0])
+        _, _ssa_paths = self._get_active_pdk_ssa_paths()
+        if _ssa_paths.get("pdk_root") and os.path.isdir(_ssa_paths["pdk_root"]):
+            search_dirs.append(_ssa_paths["pdk_root"])
 
         env_pdk = os.environ.get("PDK_ROOT")
         if env_pdk and os.path.isdir(env_pdk):
@@ -880,14 +838,12 @@ class BackendWidget(QWidget):
                 if matched:
                     break
 
-        # Check for UPF power switch cell LEF in active PDK
+        # Check for UPF power switch cell LEF in active PDK via SSAForge
         if ext == "lef":
-            pdk_lef = self.active_pdk.get('lef', '') if self.active_pdk else ''
-            if pdk_lef and "libs.ref" in pdk_lef:
-                pdk_base = pdk_lef.split("libs.ref")[0]
-                sw_cand = os.path.join(pdk_base, "libs.ref", "sky130_power_switch", "lef", "power_switch.lef")
-                if os.path.isfile(sw_cand) and sw_cand not in files:
-                    files.append(sw_cand)
+            pdk_n, _ = self._get_active_pdk_ssa_paths()
+            sw_cand = SSAForge.get_pdk_lef_paths(pdk_n).get("power_switch_lef", "")
+            if sw_cand and os.path.isfile(sw_cand) and sw_cand not in files:
+                files.append(sw_cand)
 
         return files
 

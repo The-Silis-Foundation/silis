@@ -249,6 +249,56 @@ class TestMCPMultidomainSRAM(unittest.TestCase):
             te = elec["data"]["trace_electrons"]
             self.assertEqual(len(te.get("starved_domains") or []), 0, elec)
 
+    def test_03_compact_multidomain_cts_route_fill_and_lvs(self):
+        """Compact block-mode multi-domain design runs cts -> route -> fill and LVSEngine macro resolution cleanly."""
+        with tempfile.TemporaryDirectory(prefix="silis_3c_compact_") as td:
+            ctx = SilisMCPContext(ide=None)
+            self._ctxs.append(ctx)
+            self.assertTrue(self._call(ctx, "project", {"action": "create", "location": td, "name": "compact_3c", "pdk": "sky130A", "top_module": "cmp_top"})["ok"])
+            self.assertTrue(self._call(ctx, "rtl", {"action": "define_rtl", "filename": "lowp_alu.v", "top_module": "cmp_top", "content": (
+                "module lowp_alu(input clk, input rst_n, input [3:0] a, input [3:0] b, output reg [3:0] y);\n"
+                "  always @(posedge clk or negedge rst_n) begin\n"
+                "    if (!rst_n) y <= 4'h0;\n"
+                "    else y <= a ^ b;\n"
+                "  end\n"
+                "endmodule\n"
+            )})["ok"])
+            self.assertTrue(self._call(ctx, "rtl", {"action": "define_rtl", "filename": "cmp_top.v", "top_module": "cmp_top", "content": (
+                "module cmp_top(input clk, input rst_n, input [3:0] a, input [3:0] b, output [3:0] y);\n"
+                "  lowp_alu u_alu(.clk(clk), .rst_n(rst_n), .a(a), .b(b), .y(y));\n"
+                "endmodule\n"
+            )})["ok"])
+            self._call(ctx, "constraints", {"action": "define_sdc", "clocks": [{"name": "clk", "port": "clk", "period_ns": 20.0}]})
+            self._call(ctx, "constraints", {
+                "action": "write_upf",
+                "stage_into_flow": True,
+                "content": (
+                    "create_power_domain PD_TOP -include_scope\n"
+                    "create_supply_net VDD -domain PD_TOP\n"
+                    "set_domain_supply_net PD_TOP -primary_power_net VDD -primary_ground_net VSS -voltage 1.80\n"
+                    "create_power_domain PD_ALU -elements {u_alu}\n"
+                    "create_supply_net VDD_ALU -domain PD_ALU\n"
+                    "set_domain_supply_net PD_ALU -primary_power_net VDD_ALU -primary_ground_net VSS -voltage 1.20\n"
+                    "set_isolation iso_alu -domain PD_ALU -clamp_value 0 -applies_to outputs\n"
+                    "set_level_shifter ls_alu -domain PD_ALU -applies_to outputs -rule low_to_high -location parent\n"
+                ),
+            })
+            self._wait_job(ctx, self._call(ctx, "flow", {"action": "run", "steps": ["synth"], "wait_seconds": 120}), timeout_s=120.0)
+            ap = self._call(ctx, "fps", {"action": "auto_plan", "mode": "block", "apply": True})
+            self.assertTrue(ap["ok"], ap)
+
+            post_job = self._wait_job(
+                ctx,
+                self._call(ctx, "flow", {"action": "run", "steps": ["fps", "place", "cts", "route", "fill"], "wait_seconds": 240}),
+                timeout_s=240.0,
+            )
+            self.assertEqual(post_job["status"], "DONE", post_job)
+
+            from core.lvs.lvs_engine import LVSEngine
+            lvs_eng = LVSEngine(td, top_module="cmp_top", pdk="sky130A")
+            schem_sp = lvs_eng.convert_verilog_to_spice()
+            self.assertTrue(os.path.isfile(schem_sp), schem_sp)
+
 
 if __name__ == "__main__":
     unittest.main()

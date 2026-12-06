@@ -67,20 +67,18 @@ class MacroPickerWidget(QDialog):
         splitter.setSizes([300, 700])
 
     def scan_macros(self):
-        # 1. Scan PDK libs.ref
+        # 1. Scan active PDK extra_lefs via SSAForge
         if self.pdk_cfg:
-            lib_path = self.pdk_cfg.get('lib', '')
-            if "libs.ref" in lib_path:
-                try:
-                    volare_base = lib_path.split("libs.ref")[0]
-                    stdcell_name = lib_path.split("libs.ref/")[1].split("/")[0]
-                    search_path = os.path.join(volare_base, "libs.ref", "*", "lef", "*.lef")
-                    for lef in glob.glob(search_path):
-                        if stdcell_name not in lef:
-                            name = os.path.basename(lef).replace('.lef', '')
-                            self.macros[name] = lef
-                except Exception:
-                    pass
+            try:
+                from pdkmanagers.pdk.manager import SSAForge
+                pdk_n = self.pdk_cfg.get("variant") or self.pdk_cfg.get("name") or SSAForge.DEFAULT_PDK
+                std_lef = os.path.abspath(self.pdk_cfg.get("lef", "") or "")
+                for lef in SSAForge.get_pdk_paths(pdk_n, pdk_base=self.pdk_cfg.get("root")).get("extra_lefs", []):
+                    if os.path.isfile(lef) and os.path.abspath(lef) != std_lef:
+                        name = os.path.basename(lef).replace(".lef", "")
+                        self.macros[name] = lef
+            except Exception:
+                pass
 
         # 2. Scan Central Silis Macro Cache (~/.silis/macrocache/<pdk>/)
         try:
@@ -235,7 +233,7 @@ class MacroPickerWidget(QDialog):
         verilog_model_content = None
         lef_path = self.macros.get(name, "")
         if lef_path:
-            # Check ../verilog/<name>.v relative to libs.ref/<macro>/lef/
+            # Check ../verilog/<name>.v relative to macro lef/
             cands = [
                 os.path.join(os.path.dirname(os.path.dirname(lef_path)), "verilog", f"{name}.v"),
                 os.path.join(os.path.dirname(lef_path), f"{name}.v"),

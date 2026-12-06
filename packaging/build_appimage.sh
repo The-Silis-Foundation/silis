@@ -61,27 +61,25 @@ if [ -d "${REPO_DIR}/examples" ]; then
     cp -a "${REPO_DIR}/examples" "${APPDIR}/examples"
 fi
 
-# 5. Stage 100% Complete PDK & SSA Assets (Zero Truncation Law)
-echo "=== Staging 100% COMPLETE PDKs into AppDir (SkyWater 130A, 130B, GF180MCU) ==="
+# 5. Stage SSA PDK & Manifest Assets
+echo "=== Staging SSA PDK Assets & Manifests into AppDir ==="
 mkdir -p "${APPDIR}/assets/pdk"
-mkdir -p "${APPDIR}/assets/ssa"
+mkdir -p "${APPDIR}/assets/ssa/pdks"
 
-for VARIANT in sky130A sky130B gf180mcu; do
+for VARIANT in sky130A sky130B gf180mcuD asap7 freepdk45; do
     SRC_PDK=""
     if [ -d "${REPO_DIR}/assets/pdk/${VARIANT}" ]; then
         SRC_PDK="${REPO_DIR}/assets/pdk/${VARIANT}"
     elif [ -d "${HOME}/.silis/pdks/${VARIANT}" ]; then
         SRC_PDK="${HOME}/.silis/pdks/${VARIANT}"
-    elif [ -d "/home/econsystems/.silis_backup_audit/pdks/${VARIANT}" ]; then
-        SRC_PDK="/home/econsystems/.silis_backup_audit/pdks/${VARIANT}"
     fi
 
     if [ -n "${SRC_PDK}" ] && [ -d "${SRC_PDK}" ]; then
-        echo "=== Staging 100% complete ${VARIANT} from ${SRC_PDK} ==="
+        echo "=== Staging ${VARIANT} from ${SRC_PDK} ==="
         mkdir -p "${APPDIR}/assets/pdk/${VARIANT}"
         rsync -a --delete "${SRC_PDK}/" "${APPDIR}/assets/pdk/${VARIANT}/"
     else
-        echo "WARNING: Could not find source PDK for ${VARIANT}!"
+        echo "NOTE: Optional offline PDK tree for ${VARIANT} not staged (fetchable via SSA setup agent)."
     fi
 done
 
@@ -112,25 +110,12 @@ elif [ -f "${REPO_DIR}/assets/ssa/pdk_aliases.json" ]; then
     cp -a "${REPO_DIR}/assets/ssa/pdk_aliases.json" "${APPDIR}/assets/pdk/pdk_aliases.json"
 fi
 
-if [ -d "${REPO_DIR}/third-party/pdks/volare" ] && [ ! -d "${APPDIR}/assets/pdk/volare" ]; then
-    cp -a "${REPO_DIR}/third-party/pdks/volare" "${APPDIR}/assets/pdk/volare"
-elif [ -d "${HOME}/.silis/pdks/volare" ] && [ ! -d "${APPDIR}/assets/pdk/volare" ]; then
-    cp -a "${HOME}/.silis/pdks/volare" "${APPDIR}/assets/pdk/volare"
-fi
-
-# 6. Copy third-party tools & extensions BEFORE creating third-party/pdks symlinks
+# 6. Copy third-party tools & extensions
 if [ -d "${REPO_DIR}/third-party" ]; then
     echo "=== Copying third-party tool binaries and plugins ==="
     mkdir -p "${APPDIR}/third-party"
-    rsync -a --delete --exclude='.git' --exclude='pdks/sky130A' --exclude='pdks/sky130B' --exclude='pdks/gf180mcu' "${REPO_DIR}/third-party/" "${APPDIR}/third-party/"
+    rsync -a --delete --exclude='.git' --exclude='pdks/sky130A' --exclude='pdks/sky130B' --exclude='pdks/gf180mcu' --exclude='pdks/gf180mcuD' --exclude='pdks/asap7' --exclude='pdks/freepdk45' "${REPO_DIR}/third-party/" "${APPDIR}/third-party/"
 fi
-
-# Ensure cross-compatibility symlinks between assets/pdk and third-party/pdks
-mkdir -p "${APPDIR}/assets/pdk/third-party"
-(cd "${APPDIR}/assets/pdk/third-party" && ln -sfn .. pdks)
-mkdir -p "${APPDIR}/third-party/pdks"
-(cd "${APPDIR}/third-party/pdks" && ln -sfn ../../assets/pdk/sky130A sky130A && ln -sfn ../../assets/pdk/sky130B sky130B && ln -sfn ../../assets/pdk/gf180mcu gf180mcu)
-(cd "${APPDIR}/third-party/pdks" && ln -sfn ../../assets/pdk/pdk_master.json pdk_master.json && ln -sfn ../../assets/pdk/pdk_aliases.json pdk_aliases.json)
 
 # Bundle Tcl 8.6 runtime scripts so sta/yosys/magic run on minimal Linux systems lacking tcl8.6 apt package
 if [ -d "/usr/share/tcltk/tcl8.6" ]; then
