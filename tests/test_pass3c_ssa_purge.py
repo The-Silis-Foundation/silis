@@ -269,6 +269,97 @@ class TestPass3CSSAPurge(unittest.TestCase):
         self.assertNotIn('self._route_gui(1, "clock_tree")', reg_src)
         self.assertNotIn('self.route_agent_context(1, "clock_tree")', ide_src)
 
+    def test_09_opendb_bridge_lef_dedup_cache_and_error_extract(self):
+        import io
+        import json
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+        from unittest import mock
+        from silis.core.sdk.opendb_bridge import OpenDBBridge
+
+        with tempfile.TemporaryDirectory() as td:
+            rtl_dir = os.path.join(td, "rtl")
+            res_dir = os.path.join(td, "results")
+            os.makedirs(rtl_dir, exist_ok=True)
+            os.makedirs(res_dir, exist_ok=True)
+            def_p = os.path.join(res_dir, "top_routed.def")
+            rtl_lef = os.path.join(rtl_dir, "sram_1k.lef")
+            tlef = os.path.join(td, "tech.tlef")
+            sc_lef = os.path.join(td, "std.lef")
+            open(def_p, "w").write("DESIGN top ;\nEND DESIGN\n")
+            open(rtl_lef, "w").write("MACRO sram_1k\nEND sram_1k\n")
+            open(tlef, "w").write("LAYER met1\nEND met1\n")
+            open(sc_lef, "w").write("MACRO buf_1\nEND buf_1\n")
+
+            proj = SimpleNamespace(
+                root_dir=td,
+                results_dir=res_dir,
+                pdk="sky130A",
+                pdk_paths={"tlef": tlef, "lef": sc_lef},
+                macros=[],
+                get_def=lambda: def_p,
+                get_macro_lefs_and_libs=lambda: ([rtl_lef, sc_lef], []),
+            )
+            tlef_out, sc_out, others = OpenDBBridge._collect_lefs(proj)
+            self.assertEqual(os.path.realpath(tlef_out), os.path.realpath(tlef))
+            self.assertEqual(os.path.realpath(sc_out), os.path.realpath(sc_lef))
+            self.assertIn(os.path.realpath(rtl_lef), [os.path.realpath(x) for x in others])
+            self.assertNotIn(os.path.realpath(sc_lef), [os.path.realpath(x) for x in others])
+
+            OpenDBBridge._INSPECT_CACHE.clear()
+            OpenDBBridge._FAIL_CACHE.clear()
+            spawn_count = {"n": 0}
+            payload = {"die_area": [0, 0, 100, 100], "core_area": [10, 10, 90, 90], "utilization": 0.5, "instances": [{"name": "u1"}], "pins": [], "nets_count": 4}
+
+            def _fake_run(cmd, **_kw):
+                spawn_count["n"] += 1
+                m = mock.MagicMock()
+                m.returncode = 0
+                m.stderr = ""
+                m.stdout = f"___SILIS_OPENDB_JSON_START___\n{json.dumps(payload)}\n___SILIS_OPENDB_JSON_END___\n"
+                return m
+
+            with mock.patch("silis.core.sdk.opendb_bridge.subprocess.run", side_effect=_fake_run):
+                r1 = OpenDBBridge(proj).inspect()
+                r2 = OpenDBBridge(proj).inspect()
+            self.assertEqual(spawn_count["n"], 1)
+            self.assertEqual(r1, payload)
+            self.assertEqual(r2, payload)
+
+            # Error extraction surfaces [ERROR ODB-...] instead of 23# main stacktrace frames
+            err_msg = OpenDBBridge._format_openroad_error(
+                "[INFO ODB-0227] LEF file\n[ERROR ODB-0292] LEF data from  is discarded due to errors",
+                "Signal 6 received\n23# main in /usr/bin/openroad\n24# __libc_start_main in /lib/libc.so.6",
+            )
+            self.assertIn("[ERROR ODB-0292]", err_msg)
+            self.assertNotIn("23# main", err_msg)
+
+            # Failed inspect() is also short-lived cached to prevent 3x back-to-back crashes
+            def_p2 = os.path.join(res_dir, "broken.def")
+            open(def_p2, "w").write("DESIGN broken ;\nEND DESIGN\n")
+            proj2 = SimpleNamespace(
+                root_dir=td, results_dir=res_dir, pdk="sky130A",
+                pdk_paths={"tlef": tlef, "lef": sc_lef}, macros=[],
+                get_def=lambda: def_p2, get_macro_lefs_and_libs=lambda: ([], []),
+            )
+            fail_spawns = {"n": 0}
+
+            def _fake_fail(cmd, **_kw):
+                fail_spawns["n"] += 1
+                m = mock.MagicMock()
+                m.returncode = -6
+                m.stdout = "[ERROR ODB-0292] bad def"
+                m.stderr = "23# main in openroad"
+                return m
+
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf), mock.patch("silis.core.sdk.opendb_bridge.subprocess.run", side_effect=_fake_fail):
+                OpenDBBridge(proj2).inspect()
+                OpenDBBridge(proj2).inspect()
+                OpenDBBridge(proj2).inspect()
+            self.assertEqual(fail_spawns["n"], 1)
+            self.assertIn("[ERROR ODB-0292]", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

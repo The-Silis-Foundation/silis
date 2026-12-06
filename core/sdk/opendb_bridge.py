@@ -5,17 +5,24 @@ Wraps the embedded OpenROAD python/OpenDB environment to query die boundaries,
 cells, macros, placed instances, routing layers, pins, and exact utilization.
 """
 
-import os, shutil, json
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
 from core.pdkmanagers.pdk.manager import SSAForge
+
 
 def resolve_openroad_bin() -> str:
     """Returns bundled third-party/bin/openroad if present, else PATH openroad."""
     bundled = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "third-party", "bin", "openroad")
     return bundled if os.path.isfile(bundled) else (shutil.which("openroad") or "openroad")
-import sys
-import json
-import subprocess
-from typing import Dict, List, Optional, Tuple, Any
 
 
 class OpenDBInstance:
@@ -50,9 +57,122 @@ class OpenDBBridge:
     Programmatic OpenROAD OpenDB Inspector.
     Dispatches python queries into OpenROAD's native runtime or parses .def via odb library.
     """
+    _INSPECT_CACHE: Dict[Tuple[str, Optional[int], str], Dict[str, Any]] = {}
+    _FAIL_CACHE: Dict[Tuple[str, Optional[int], str], Tuple[float, Dict[str, Any]]] = {}
+
     def __init__(self, pipeline_or_project):
         self.pipe = pipeline_or_project
         self._cached_data = None
+        self._cached_key = None
+
+    @staticmethod
+    def _empty_result() -> Dict[str, Any]:
+        return {
+            "die_area": [0.0, 0.0, 0.0, 0.0],
+            "core_area": [0.0, 0.0, 0.0, 0.0],
+            "utilization": 0.0,
+            "instances": [],
+            "pins": [],
+            "nets_count": 0,
+        }
+
+    @staticmethod
+    def _format_openroad_error(stdout: str, stderr: str) -> str:
+        """Extracts the primary [ERROR ...], what():, or exception line instead of libc stacktrace frames."""
+        combined = f"{stdout or ''}\n{stderr or ''}"
+        lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+        for ln in lines:
+            if "[ERROR " in ln or ln.startswith("ERROR:") or ln.startswith("ERR:"):
+                return ln[:300]
+        for ln in lines:
+            if "what():" in ln or "terminate called" in ln or "Error:" in ln or "Exception:" in ln:
+                return ln[:300]
+        non_bt = [
+            ln for ln in lines
+            if not re.match(r"^\d+#\s+", ln)
+            and not ln.startswith("Stack trace:")
+            and not ln.startswith("Signal ")
+            and "/lib/" not in ln
+            and "/ordlibs/" not in ln
+        ]
+        return (non_bt[-1] if non_bt else (lines[-1] if lines else "unknown error"))[:300]
+
+    @staticmethod
+    def _collect_lefs(proj: Any) -> Tuple[str, str, List[str]]:
+        """Collects and deduplicates (tech_lef, std_cell_lef, other_lefs) cleanly."""
+        pdk_name = getattr(proj, "pdk", None) or SSAForge.DEFAULT_PDK
+        pdk_base = os.environ.get("PDK_ROOT", os.path.join(os.path.expanduser("~"), ".silis", "pdks"))
+        pdk_paths = SSAForge.get_pdk_lef_paths(pdk_name, pdk_root=pdk_base) or {}
+        proj_pdk = getattr(proj, "pdk_paths", {}) or {}
+
+        tlef = (
+            proj_pdk.get("tlef")
+            or proj_pdk.get("tech_lef")
+            or pdk_paths.get("tech_lef")
+            or pdk_paths.get("tlef")
+            or ""
+        )
+        sc_lef = (
+            proj_pdk.get("lef")
+            or proj_pdk.get("std_cell_lef")
+            or pdk_paths.get("std_cell_lef")
+            or pdk_paths.get("stdcell_lef")
+            or pdk_paths.get("lef")
+            or ""
+        )
+
+        candidates: List[str] = []
+        for k in ("extra_lefs",):
+            candidates.extend(pdk_paths.get(k) or [])
+        for k in ("power_switch_lef", "io_lef", "hvl_lef"):
+            if pdk_paths.get(k):
+                candidates.append(pdk_paths[k])
+
+        if hasattr(proj, "get_macro_lefs_and_libs"):
+            try:
+                m_lefs, _ = proj.get_macro_lefs_and_libs()
+                candidates.extend(m_lefs or [])
+            except Exception:
+                pass
+
+        root_dir = getattr(proj, "root_dir", "") or ""
+        if root_dir:
+            for sdir in (
+                os.path.join(root_dir, "rtl"),
+                os.path.join(root_dir, "macros"),
+                os.path.join(root_dir, "source"),
+                os.path.join(root_dir, "constr"),
+                root_dir,
+            ):
+                if os.path.isdir(sdir):
+                    candidates.extend(sorted(glob.glob(os.path.join(sdir, "*.lef"))))
+
+        canon_pdk = SSAForge.resolve_pdk_key(pdk_name) or "sky130A"
+        for m in (getattr(proj, "macros", None) or []):
+            for mf in (
+                os.path.expanduser(f"~/.silis/macrocache/{canon_pdk}/openram/{m}/{m}.lef"),
+                os.path.expanduser(f"~/.silis/macrocache/{canon_pdk}/{m}/{m}.lef"),
+                os.path.expanduser(f"~/.silis/macrocache/{canon_pdk}/{m}.lef"),
+            ):
+                candidates.append(mf)
+
+        seen = set()
+        tlef_out = tlef if (tlef and os.path.isfile(tlef)) else ""
+        if tlef_out:
+            seen.add(os.path.realpath(tlef_out))
+        sc_out = sc_lef if (sc_lef and os.path.isfile(sc_lef)) else ""
+        if sc_out:
+            seen.add(os.path.realpath(sc_out))
+
+        other_out: List[str] = []
+        for c in candidates:
+            if not c or not os.path.isfile(c):
+                continue
+            rp = os.path.realpath(c)
+            if rp not in seen:
+                seen.add(rp)
+                other_out.append(c)
+        return tlef_out, sc_out, other_out
 
     def _resolve_paths(self):
         proj = getattr(self.pipe, "project", self.pipe)
@@ -69,19 +189,31 @@ class OpenDBBridge:
 
     def inspect(self, force_refresh: bool = False) -> Dict[str, Any]:
         """Runs OpenROAD python script to query all design properties into clean JSON."""
-        if self._cached_data and not force_refresh:
-            return self._cached_data
-
         proj, def_path = self._resolve_paths()
         if not def_path or not os.path.isfile(def_path):
-            return {
-                "die_area": [0.0, 0.0, 0.0, 0.0],
-                "core_area": [0.0, 0.0, 0.0, 0.0],
-                "utilization": 0.0,
-                "instances": [],
-                "pins": [],
-                "nets_count": 0,
-            }
+            return self._empty_result()
+
+        tlef, sc_lef, other_lefs = self._collect_lefs(proj)
+        try:
+            mtime_ns = os.stat(def_path).st_mtime_ns
+        except OSError:
+            mtime_ns = None
+        lef_sig = hashlib.sha256("\n".join([tlef, sc_lef, *other_lefs]).encode("utf-8")).hexdigest()[:16]
+        cache_key = (os.path.realpath(def_path), mtime_ns, lef_sig)
+
+        if not force_refresh:
+            if self._cached_data is not None and self._cached_key == cache_key:
+                return self._cached_data
+            if cache_key in self._INSPECT_CACHE:
+                self._cached_data = self._INSPECT_CACHE[cache_key]
+                self._cached_key = cache_key
+                return self._cached_data
+            fail_entry = self._FAIL_CACHE.get(cache_key)
+            if fail_entry and (time.time() - fail_entry[0]) < 15.0:
+                return fail_entry[1]
+
+        pdk_name = getattr(proj, "pdk", None)
+        all_lefs = [p for p in [tlef, sc_lef, *other_lefs] if p and os.path.isfile(p)]
 
         # Query OpenROAD via self-contained python script
         py_script = f"""
@@ -90,70 +222,43 @@ import openroad as ord
 import odb
 
 db = ord.get_db()
-
-# Read LEFs
-tlef = "{getattr(proj, 'pdk_paths', {}).get('tlef', '')}"
-home_dir = os.path.expanduser("~")
-pdk_base = os.environ.get("PDK_ROOT", os.path.join(home_dir, ".silis", "pdks"))
-if not tlef:
-    from pdkmanagers.pdk.manager import SSAForge
-    _pdk_paths = SSAForge.get_pdk_lef_paths({repr(getattr(proj, "pdk", None))}, pdk_root=pdk_base)
-    tlef = _pdk_paths.get("tlef") or _pdk_paths.get("tech_lef", "")
-    sc_lef = _pdk_paths.get("lef") or _pdk_paths.get("stdcell_lef", "")
-else:
-    from pdkmanagers.pdk.manager import SSAForge
-    _pdk_paths = SSAForge.get_pdk_lef_paths({repr(getattr(proj, "pdk", None))}, pdk_root=pdk_base)
-    sc_lef = _pdk_paths.get("lef") or _pdk_paths.get("stdcell_lef", "")
+tlef = {json.dumps(tlef)}
+sc_lef = {json.dumps(sc_lef)}
+other_lefs = {json.dumps(other_lefs)}
 
 try:
-    odb.read_lef(db, tlef)
-    lib = odb.read_lef(db, sc_lef)
-    # create default fake IO sites from SSAForge so custom pad rows don't abort reader
-    try:
-        from pdkmanagers.pdk.manager import SSAForge as _SsaF
-        _pad_cfg = _SsaF.get_padring_config({repr(getattr(proj, "pdk", None))})
-        _dbu_f = int(_SsaF.get_grid_config({repr(getattr(proj, "pdk", None))})["dbu_per_micron"])
-        if _pad_cfg:
-            s1 = odb.dbSite_create(lib, _pad_cfg["site_name"])
-            s1.setWidth(int(round(float(_pad_cfg["site_w"]) * _dbu_f))); s1.setHeight(int(round(float(_pad_cfg["site_h"]) * _dbu_f)))
-            s2 = odb.dbSite_create(lib, _pad_cfg["corner_site_name"])
-            s2.setWidth(int(round(float(_pad_cfg["corner_w"]) * _dbu_f))); s2.setHeight(int(round(float(_pad_cfg["corner_h"]) * _dbu_f)))
-    except Exception:
-        pass
+    if tlef and os.path.isfile(tlef):
+        odb.read_lef(db, tlef)
+    lib = odb.read_lef(db, sc_lef) if (sc_lef and os.path.isfile(sc_lef)) else None
+    if lib is not None:
+        try:
+            from pdkmanagers.pdk.manager import SSAForge as _SsaF
+            _pad_cfg = _SsaF.get_padring_config({repr(pdk_name)})
+            _dbu_f = int(_SsaF.get_grid_config({repr(pdk_name)})["dbu_per_micron"])
+            if _pad_cfg:
+                s1 = odb.dbSite_create(lib, _pad_cfg["site_name"])
+                s1.setWidth(int(round(float(_pad_cfg["site_w"]) * _dbu_f))); s1.setHeight(int(round(float(_pad_cfg["site_h"]) * _dbu_f)))
+                s2 = odb.dbSite_create(lib, _pad_cfg["corner_site_name"])
+                s2.setWidth(int(round(float(_pad_cfg["corner_w"]) * _dbu_f))); s2.setHeight(int(round(float(_pad_cfg["corner_h"]) * _dbu_f)))
+        except Exception:
+            pass
 except Exception as e:
-    pass
+    print(f"ERR: LEF load failed: {{e}}", file=sys.stderr)
+    sys.exit(1)
 
-# Additional LEFs in rtl/, constr/, or legacy source/
-import glob, os
-for sdir in ["{proj.root_dir}/rtl", "{proj.root_dir}/constr", "{proj.root_dir}/source", "{proj.root_dir}"]:
-    for f in glob.glob(f"{{sdir}}/*.lef"):
-        try: odb.read_lef(db, f)
-        except: pass
+for lf in other_lefs:
+    if lf and os.path.isfile(lf):
+        try:
+            odb.read_lef(db, lf)
+        except Exception:
+            pass
 
-# Project macro LEFs
-for mf in sorted(glob.glob(os.path.join("{getattr(proj, 'root_dir', '')}", "macros", "*.lef"))):
-    try: odb.read_lef(db, mf)
-    except Exception: pass
-proj_macros = {repr(getattr(proj, "macros", []))}
-_canon_pdk = {repr(SSAForge.resolve_pdk_key(getattr(proj, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK) or "sky130A")}
-for m in proj_macros:
-    for mf in (
-        os.path.expanduser(f"~/.silis/macrocache/{{_canon_pdk}}/openram/{{m}}/{{m}}.lef"),
-        os.path.expanduser(f"~/.silis/macrocache/{{_canon_pdk}}/{{m}}/{{m}}.lef"),
-        os.path.expanduser(f"~/.silis/macrocache/{{_canon_pdk}}/{{m}}.lef"),
-    ):
-        if os.path.isfile(mf):
-            try: odb.read_lef(db, mf)
-            except Exception: pass
-
-extra_lefs = {json.dumps(SSAForge.get_pdk_paths(getattr(proj, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK).get("extra_lefs") or [])}
-for f in extra_lefs:
-    if os.path.isfile(f):
-        try: odb.read_lef(db, f)
-        except: pass
-
-tech = db.getTech()
-chip = odb.read_def(tech, "{def_path}")
+try:
+    tech = db.getTech()
+    chip = odb.read_def(tech, {json.dumps(def_path)})
+except Exception as e:
+    print(f"ERR: DEF load failed: {{e}}", file=sys.stderr)
+    sys.exit(1)
 if not chip:
     sys.exit(0)
 block = chip.getBlock()
@@ -245,21 +350,23 @@ print("___SILIS_OPENDB_JSON_END___")
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
             if "___SILIS_OPENDB_JSON_START___" in p.stdout:
                 j_str = p.stdout.split("___SILIS_OPENDB_JSON_START___")[1].split("___SILIS_OPENDB_JSON_END___")[0].strip()
-                self._cached_data = json.loads(j_str)
-                return self._cached_data
+                parsed = json.loads(j_str)
+                self._cached_data = parsed
+                self._cached_key = cache_key
+                if len(self._INSPECT_CACHE) >= 32:
+                    self._INSPECT_CACHE.pop(next(iter(self._INSPECT_CACHE)))
+                self._INSPECT_CACHE[cache_key] = parsed
+                self._FAIL_CACHE.pop(cache_key, None)
+                return parsed
             if p.returncode != 0 or p.stderr:
-                sys.stderr.write(f"[OpenDBBridge WARN] inspect({def_path}) rc={p.returncode}: {(p.stderr or '').strip()[-300:]}\n")
+                err_line = self._format_openroad_error(p.stdout, p.stderr)
+                sys.stderr.write(f"[OpenDBBridge WARN] inspect({def_path}) rc={p.returncode}: {err_line}\n")
         except Exception as e:
             sys.stderr.write(f"[OpenDBBridge WARN] inspect({def_path}) exception: {e}\n")
 
-        return {
-            "die_area": [0.0, 0.0, 0.0, 0.0],
-            "core_area": [0.0, 0.0, 0.0, 0.0],
-            "utilization": 0.0,
-            "instances": [],
-            "pins": [],
-            "nets_count": 0,
-        }
+        empty = self._empty_result()
+        self._FAIL_CACHE[cache_key] = (time.time(), empty)
+        return empty
 
     @property
     def die_area(self) -> Tuple[float, float, float, float]:
