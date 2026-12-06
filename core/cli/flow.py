@@ -663,15 +663,21 @@ if {[info commands gds] eq ""} {
                 corner_names = list(target_corners.keys())
                 lib_cmd = "catch { suppress_message STA 1140 }\n"
                 lib_cmd += f"define_corners {' '.join(corner_names)}\n"
+                seen_corner_libs = set()
                 for c_name, lib_path in target_corners.items():
-                    lib_cmd += f'read_liberty -corner {c_name} "{lib_path}"\n'
-                for lib in m_libs:
+                    key = (c_name, lib_path)
+                    if key not in seen_corner_libs:
+                        seen_corner_libs.add(key)
+                        lib_cmd += f'read_liberty -corner {c_name} "{lib_path}"\n'
+                for lib in dict.fromkeys(m_libs):
                     for c_name in corner_names:
-                        lib_cmd += f'read_liberty -corner {c_name} "{lib}"\n'
+                        key = (c_name, lib)
+                        if key not in seen_corner_libs:
+                            seen_corner_libs.add(key)
+                            lib_cmd += f'read_liberty -corner {c_name} "{lib}"\n'
             else:
-                lib_cmd = f'read_liberty "{self.ide.active_pdk["lib"]}"\n'
-                for lib in m_libs:
-                    lib_cmd += f'read_liberty "{lib}"\n'
+                all_libs = list(dict.fromkeys([self.ide.active_pdk["lib"], *m_libs]))
+                lib_cmd = "".join(f'read_liberty "{lib}"\n' for lib in all_libs if lib)
 
             cfg_upf = self.config.get("upf_file") or self.config.get("power_intent")
             upf_file = (cfg_upf if os.path.isabs(cfg_upf) else os.path.join(root, cfg_upf)) if cfg_upf else ""
@@ -772,18 +778,24 @@ read_sdc "{sdc_path}"
             corner_names = list(target_corners.keys())
             lib_cmd = "catch { suppress_message STA 1140 }\n"
             lib_cmd += f"define_corners {' '.join(corner_names)}\n"
+            seen_corner_libs = set()
             for c_name, lib_path in target_corners.items():
                 for lp in _resolve_corner_libs(c_name, lib_path):
-                    lib_cmd += f'read_liberty -corner {c_name} "{lp}"\n'
-            for lib in m_libs:
+                    key = (c_name, lp)
+                    if key not in seen_corner_libs:
+                        seen_corner_libs.add(key)
+                        lib_cmd += f'read_liberty -corner {c_name} "{lp}"\n'
+            for lib in dict.fromkeys(m_libs):
                 for c_name in corner_names:
-                    lib_cmd += f'read_liberty -corner {c_name} "{lib}"\n'
+                    key = (c_name, lib)
+                    if key not in seen_corner_libs:
+                        seen_corner_libs.add(key)
+                        lib_cmd += f'read_liberty -corner {c_name} "{lib}"\n'
         else:
             c_key = next(iter(target_corners.keys()), _def_c) if target_corners else _def_c
             c_fb = next(iter(target_corners.values()), self.ide.active_pdk['lib']) if target_corners else self.ide.active_pdk['lib']
-            lib_cmd = "".join(f'read_liberty "{lp}"\n' for lp in _resolve_corner_libs(c_key, c_fb))
-            for lib in m_libs:
-                lib_cmd += f'read_liberty "{lib}"\n'
+            all_libs = list(dict.fromkeys([*_resolve_corner_libs(c_key, c_fb), *m_libs]))
+            lib_cmd = "".join(f'read_liberty "{lp}"\n' for lp in all_libs if lp)
 
         dont_use_cmd = f"set_dont_use {{{' '.join(_dont_use)}}}\n" if _dont_use else ""
         init_tcl = f"""set_thread_count [exec nproc]

@@ -253,10 +253,12 @@ class SilisMCPContext:
             busy = self.jobs.is_busy()
             def _sync_ui():
                 self.ide._mcp_job_active = busy
+                if hasattr(self.ide, "set_mcp_job_progress"):
+                    self.ide.set_mcp_job_progress(busy=busy, job_id=job_id, pct=pct, msg=msg or "")
                 if msg:
                     tag = "ERR" if msg.startswith("ERROR:") or "FAILED" in msg else "SYS"
                     self.ide.log_system(f"[MCP {job_id}] {msg}", tag)
-                    if hasattr(self.ide, "statusBar") and self.ide.statusBar():
+                    if not hasattr(self.ide, "set_mcp_job_progress") and hasattr(self.ide, "statusBar") and self.ide.statusBar():
                         self.ide.statusBar().showMessage(f"[MCP {job_id}] {pct:.0f}% - {msg}" if busy else f"[MCP {job_id}] {msg}", 0 if busy else 4000)
             self._run_gui(_sync_ui, wait=False)
 
@@ -527,6 +529,33 @@ class SilisMCPContext:
                 res.setdefault("ok", False)
                 return _text_content(res, is_error=True)
             return _text_content(res)
+        except PermissionError as exc:
+            err_msg = str(exc)
+            decoded = decode_eda_error(err_msg)
+            if name in _CANONICAL_SET:
+                act = args.get("action") if isinstance(args, dict) else None
+                enum_vals = ((schema or {}).get("properties", {}).get("action", {}) or {}).get("enum")
+                hint = f"Valid actions for '{name}': {enum_vals}." if enum_vals else f"Check '{name}' inputSchema parameters."
+                payload = self._canonical_envelope(
+                    tool=name,
+                    action=act,
+                    t0=t0,
+                    data={},
+                    ok=False,
+                    error={
+                        "code": "PERMISSIONERROR",
+                        "message": err_msg,
+                        "hint": hint,
+                        "decoded": decoded,
+                    },
+                )
+                return _text_content(payload, is_error=True)
+            return _text_content({
+                "ok": False,
+                "error": err_msg,
+                "error_code": "PERMISSIONERROR",
+                "error_decoded": decoded,
+            }, is_error=True)
         except Exception as exc:
             import sys, traceback
             traceback.print_exc(file=sys.stderr)
@@ -1470,20 +1499,43 @@ class SilisMCPContext:
                 s = step_name.lower()
                 if s in ("synth", "synthesis", "compile_openram", "export_macro"):
                     return self._route_gui(0, "log")
-                if s == "cts":
-                    return self._route_gui(1, "clock_tree")
                 if s == "gds":
                     return self._route_gui(1, "gds3d", artifact_path=proj.get_gds())
-                if s in ("floorplan", "fps", "pdn", "iopins", "place"):
+                if s in ("floorplan", "fps", "pdn", "iopins", "place", "cts", "route"):
                     return self._route_gui(1, "layout", artifact_path=proj.get_def())
                 if s in ("init", "tapcells"):
                     return None
                 return self._route_gui(1, "layout", artifact_path=proj.get_def())
 
+            _cur_step = [steps[0] if steps else ""]
+            with self.jobs._lock:
+                _active_jid = self.jobs._get_active_job_id_locked()
+            if _active_jid:
+                self.jobs.set_live_tail_fn(_active_jid, lambda: _harvest_stage_log(proj, _cur_step[0], tail_n=10))
+                def _kill_backend():
+                    runner = getattr(pipe, "runner", None)
+                    backend = getattr(runner, "backend", None) if runner else None
+                    proc = getattr(backend, "proc", None) if backend else None
+                    if proc is not None:
+                        def _do_kill():
+                            try:
+                                proc.terminate()
+                                if hasattr(proc, "waitForFinished") and not proc.waitForFinished(300):
+                                    proc.kill()
+                            except Exception:
+                                pass
+                            if backend is not None:
+                                backend.cmd_active = False
+                            if runner is not None:
+                                runner._design_loaded = False
+                        self._run_gui(_do_kill, wait=False)
+                self.jobs.register_kill_hook(_active_jid, _kill_backend)
+
             step_options = args.get("step_options") or {}
             for idx, step in enumerate(steps):
                 if cancel.is_set():
                     break
+                _cur_step[0] = step
                 prog((idx / n) * 100.0, f"Running step '{step}'")
                 s_opts = dict(step_options.get(step, {}) or step_options.get(step.lower(), {}) or {})
                 try:
@@ -1543,6 +1595,10 @@ class SilisMCPContext:
                         self._run_qt_backend(lambda: pipe.lvs())
                     elif step.lower() == "gls":
                         self._run_qt_backend(lambda: pipe.gls())
+                    elif step.lower() == "fill":
+                        _fm = args.get("fill_masters") if args.get("fill_masters") is not None else s_opts.get("fill_masters")
+                        _id = args.get("insert_decap") if args.get("insert_decap") is not None else s_opts.get("insert_decap", True)
+                        self._run_qt_backend(lambda fm=_fm, ins=bool(_id): pipe.fill(insert_decap=ins, fill_masters=fm))
                     elif step.lower() == "tapeout":
                         self._run_qt_backend(lambda: pipe.tapeout())
                     elif step.lower() == "signoff_all":
@@ -1613,11 +1669,11 @@ class SilisMCPContext:
             timeout_s = max(1.0, min(180.0, float(args.get("timeout_s", 30.0))))
             return {
                 "ok": True,
-                "job": self.jobs.wait(jid, timeout_s=timeout_s, tail_lines=int(args.get("tail_lines", 30))),
+                "job": self.jobs.wait(jid, timeout_s=timeout_s, tail_lines=int(args.get("tail_lines", 10))),
                 "flow_state": compute_flow_state(proj, pipe),
                 **qor_gates,
             }
-        return {"ok": True, "job": self.jobs.get_status(jid, tail_lines=int(args.get("tail_lines", 30))), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
+        return {"ok": True, "job": self.jobs.get_status(jid, tail_lines=int(args.get("tail_lines", 10))), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
 
     def _t_checkpoint(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
@@ -1706,7 +1762,6 @@ class SilisMCPContext:
             data = pipe.inspect_pdn(net=args.get("net", "VDD"))
         elif kind == "clock_tree":
             data = pipe.inspect_clock_tree()
-            gv = self._route_gui(1, "clock_tree")
         elif kind == "routing_layers":
             data = pipe.inspect_routing_and_antennas()
         elif kind in ("signoff_gate", "signoff_summary"):
@@ -2508,6 +2563,8 @@ class SilisMCPContext:
                 "action": {"type": "string", "enum": ["run", "wait", "status", "cancel", "list_jobs", "drc_verify"]},
                 "steps": {"type": "array", "items": {"type": "string", "enum": _flow_step_enum}},
                 "wait_seconds": {"type": "number"}, "step_options": {"type": "object"},
+                "fill_masters": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit list of filler/decap cell masters for step 'fill'."},
+                "insert_decap": {"type": "boolean", "description": "Whether to insert decap cells during step 'fill' (default True)."},
                 "job_id": {"type": "string"}, "timeout_s": {"type": "number"}, "tail_lines": {"type": "integer"},
                 "stage": {"type": "string"}, "allow_unplaced": {"type": "boolean"},
                 "macro_name": {"type": "string", "description": "Optional OpenRAM or export_macro target name."},

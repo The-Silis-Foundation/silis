@@ -1117,6 +1117,20 @@ class SilisIDE(QMainWindow):
         self.sim_spinner_label = "UVM RUNNING"
         self.sim_spinner_timer.timeout.connect(self._step_sim_spinner)
 
+        # Bottom statusBar ASCII spinner for active MCP jobs
+        try:
+            from core.mcp.loader import SILIS_SPINNER_FRAMES
+        except Exception:
+            SILIS_SPINNER_FRAMES = ("-", "\\", "|", "/")
+        self._mcp_spinner_frames = SILIS_SPINNER_FRAMES
+        self._mcp_spinner_idx = 0
+        self._mcp_job_active = False
+        self._mcp_job_id = ""
+        self._mcp_job_msg = ""
+        self._mcp_job_started_at = 0.0
+        self._mcp_spinner_timer = QTimer(self)
+        self._mcp_spinner_timer.timeout.connect(self._step_mcp_spinner)
+
         # Debounced MCP UI coalescing timers (prevent main-thread storms)
         self._ws_scan_timer = QTimer(self)
         self._ws_scan_timer.setSingleShot(True)
@@ -1452,6 +1466,43 @@ class SilisIDE(QMainWindow):
             self.sim_spinner_timer.stop()
         self.statusBar().showMessage(final_msg, 5000)
 
+    def _step_mcp_spinner(self):
+        if not getattr(self, "_mcp_job_active", False):
+            return
+        frame = self._mcp_spinner_frames[self._mcp_spinner_idx % len(self._mcp_spinner_frames)]
+        self._mcp_spinner_idx += 1
+        elapsed = max(0.0, time.time() - getattr(self, "_mcp_job_started_at", time.time()))
+        lbl = getattr(self, "_mcp_job_id", "") or "job"
+        msg = getattr(self, "_mcp_job_msg", "") or "Running..."
+        self.statusBar().showMessage(f"[{frame}] MCP {lbl}: {msg} ({elapsed:.1f}s)")
+
+    def set_mcp_job_progress(self, busy: bool, job_id: str = "", pct: float = None, msg: str = ""):
+        self._mcp_job_active = bool(busy)
+        if job_id:
+            self._mcp_job_id = job_id
+        if msg:
+            self._mcp_job_msg = msg
+        if busy:
+            if not getattr(self, "_mcp_job_started_at", 0.0):
+                self._mcp_job_started_at = time.time()
+            if hasattr(self, "_mcp_spinner_timer") and not self._mcp_spinner_timer.isActive():
+                self._mcp_spinner_idx = 0
+                self._mcp_spinner_timer.start(100)
+            self._step_mcp_spinner()
+        else:
+            if hasattr(self, "_mcp_spinner_timer") and self._mcp_spinner_timer.isActive():
+                self._mcp_spinner_timer.stop()
+            self._mcp_job_started_at = 0.0
+            upper = (msg or "").upper()
+            if "CANCEL" in upper:
+                tag = "[CANCELLED]"
+            elif upper.startswith("ERROR:") or "FAIL" in upper:
+                tag = "[FAIL]"
+            else:
+                tag = "[OK]"
+            lbl = getattr(self, "_mcp_job_id", "") or "job"
+            self.statusBar().showMessage(f"{tag} MCP {lbl}: {msg}" if msg else f"{tag} MCP {lbl}", 5000)
+
     def show_sk_overlays(self):
         self.sk_overlays = []
         def create_overlay(parent, text):
@@ -1549,12 +1600,7 @@ class SilisIDE(QMainWindow):
             if bw:
                 if art and art.lower().endswith(".gds") and sub not in ("gds3d", "gds", "3d"):
                     sub = "gds3d"
-                if sub in ("clock_tree", "clock", "cts"):
-                    for idx in range(bw.viz_tabs.count()):
-                        if "clock" in bw.viz_tabs.tabText(idx).lower():
-                            bw.viz_tabs.setCurrentIndex(idx)
-                            break
-                elif sub in ("gds3d", "gds", "3d") and hasattr(bw, "gds3d_port"):
+                if sub in ("gds3d", "gds", "3d") and hasattr(bw, "gds3d_port"):
                     bw.viz_tabs.setCurrentWidget(bw.gds3d_port)
                     if not art and self.cwd:
                         res_dir = os.path.join(self.cwd, "results")
@@ -1599,29 +1645,41 @@ class SilisIDE(QMainWindow):
                     if art and os.path.isfile(art) and not art.lower().endswith(".gds"):
                         bw._active_def_path = art
                         try:
-                            mtime_ns = os.stat(art).st_mtime_ns
+                            art_bytes = os.path.getsize(art)
                         except OSError:
-                            mtime_ns = None
-                        cache_key = (os.path.realpath(art), mtime_ns)
-                        # Load fast_peeker only when DEF changed on disk
-                        if hasattr(bw, "fast_peeker"):
-                            if getattr(bw, "_fast_peeker_cache", None) != cache_key:
-                                bw.fast_peeker.load_def_file(art)
-                                bw._fast_peeker_cache = cache_key
-                            if heatmap and hasattr(bw.fast_peeker, "set_heatmap_mode"):
-                                bw.fast_peeker.set_heatmap_mode(heatmap)
-                        # Load layer_panel ONLY when explicitly targeting layers or already visible
-                        if hasattr(bw, "layer_panel"):
-                            lp = bw.layer_panel
-                            need_lp = (sub == "layers") or (hasattr(lp, "isVisible") and lp.isVisible())
-                            if need_lp and getattr(bw, "_layer_panel_cache", None) != cache_key:
-                                if hasattr(lp, "load_def_async"):
-                                    lp.load_def_async(art)
-                                else:
-                                    lp.load_layout_from_opendb(art)
-                                bw._layer_panel_cache = cache_key
-                            if layer_visibility and hasattr(lp, "set_layer_visibility"):
-                                lp.set_layer_visibility(layer_visibility)
+                            art_bytes = 0
+                        if art_bytes > 15 * 1024 * 1024:
+                            size_mb = art_bytes / (1024.0 * 1024.0)
+                            notice = f"Large layout ready ({size_mb:.1f} MB) — click 'Refresh View' to load"
+                            if hasattr(self, "log_system"):
+                                self.log_system(notice, "SYS")
+                            if hasattr(self, "statusBar") and self.statusBar():
+                                self.statusBar().showMessage(notice, 5000)
+                        else:
+                            try:
+                                mtime_ns = os.stat(art).st_mtime_ns
+                            except OSError:
+                                mtime_ns = None
+                            cache_key = (os.path.realpath(art), mtime_ns)
+                            # Load fast_peeker only when DEF changed on disk
+                            if hasattr(bw, "fast_peeker"):
+                                if getattr(bw, "_fast_peeker_cache", None) != cache_key:
+                                    bw.fast_peeker.load_def_file(art)
+                                    bw._fast_peeker_cache = cache_key
+                                if heatmap and hasattr(bw.fast_peeker, "set_heatmap_mode"):
+                                    bw.fast_peeker.set_heatmap_mode(heatmap)
+                            # Load layer_panel ONLY when explicitly targeting layers or already visible
+                            if hasattr(bw, "layer_panel"):
+                                lp = bw.layer_panel
+                                need_lp = (sub == "layers") or (hasattr(lp, "isVisible") and lp.isVisible())
+                                if need_lp and getattr(bw, "_layer_panel_cache", None) != cache_key:
+                                    if hasattr(lp, "load_def_async"):
+                                        lp.load_def_async(art)
+                                    else:
+                                        lp.load_layout_from_opendb(art)
+                                    bw._layer_panel_cache = cache_key
+                                if layer_visibility and hasattr(lp, "set_layer_visibility"):
+                                    lp.set_layer_visibility(layer_visibility)
                     elif heatmap and hasattr(bw, "fast_peeker") and hasattr(bw.fast_peeker, "set_heatmap_mode"):
                         bw.fast_peeker.set_heatmap_mode(heatmap)
                     if search_instance and hasattr(bw, "fast_peeker") and hasattr(bw.fast_peeker, "on_search_instance"):
@@ -1650,9 +1708,6 @@ class SilisIDE(QMainWindow):
         if v in ("layout", "layers", "fast_layout", "heatmap"):
             if cur_sub != v or (heatmap and cur_state.get("heatmap") != heatmap):
                 self.route_agent_context(1, v, artifact_path=cur_art, heatmap=heatmap)
-        elif v in ("clock_tree", "cts"):
-            if cur_sub != "clock_tree":
-                self.route_agent_context(1, "clock_tree")
         elif v in ("gds3d", "3d", "gds"):
             if cur_sub not in ("gds3d", "gds", "3d"):
                 self.route_agent_context(1, "gds3d", artifact_path=cur_art)

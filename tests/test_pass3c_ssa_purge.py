@@ -140,20 +140,134 @@ class TestPass3CSSAPurge(unittest.TestCase):
                 "sky130_fd_sc_hd__fill_2",
                 "sky130_fd_sc_hd__fill_1",
             ])
+            self.assertIn("set_thread_count 2", captured["tcl"])
 
-            # Large sparse die (>250k sites) restricts to >=4 width masters
-            open(os.path.join(td, "results", "temp.def"), "w").write("DESIGN top ;\nEND DESIGN\n")
+            # Large sparse die still keeps ALL fill masters (including fill_1/fill_2) to prevent DPL-0002
             p.project.get_floorplan = lambda: SimpleNamespace(core_width=2600.0, core_height=2600.0, die_width=3100.0, die_height=3100.0)
             self.assertTrue(p.fill())
             m_line2 = next(l for l in captured["tcl"].splitlines() if l.startswith("set fill_masters "))
-            self.assertEqual(m_line2.split('"')[1].split(), [
-                "sky130_fd_sc_hd__decap_12",
-                "sky130_fd_sc_hd__decap_8",
-                "sky130_fd_sc_hd__decap_6",
-                "sky130_fd_sc_hd__decap_4",
-                "sky130_fd_sc_hd__fill_8",
+            self.assertIn("sky130_fd_sc_hd__fill_1", m_line2)
+            self.assertIn("sky130_fd_sc_hd__fill_2", m_line2)
+
+            # Explicit fill_masters + insert_decap=False pass-through
+            self.assertTrue(p.fill(insert_decap=False, fill_masters=["sky130_fd_sc_hd__fill_1", "sky130_fd_sc_hd__fill_4"]))
+            m_line3 = next(l for l in captured["tcl"].splitlines() if l.startswith("set fill_masters "))
+            self.assertEqual(m_line3.split('"')[1].split(), [
                 "sky130_fd_sc_hd__fill_4",
+                "sky130_fd_sc_hd__fill_1",
             ])
+
+    def test_06_mcp_job_cancel_kills_proc_and_live_log_tail(self):
+        import threading
+        import time
+        from silis.core.mcp.jobs import MCPJobManager
+
+        jm = MCPJobManager()
+        terminated = {"flag": False}
+
+        class _FakeProc:
+            def __init__(self):
+                self._rc = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                terminated["flag"] = True
+                self._rc = -15
+
+            def wait(self, timeout=None):
+                return self._rc
+
+            def kill(self):
+                self._rc = -9
+
+        fake_proc = _FakeProc()
+        started = threading.Event()
+        release = threading.Event()
+
+        def _work(prog, cancel):
+            with jm._lock:
+                jid_cur = jm._get_active_job_id_locked()
+            jm.register_process(jid_cur, fake_proc)
+            jm.set_live_tail_fn(jid_cur, lambda: ("/tmp/route.log", [f"DRT iter {i}" for i in range(1, 15)]))
+            prog(25.0, "Running step 'route'")
+            started.set()
+            release.wait(timeout=2.0)
+            return {"ok": True}
+
+        handle = jm.submit("flow_route", _work, wait_seconds=0.05)
+        self.assertTrue(started.wait(timeout=2.0))
+
+        st = jm.get_status(handle["job_id"], tail_lines=10)
+        self.assertEqual(st["status"], "RUNNING")
+        self.assertEqual(len(st["log_tail"]), 10)
+        self.assertEqual(st["log_tail"][-1], "DRT iter 14")
+
+        cancelled = jm.cancel(handle["job_id"])
+        release.set()
+        self.assertTrue(terminated["flag"])
+        self.assertEqual(cancelled["status"], "CANCELLED")
+
+    def test_07_dedup_libs_in_resume_init_and_clean_permission_error(self):
+        import io
+        from contextlib import redirect_stderr
+        from types import SimpleNamespace
+        from silis.core.cli.flow import HeadlessASICRunner
+        from silis.core.mcp.registry import SilisMCPContext
+
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "results"), exist_ok=True)
+            os.makedirs(os.path.join(td, "source"), exist_ok=True)
+            open(os.path.join(td, "results", "temp.def"), "w").write("DESIGN top ;\nEND DESIGN\n")
+            open(os.path.join(td, "source", "top.sdc"), "w").write("create_clock -name clk -period 10 [get_ports clk]\n")
+            lib_a = os.path.join(td, "std.lib")
+            lib_m = os.path.join(td, "sram.lib")
+            open(lib_a, "w").write("library(std){}\n")
+            open(lib_m, "w").write("library(sram){}\n")
+
+            runner = object.__new__(HeadlessASICRunner)
+            runner.proj_dir = td
+            runner.config = {"top_module": "top", "pdk": "sky130A"}
+            runner.ide = SimpleNamespace(
+                active_pdk={"tlef": "t.tlef", "lef": "s.lef", "lib": lib_a, "corner": "tt"},
+                selected_mcmm_corners={"tt": lib_a},
+            )
+            runner._design_loaded = False
+            runner._get_macro_lefs_and_libs = lambda: ([], [lib_m, lib_m, lib_a])
+            runner._get_io_lefs = lambda: []
+            captured = {}
+            runner.execute_tcl = lambda tcl, name: captured.update({"tcl": tcl, "name": name}) or True
+
+            self.assertTrue(runner.ensure_design_loaded())
+            self.assertEqual(captured["name"], "resume_init")
+            read_lib_lines = [l for l in captured["tcl"].splitlines() if l.startswith("read_liberty ")]
+            self.assertEqual(len(read_lib_lines), 2)
+
+        # PermissionError in call_tool must return clean JSON without stderr traceback
+        ctx = object.__new__(SilisMCPContext)
+        ctx._tools = {
+            "workspace": (
+                "desc",
+                {"type": "object", "properties": {"action": {"type": "string", "enum": ["write_tcl"]}}},
+                lambda _args: (_ for _ in ()).throw(PermissionError("Remote Tcl sandbox blocked")),
+            )
+        }
+        ctx._canonical_envelope = lambda **kw: {"ok": kw["ok"], "tool": kw["tool"], "error": kw["error"]}
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            res = ctx.call_tool("workspace", {"action": "write_tcl"})
+        self.assertTrue(res.get("isError"))
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertIn("PERMISSIONERROR", res["content"][0]["text"])
+
+    def test_08_no_cts_viewer_auto_switch(self):
+        with open(os.path.join(REPO_ROOT, "silis", "silis.py"), "r", encoding="utf-8") as f:
+            ide_src = f.read()
+        with open(os.path.join(REPO_ROOT, "silis", "core", "mcp", "registry.py"), "r", encoding="utf-8") as f:
+            reg_src = f.read()
+        self.assertNotIn('self._route_gui(1, "clock_tree")', reg_src)
+        self.assertNotIn('self.route_agent_context(1, "clock_tree")', ide_src)
 
 
 if __name__ == "__main__":

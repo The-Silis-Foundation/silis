@@ -384,7 +384,8 @@ class GLSEngine:
             os.makedirs(ver_obj_dir, exist_ok=True)
             top_tb_name = self._detect_tb_module(wrapper_tb)
             cmd_ver = [
-                verilator_bin, "--binary", "--timing", "-j", "0",
+                verilator_bin, "--binary", "--timing",
+                "-CFLAGS", "-O0", "--output-split", "20000", "--build-jobs", "2", "-j", "2",
                 "-DFUNCTIONAL", "-DUNIT_DELAY=#1", "-DGLS",
                 "-Wno-fatal", "-Wno-BLKANDNBLK", "-Wno-TIMESCALEMOD", "-Wno-PINMISSING",
                 "-Wno-IMPLICIT", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE",

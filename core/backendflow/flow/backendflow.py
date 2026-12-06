@@ -1099,7 +1099,6 @@ class BackendWidget(QWidget):
                             tree_json = self.sta_anal.get_clock_tree_json(port)
                             if hasattr(self, 'clock_engine'):
                                 self.clock_engine.load_tree_data(tree_json)
-                                self.viz_tabs.setCurrentIndex(2)
                                 self.term_log.append(f"[SUCCESS] Rendered Clock Tree for {port}!")
                     else:
                         # Create an interactive dialog to select clock port

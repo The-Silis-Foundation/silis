@@ -10,7 +10,7 @@ import json
 import time
 import uuid
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -163,6 +163,10 @@ class MCPJobManager:
             "error_decoded": None,
             "log_path": None,
             "log_tail": [],
+            "_project_dir": norm_proj,
+            "_procs": [],
+            "_kill_hooks": [],
+            "_live_tail_fn": None,
             "_done_ev": done_ev,
             "_cancel_ev": cancel_ev,
         }
@@ -230,17 +234,23 @@ class MCPJobManager:
                         self.release_project_lock(norm_proj, job_id)
                         with self._lock:
                             tail_txt = "\n".join(rec["log_tail"])
-                            rec["status"] = "FAILED"
-                            rec["error"] = f"{type(exc).__name__}: {err_txt}"
-                            rec["error_decoded"] = decode_eda_error(f"{tail_txt}\n{err_txt}".strip())
-                            if is_internal:
-                                rec["internal_sdk_error"] = True
-                                rec["retryable"] = False
+                            if cancel_ev.is_set():
+                                rec["status"] = "CANCELLED"
+                                rec["message"] = "Cancelled"
+                            else:
+                                rec["status"] = "FAILED"
+                                rec["error"] = f"{type(exc).__name__}: {err_txt}"
+                                rec["error_decoded"] = decode_eda_error(f"{tail_txt}\n{err_txt}".strip())
+                                if is_internal:
+                                    rec["internal_sdk_error"] = True
+                                    rec["retryable"] = False
                             rec["finished_at"] = time.time()
                             pct = rec["progress_pct"]
+                            st_now = rec["status"]
                         if self._progress_cb:
                             try:
-                                self._progress_cb(job_id, pct, f"ERROR: {type(exc).__name__}: {err_txt}")
+                                cb_msg = f"{name} CANCELLED" if st_now == "CANCELLED" else f"ERROR: {type(exc).__name__}: {err_txt}"
+                                self._progress_cb(job_id, pct, cb_msg)
                             except Exception:
                                 pass
             finally:
@@ -258,12 +268,79 @@ class MCPJobManager:
             done_ev.wait(timeout=float(wait_seconds))
         return self.get_status(job_id)
 
-    def get_status(self, job_id: str, tail_lines: int = 30) -> Dict[str, Any]:
+    def register_process(self, job_id: str, proc: Any) -> None:
+        if proc is None:
+            return
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is not None and proc not in rec["_procs"]:
+                rec["_procs"].append(proc)
+
+    def unregister_process(self, job_id: str, proc: Any) -> None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is not None and proc in rec["_procs"]:
+                rec["_procs"].remove(proc)
+
+    def register_kill_hook(self, job_id: str, hook: Callable[[], None]) -> None:
+        if hook is None:
+            return
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is not None and hook not in rec["_kill_hooks"]:
+                rec["_kill_hooks"].append(hook)
+
+    def set_live_tail_fn(
+        self, job_id: str, fn: Optional[Callable[[], Tuple[Optional[str], List[str]]]]
+    ) -> None:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is not None:
+                rec["_live_tail_fn"] = fn
+
+    def _get_active_job_id_locked(self) -> Optional[str]:
+        for jid, r in self._jobs.items():
+            if r.get("status") == "RUNNING":
+                return jid
+        return None
+
+    def get_status(self, job_id: str, tail_lines: int = 10) -> Dict[str, Any]:
+        n_tail = max(1, int(tail_lines))
+        live_fn = None
+        log_path = None
+        is_running = False
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if not rec:
+                raise KeyError(f"Unknown job_id '{job_id}'")
+            is_running = rec["status"] == "RUNNING"
+            live_fn = rec.get("_live_tail_fn") if is_running else None
+            log_path = rec.get("log_path")
+
+        live_lines: List[str] = []
+        if is_running:
+            if live_fn is not None:
+                try:
+                    lp, lines = live_fn()
+                    if lp:
+                        log_path = lp
+                    if lines:
+                        live_lines = [str(ln).rstrip() for ln in lines if str(ln).strip()][-n_tail:]
+                except Exception:
+                    pass
+            if not live_lines and log_path and os.path.isfile(log_path):
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                        live_lines = [ln.rstrip() for ln in f if ln.strip()][-n_tail:]
+                except Exception:
+                    pass
+
         with self._lock:
             rec = self._jobs.get(job_id)
             if not rec:
                 raise KeyError(f"Unknown job_id '{job_id}'")
             end_t = rec["finished_at"] or time.time()
+            tail_out = live_lines if live_lines else rec["log_tail"][-n_tail:]
             return {
                 "job_id": rec["job_id"],
                 "name": rec["name"],
@@ -274,8 +351,8 @@ class MCPJobManager:
                 "result": rec["result"],
                 "error": rec["error"],
                 "error_decoded": rec["error_decoded"],
-                "log_path": rec.get("log_path"),
-                "log_tail": rec["log_tail"][-max(1, int(tail_lines)):],
+                "log_path": log_path or rec.get("log_path"),
+                "log_tail": tail_out,
             }
 
     def list_jobs(self) -> List[Dict[str, Any]]:
@@ -287,17 +364,67 @@ class MCPJobManager:
         with self._lock:
             return any(r["status"] == "RUNNING" for r in self._jobs.values())
 
+    @staticmethod
+    def _terminate_proc(proc: Any) -> None:
+        if proc is None:
+            return
+        try:
+            if hasattr(proc, "poll"):
+                if proc.poll() is not None:
+                    return
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    if proc.poll() is None:
+                        proc.kill()
+            elif hasattr(proc, "kill") and hasattr(proc, "terminate"):
+                proc.terminate()
+                if hasattr(proc, "waitForFinished") and not proc.waitForFinished(300):
+                    proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
     def cancel(self, job_id: str) -> Dict[str, Any]:
+        procs: List[Any] = []
+        hooks: List[Callable[[], None]] = []
+        proj_dir: Optional[str] = None
+        cb_name = ""
+        cb_pct = None
         with self._lock:
             rec = self._jobs.get(job_id)
             if not rec:
                 raise KeyError(f"Unknown job_id '{job_id}'")
             rec["_cancel_ev"].set()
+            procs = list(rec.get("_procs") or [])
+            hooks = list(rec.get("_kill_hooks") or [])
+            proj_dir = rec.get("_project_dir")
             if rec["status"] in ("PENDING", "RUNNING"):
-                rec["message"] = "Cancellation requested"
+                rec["status"] = "CANCELLED"
+                rec["message"] = "Cancelled"
+                rec["finished_at"] = time.time()
+            cb_name = rec.get("name", "")
+            cb_pct = rec.get("progress_pct")
+
+        for p in procs:
+            self._terminate_proc(p)
+        for h in hooks:
+            try:
+                h()
+            except Exception:
+                pass
+        self.release_project_lock(proj_dir, job_id)
+        if self._progress_cb:
+            try:
+                self._progress_cb(job_id, cb_pct, f"{cb_name} CANCELLED")
+            except Exception:
+                pass
         return self.get_status(job_id)
 
-    def wait(self, job_id: str, timeout_s: float = 30.0, tail_lines: int = 30) -> Dict[str, Any]:
+    def wait(self, job_id: str, timeout_s: float = 30.0, tail_lines: int = 10) -> Dict[str, Any]:
         with self._lock:
             rec = self._jobs.get(job_id)
             if not rec:
