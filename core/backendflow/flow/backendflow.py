@@ -1249,6 +1249,20 @@ class BackendWidget(QWidget):
                     tcl_lines.append(f'read_liberty -corner {c_name} "{lib}"')
 
             tcl_lines.append(f'read_sdc "{sdc_path}"')
+            try:
+                from silis.core.sdk.pipeline import Pipeline as _SdkPipe
+                tcl_lines.append(_SdkPipe._build_io_pad_clock_guard_tcl())
+            except Exception:
+                pass
+            # Enable propagated clocks when post-CTS/post-route artifacts or clock buffers exist
+            tcl_lines.extend([
+                "set _post_cts 0",
+                "foreach _inst [[::ord::get_db_block] getInsts] {",
+                '    set _mn [[$_inst getMaster] getName]',
+                '    if {[string match "*clkbuf_*" $_mn] || [string match "*delaybuf_*" $_mn]} { set _post_cts 1; break }',
+                "}",
+                "if {$_post_cts} { catch { set_propagated_clock [all_clocks] } }",
+            ])
 
             # Area & Instance calculation
             tcl_lines.extend([
@@ -1873,6 +1887,7 @@ if {{$_has_cts}} {{
     puts "Skipping duplicate CTS run to avoid crash. (To rebuild clock tree: Click 'Reset' -> 'Init' -> 'Place' -> 'CTS')\\n"
 }} else {{
     {cts_cmd}
+    catch {{ set_propagated_clock [all_clocks] }}
     #clock_tree_synthesis -sink_clustering_enable
     write_def "{def_abs_path}"
 }}

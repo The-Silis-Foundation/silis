@@ -2032,11 +2032,27 @@ class Pipeline:
             "set _db [::ord::get_db]",
             "set _blk [::ord::get_db_block]",
             "set _dbu [expr {double([[::ord::get_db_tech] getDbUnitsPerMicron])}]",
-            f'set _ls_master [$_db findMaster "{req_master}"]',
+            "array unset _row_sites",
+            "foreach _r [$_blk getRows] { set _row_sites([[$_r getSite] getName]) 1 }",
+            f'set _ls_cands [list "{req_master}"]',
         ]
+        if _ls_default and _ls_default != req_master:
+            lines.append(f'lappend _ls_cands "{_ls_default}"')
         for _fb_m in _ls_fallbacks:
-            lines.append(f'if {{$_ls_master eq "NULL"}} {{ set _ls_master [$_db findMaster "{_fb_m}"] }}')
+            lines.append(f'lappend _ls_cands "{_fb_m}"')
         lines.extend([
+            'set _ls_master "NULL"',
+            "foreach _cm $_ls_cands {",
+            "    set _m_cand [$_db findMaster $_cm]",
+            '    if {$_m_cand eq "NULL"} continue',
+            "    set _msite [[$_m_cand getSite] getName]",
+            "    if {[info exists _row_sites($_msite)] || [array size _row_sites] == 0} {",
+            "        set _ls_master $_m_cand; break",
+            "    }",
+            "}",
+            'if {$_ls_master eq "NULL"} {',
+            f'    set _ls_master [$_db findMaster "{req_master}"]',
+            "}",
             'if {$_ls_master eq "NULL"} {',
             '    return -code error "SILIS_LS_ERR: No valid site-compatible level shifter master found in LEF."',
             "}",
@@ -2093,15 +2109,18 @@ class Pipeline:
             "    set _dw_max [expr {[$_db_b xMax] / $_dbu}]",
             "    set _dh_min [expr {[$_db_b yMin] / $_dbu}]",
             "    set _dh_max [expr {[$_db_b yMax] / $_dbu}]",
+            "    set _in_margin_x [expr {max(2.0, $_mw + " + f"{_sw:.6g}" + ")}]",
+            "    set _in_margin_y [expr {max(2.0, $_mh + " + f"{_sh:.6g}" + ")}]",
+            "    set _row_step [expr {max(" + f"{_sh:.6g}" + ", $_mh)}]",
             f"    set _step_x [expr {{$_mw + (4.0 * {_sw:.6g})}}]",
             "    for {set _ring 0} {$_ring < 24} {incr _ring} {",
             "        for {set _dx_s [expr {-$_ring}]} {$_dx_s <= $_ring} {incr _dx_s} {",
             "            for {set _dy_s [expr {-$_ring}]} {$_dy_s <= $_ring} {incr _dy_s} {",
             "                if {$_ring > 0 && abs($_dx_s) != $_ring && abs($_dy_s) != $_ring} continue",
             f"                set _lx [expr {{$_gx0 + round((($_cx_t + $_dx_s * $_step_x) - $_gx0) / {_sw:.6g}) * {_sw:.6g}}}]",
-            f"                set _ly [expr {{$_gy0 + round((($_cy_t + $_dy_s * {_dh:.6g}) - $_gy0) / {_dh:.6g}) * {_dh:.6g}}}]",
+            "                set _ly [expr {$_gy0 + round((($_cy_t + $_dy_s * $_row_step) - $_gy0) / $_row_step) * $_row_step}]",
             "                if {$_inside} {",
-            "                    if {$_lx < ($_sx1 + 2.0) || ($_lx + $_mw) > ($_sx2 - 2.0) || $_ly < ($_sy1 + 2.0) || ($_ly + $_mh) > ($_sy2 - 2.0)} continue",
+            "                    if {$_lx < ($_sx1 + $_in_margin_x) || ($_lx + $_mw) > ($_sx2 - $_in_margin_x) || $_ly < ($_sy1 + $_in_margin_y) || ($_ly + $_mh) > ($_sy2 - $_in_margin_y)} continue",
             "                } else {",
             "                    set _over [expr {!((($_lx + $_mw) <= $_sx1) || ($_lx >= $_sx2) || (($_ly + $_mh) <= $_sy1) || ($_ly >= $_sy2))}]",
             "                    if {$_over} continue",
@@ -2125,8 +2144,8 @@ class Pipeline:
             "    foreach _ry_d [lsort -integer [array names _ls_r0_rows]] {",
             "        set _ly [expr {$_ry_d / $_dbu}]",
             "        if {$_inside} {",
-            "            if {$_ly < ($_sy1 + 2.0) || ($_ly + $_mh) > ($_sy2 - 2.0)} continue",
-            "            set _xs $_sx1; set _xe [expr {$_sx2 - $_mw}]",
+            "            if {$_ly < ($_sy1 + $_in_margin_y) || ($_ly + $_mh) > ($_sy2 - $_in_margin_y)} continue",
+            "            set _xs [expr {$_sx1 + $_in_margin_x}]; set _xe [expr {$_sx2 - $_mw - $_in_margin_x}]",
             "        } else {",
             "            set _xs [expr {max($_dw_min, $_sx1 - 120.0)}]; set _xe [expr {min($_dw_max - $_mw, $_sx2 + 120.0)}]",
             "            if {$_ly < [expr {max($_dh_min, $_sy1 - 120.0)}] || ($_ly + $_mh) > [expr {min($_dh_max, $_sy2 + 120.0)}]} continue",
@@ -2134,7 +2153,7 @@ class Pipeline:
             "        for {set _x_t $_xs} {$_x_t <= $_xe} {set _x_t [expr {$_x_t + $_step_x}]} {",
             f"            set _lx [expr {{$_gx0 + round(($_x_t - $_gx0) / {_sw:.6g}) * {_sw:.6g}}}]",
             "            if {$_inside} {",
-            "                if {$_lx < ($_sx1 + 2.0) || ($_lx + $_mw) > ($_sx2 - 2.0)} continue",
+            "                if {$_lx < ($_sx1 + $_in_margin_x) || ($_lx + $_mw) > ($_sx2 - $_in_margin_x)} continue",
             "            } else {",
             "                set _over [expr {!((($_lx + $_mw) <= $_sx1) || ($_lx >= $_sx2) || (($_ly + $_mh) <= $_sy1) || ($_ly >= $_sy2))}]",
             "                if {$_over} continue",
@@ -2252,6 +2271,11 @@ class Pipeline:
                 f'        if {{$_n_dpwr ne "NULL"}} {{ set _it [$_ls_inst findITerm "{_ls_pwr}"]; if {{$_it ne "NULL"}} {{ $_it connect $_n_dpwr }} }}',
                 f'        if {{$_n_vdd ne "NULL"}} {{ foreach _p {{{_well_pwr} {_ls_lpwr} VPWRIN LOWLVPWR}} {{ set _it [$_ls_inst findITerm $_p]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vdd }} }} }}',
                 f'        if {{$_n_vss ne "NULL"}} {{ foreach _p {{{_ls_gnd} {_well_gnd}}} {{ set _it [$_ls_inst findITerm $_p]; if {{$_it ne "NULL"}} {{ $_it connect $_n_vss }} }} }}',
+                f'        set _dom_reg [$_blk findRegion "{src_dom}"]',
+                '        if {$_dom_reg ne "NULL"} {',
+                "            set _rgrps [$_dom_reg getGroups]",
+                "            if {[llength $_rgrps] > 0} { [lindex $_rgrps 0] addInst $_ls_inst }",
+                "        }",
                 "        set _sb [$_ls_inst getBBox]",
                 "        lappend _ls_boxes [list [$_sb xMin] [$_sb yMin] [$_sb xMax] [$_sb yMax]]",
                 "        incr _ls_hl_idx",
@@ -4180,6 +4204,45 @@ write_def "{placed_def}"
 
         return bool(res)
 
+    @staticmethod
+    def _build_io_pad_clock_guard_tcl() -> str:
+        """Emits Tcl guard to bridge clocks across chip-mode IO pad cells (prevents CTS-0179)."""
+        return """# Chip-mode IO pad clock bridge: attach generated clock on pad core output pin if needed
+catch {
+    set _clk_blk [::ord::get_db_block]
+    foreach _clk [all_clocks] {
+        set _cname [get_name $_clk]
+        set _period [get_property $_clk period]
+        if {$_period eq "" || $_period <= 0} { set _period 10.0 }
+        foreach _src [get_property $_clk sources] {
+            set _sname [get_name $_src]
+            set _snet [$_clk_blk findNet $_sname]
+            if {$_snet eq "NULL"} continue
+            foreach _it [$_snet getITerms] {
+                set _inst [$_it getInst]
+                set _iname [$_inst getName]
+                set _mname [[$_inst getMaster] getName]
+                set _mtype [[$_inst getMaster] getType]
+                set _is_pad [expr {[string match "pad_*" $_iname] || [string match "*_ef_io__*" $_mname] || [string match "*_fd_io__*" $_mname] || [string match "PAD*" $_mtype]}]
+                if {!$_is_pad} continue
+                foreach _out_pin_name {IN Y PAD_IN DOUT CORE_IN} {
+                    set _oit [$_inst findITerm $_out_pin_name]
+                    if {$_oit eq "NULL"} continue
+                    set _onet [$_oit getNet]
+                    if {$_onet eq "NULL" || $_onet eq $_snet} continue
+                    set _pin_path "${_iname}/${_out_pin_name}"
+                    set _core_clk "${_cname}_core"
+                    if {[llength [get_clocks -quiet $_core_clk]] == 0 && [llength [get_pins -quiet $_pin_path]] > 0} {
+                        create_generated_clock -name $_core_clk -source [get_ports -quiet $_sname] -divide_by 1 [get_pins $_pin_path]
+                        puts "SILIS: Bridged chip-mode IO pad clock $_cname -> $_core_clk on $_pin_path"
+                    }
+                    break
+                }
+            }
+        }
+    }
+}"""
+
     def cts(
         self,
         tcl: Optional[str] = None,
@@ -4200,6 +4263,7 @@ write_def "{placed_def}"
             safe_cp_tcl = self._tcl_safe_check_placement()
             resolved_gc = self._load_fps_power_spec()
             gc_tcl = "\n".join(self._build_global_connect_tcl(resolved_gc))
+            pad_clk_guard = self._build_io_pad_clock_guard_tcl()
             pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
             ic_cfg = SSAForge.get_interconnect(pdk_name)
             rc_layer = ic_cfg.get("rc_layer") or (ic_cfg.get("pin_ver_layer") or ic_cfg.get("min_layer", ""))
@@ -4208,8 +4272,10 @@ if {{[$tech findLayer "{rc_layer}"] ne "NULL"}} {{
     set_wire_rc -layer {rc_layer}
     estimate_parasitics -placement
 }}
+{pad_clk_guard}
 clock_tree_synthesis {b_flag}{r_flag}{c_flag}
 repair_clock_nets
+catch {{ set_propagated_clock [all_clocks] }}
 repair_timing -setup -hold
 {safe_dpl_tcl}
 {gc_tcl}
@@ -4490,6 +4556,12 @@ puts "SILIS_FILL_DONE"
             self.runner.run_step("antenna", tcl_arg=tcl)
             self.process_events()
             rep = self.project.get_antenna_report()
+            if not getattr(rep, "file_path", None) or not os.path.isfile(str(rep.file_path)):
+                raise PipelineExecutionError(
+                    "antenna",
+                    exit_code=1,
+                    message="Antenna check did not generate reports/antenna.rpt.",
+                )
             if not rep.is_clean:
                 from sdk.exceptions import AntennaViolationError
                 raise AntennaViolationError(rep.violations_count, report_path=getattr(rep, "file_path", ""))

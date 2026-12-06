@@ -1587,8 +1587,38 @@ class SilisMCPContext:
                         self._run_qt_backend(lambda: pipe.run_fps())
                     elif step.lower() in ("sta", "pat"):
                         self._run_qt_backend(lambda: pipe.signoff("pat"))
-                    elif step.lower() in ("drc", "antenna"):
-                        self._run_qt_backend(lambda s=step.lower(): pipe.signoff(s))
+                    elif step.lower() == "drc":
+                        self._run_qt_backend(lambda: pipe.signoff("drc"))
+                    elif step.lower() == "antenna":
+                        try:
+                            ant_rep = self._run_qt_backend(lambda: pipe.signoff("antenna"))
+                            ant_clean = bool(getattr(ant_rep, "is_clean", False))
+                            ant_cnt = int(getattr(ant_rep, "violations_count", 0))
+                            ant_fp = getattr(ant_rep, "file_path", None)
+                        except Exception as ant_exc:
+                            ant_rep = proj.get_antenna_report() if hasattr(proj, "get_antenna_report") else None
+                            ant_clean = False
+                            ant_cnt = int(getattr(ant_rep, "violations_count", getattr(ant_exc, "violations_count", -1)) or -1)
+                            ant_fp = getattr(ant_rep, "file_path", getattr(ant_exc, "report_path", None))
+                            extra.update({
+                                "antenna_clean": False,
+                                "violation_count": ant_cnt,
+                                "report_path": ant_fp,
+                                "gate_passed": False,
+                                "status": "FAILED",
+                                "ok": False,
+                                "error": str(ant_exc),
+                            })
+                            raise
+                        extra.update({
+                            "antenna_clean": ant_clean,
+                            "violation_count": ant_cnt,
+                            "report_path": ant_fp,
+                            "gate_passed": ant_clean,
+                        })
+                        if not ant_clean:
+                            extra["status"] = "FAILED"
+                            extra["ok"] = False
                     elif step.lower() == "dft":
                         self._run_qt_backend(lambda kw=s_opts: pipe.dft(**kw))
                     elif step.lower() == "lvs":

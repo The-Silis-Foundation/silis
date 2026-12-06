@@ -340,12 +340,12 @@
       "feeder_clearance_um": 0.9
     },
     "level_shifters": {
-      "site_name": "unithvdbl",
+      "site_name": "unithd",
       "masters": {
-        "hl": "sky130_fd_sc_hvl__lsbufhv2hv_hl_1",
-        "lh": "sky130_fd_sc_hvl__lsbufhv2hv_lh_1",
-        "hv2lv": "sky130_fd_sc_hvl__lsbufhv2lv_1",
-        "lv2hv": "sky130_fd_sc_hvl__lsbuflv2hv_1"
+        "hl": "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4",
+        "lh": "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_4",
+        "hv2lv": "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_2",
+        "lv2hv": "sky130_fd_sc_hd__lpflow_lsbuf_lh_hl_isowell_tap_1"
       },
       "pins": {
         "in_pin": "A",

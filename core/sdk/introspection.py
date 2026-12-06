@@ -873,8 +873,12 @@ except Exception:
         ]:
             try:
                 rpt = getter()
-                if rpt and getattr(rpt, "file_path", None):
-                    gates[label] = {"status": "PASS" if getattr(rpt, attr, False) else "FAIL"}
+                rpt_fp = getattr(rpt, "file_path", None) if rpt else None
+                if rpt and rpt_fp and os.path.isfile(str(rpt_fp)):
+                    gates[label] = {
+                        "status": "PASS" if getattr(rpt, attr, False) else "FAIL",
+                        "violations": getattr(rpt, "violations_count", None),
+                    }
                 else:
                     gates[label] = {"status": "NOT_RUN"}
             except Exception:
