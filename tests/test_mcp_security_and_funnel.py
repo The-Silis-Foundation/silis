@@ -852,6 +852,226 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_10_static_manual_client_id_secret_fallback(self):
+        import base64
+        import hashlib
+        import http.client
+        import json
+        import re
+        import urllib.parse
+
+        from mcp.oauth import LocalOAuth2Provider, create_static_oauth_client, list_oauth_clients
+        from mcp.protocol import SilisMCPServer
+        from mcp.registry import SilisMCPContext
+
+        with tempfile.TemporaryDirectory(prefix="silis_static_oauth_") as td:
+            state_file = os.path.join(td, "mcp_oauth_state.json")
+            created = create_static_oauth_client(
+                client_name="Manual Gemini Client",
+                state_path=state_file,
+            )
+            cid = created["client_id"]
+            csecret = created["client_secret"]
+            self.assertTrue(cid.startswith("silis_client_"))
+            self.assertTrue(csecret.startswith("silis_sec_"))
+            self.assertEqual(os.stat(state_file).st_mode & 0o777, 0o600)
+            with open(state_file, "r", encoding="utf-8") as sf:
+                raw_disk = sf.read()
+            self.assertNotIn(csecret, raw_disk)
+            self.assertIn(hashlib.sha256(csecret.encode("utf-8")).hexdigest(), raw_disk)
+            listed = list_oauth_clients(state_file)
+            self.assertEqual(len(listed), 1)
+            self.assertTrue(listed[0].get("static"))
+
+            # Start server with a different/Tailscale issuer — static client (issuer="*") must load
+            issuer = "https://staticbox.tailnet.ts.net"
+            ctx = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx)
+            oauth = LocalOAuth2Provider(issuer=issuer, state_path=state_file)
+            srv = SilisMCPServer(context=ctx, port=0, oauth_provider=oauth)
+            port = srv.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                gemini_redir = "https://oauth-redirect.googleusercontent.com/r/manual"
+
+                # Disallowed redirect host must be rejected (400)
+                c.request(
+                    "GET",
+                    f"/oauth/authorize?client_id={urllib.parse.quote(cid)}"
+                    f"&redirect_uri={urllib.parse.quote('https://evil.example/cb')}&state=s0",
+                )
+                r_bad_redir = c.getresponse()
+                self.assertEqual(r_bad_redir.status, 400)
+                r_bad_redir.read()
+
+                # 1. Confidential static flow WITHOUT PKCE -> Authorization: Basic on /oauth/token
+                c.request(
+                    "GET",
+                    f"/oauth/authorize?client_id={urllib.parse.quote(cid)}"
+                    f"&redirect_uri={urllib.parse.quote(gemini_redir)}"
+                    f"&resource={urllib.parse.quote(issuer + '/mcp')}&state=s1",
+                )
+                html_1 = c.getresponse().read().decode("utf-8")
+                csrf_1 = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_1).group(1)
+
+                c.request(
+                    "POST",
+                    "/oauth/authorize",
+                    body=urllib.parse.urlencode({
+                        "client_id": cid,
+                        "redirect_uri": gemini_redir,
+                        "resource": f"{issuer}/mcp",
+                        "state": "s1",
+                        "pin": oauth.pin_digits,
+                        "csrf_token": csrf_1,
+                        "accept_risk": "on",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_auth1 = c.getresponse()
+                self.assertEqual(r_auth1.status, 302)
+                code1 = urllib.parse.parse_qs(urllib.parse.urlparse(r_auth1.getheader("Location")).query)["code"][0]
+                r_auth1.read()
+
+                # Wrong client_secret -> 401
+                bad_basic = base64.b64encode(f"{cid}:wrong_secret".encode("utf-8")).decode("ascii")
+                c.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "authorization_code",
+                        "code": code1,
+                        "redirect_uri": gemini_redir,
+                        "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Authorization": f"Basic {bad_basic}"},
+                )
+                r_bad_sec = c.getresponse()
+                self.assertEqual(r_bad_sec.status, 401)
+                r_bad_sec.read()
+
+                # Re-authorize and exchange with valid Authorization: Basic
+                oauth._pin_used = False
+                c.request(
+                    "GET",
+                    f"/oauth/authorize?client_id={urllib.parse.quote(cid)}"
+                    f"&redirect_uri={urllib.parse.quote(gemini_redir)}"
+                    f"&resource={urllib.parse.quote(issuer + '/mcp')}&state=s2",
+                )
+                html_2 = c.getresponse().read().decode("utf-8")
+                csrf_2 = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_2).group(1)
+                c.request(
+                    "POST",
+                    "/oauth/authorize",
+                    body=urllib.parse.urlencode({
+                        "client_id": cid,
+                        "redirect_uri": gemini_redir,
+                        "resource": f"{issuer}/mcp",
+                        "state": "s2",
+                        "pin": oauth.pin_digits,
+                        "csrf_token": csrf_2,
+                        "accept_risk": "on",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_auth2 = c.getresponse()
+                self.assertEqual(r_auth2.status, 302)
+                code2 = urllib.parse.parse_qs(urllib.parse.urlparse(r_auth2.getheader("Location")).query)["code"][0]
+                r_auth2.read()
+
+                good_basic = base64.b64encode(
+                    f"{urllib.parse.quote_plus(cid)}:{urllib.parse.quote_plus(csecret)}".encode("utf-8")
+                ).decode("ascii")
+                c.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "authorization_code",
+                        "code": code2,
+                        "redirect_uri": gemini_redir,
+                        "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded", "Authorization": f"Basic {good_basic}"},
+                )
+                r_tok2 = c.getresponse()
+                self.assertEqual(r_tok2.status, 200)
+                tok2 = json.loads(r_tok2.read().decode("utf-8"))
+
+                c.request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok2['access_token']}"},
+                )
+                r_mcp2 = c.getresponse()
+                self.assertEqual(r_mcp2.status, 200)
+                r_mcp2.read()
+
+                # 2. Static flow WITH PKCE + client_secret_post
+                verifier = "static_pkce_verifier_123456789012345678901234567890"
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+                oauth._pin_used = False
+                c.request(
+                    "GET",
+                    f"/oauth/authorize?client_id={urllib.parse.quote(cid)}"
+                    f"&redirect_uri={urllib.parse.quote(gemini_redir)}"
+                    f"&code_challenge={urllib.parse.quote(challenge)}&code_challenge_method=S256"
+                    f"&resource={urllib.parse.quote(issuer + '/mcp')}&state=s3",
+                )
+                html_3 = c.getresponse().read().decode("utf-8")
+                csrf_3 = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_3).group(1)
+                c.request(
+                    "POST",
+                    "/oauth/authorize",
+                    body=urllib.parse.urlencode({
+                        "client_id": cid,
+                        "redirect_uri": gemini_redir,
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                        "resource": f"{issuer}/mcp",
+                        "state": "s3",
+                        "pin": oauth.pin_digits,
+                        "csrf_token": csrf_3,
+                        "accept_risk": "on",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_auth3 = c.getresponse()
+                self.assertEqual(r_auth3.status, 302)
+                code3 = urllib.parse.parse_qs(urllib.parse.urlparse(r_auth3.getheader("Location")).query)["code"][0]
+                r_auth3.read()
+
+                c.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "authorization_code",
+                        "code": code3,
+                        "client_id": cid,
+                        "client_secret": csecret,
+                        "redirect_uri": gemini_redir,
+                        "code_verifier": verifier,
+                        "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_tok3 = c.getresponse()
+                self.assertEqual(r_tok3.status, 200)
+                tok3 = json.loads(r_tok3.read().decode("utf-8"))
+
+                c.request(
+                    "POST",
+                    "/mcp",
+                    body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok3['access_token']}"},
+                )
+                r_mcp3 = c.getresponse()
+                self.assertEqual(r_mcp3.status, 200)
+                r_mcp3.read()
+                c.close()
+            finally:
+                srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

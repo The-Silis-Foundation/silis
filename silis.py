@@ -3889,6 +3889,9 @@ if __name__ == "__main__":
     mcp_accept_remote_risk = False
     mcp_list_clients = False
     mcp_revoke_clients = False
+    mcp_create_client = False
+    mcp_client_name = "manual-ai-client"
+    mcp_redirect_uris = []
     argv_copy = list(sys.argv[1:])
     idx = 0
     while idx < len(argv_copy):
@@ -3920,6 +3923,17 @@ if __name__ == "__main__":
         elif arg == "--revoke-clients":
             mcp_revoke_clients = True
             argv_copy.pop(idx)
+        elif arg == "--create-client":
+            mcp_create_client = True
+            argv_copy.pop(idx)
+        elif arg == "--client-name" and idx + 1 < len(argv_copy):
+            mcp_client_name = argv_copy[idx + 1]
+            argv_copy.pop(idx)
+            argv_copy.pop(idx)
+        elif arg == "--redirect-uri" and idx + 1 < len(argv_copy):
+            mcp_redirect_uris.append(argv_copy[idx + 1])
+            argv_copy.pop(idx)
+            argv_copy.pop(idx)
         elif arg == "--public-url" and idx + 1 < len(argv_copy):
             mcp_public_url = argv_copy[idx + 1].rstrip("/")
             argv_copy.pop(idx)
@@ -3950,6 +3964,29 @@ if __name__ == "__main__":
         else:
             idx += 1
 
+    if mcp_create_client:
+        from core.mcp.oauth import create_static_oauth_client
+        try:
+            created = create_static_oauth_client(
+                client_name=mcp_client_name,
+                redirect_uris=mcp_redirect_uris,
+                allowed_ai_hosts=mcp_allow_ai_hosts,
+            )
+        except Exception as exc:
+            print(f"[SILIS-MCP ERROR] Failed to create static OAuth client: {exc}", file=sys.stderr)
+            sys.exit(1)
+        policy = (
+            f"pinned={created['redirect_uris']}"
+            if created["redirect_uris"]
+            else "ALLOWED_AI_HOSTS (https://)"
+        )
+        print("[SILIS-MCP] Created static remote OAuth 2.1 client:")
+        print(f"  Client ID:       {created['client_id']}")
+        print(f"  Client Secret:   {created['client_secret']}  (shown ONCE; only SHA-256 hash stored on disk)")
+        print(f"  Client Name:     {created['client_name']}")
+        print(f"  Redirect Policy: {policy}")
+        print(f"  State File:      {created['state_path']}")
+        sys.exit(0)
     if mcp_list_clients:
         from core.mcp.oauth import default_oauth_state_path, list_oauth_clients
         clients = list_oauth_clients()
@@ -3958,7 +3995,13 @@ if __name__ == "__main__":
         else:
             print(f"[SILIS-MCP] Paired remote OAuth clients ({len(clients)}) in {default_oauth_state_path()}:")
             for c in clients:
-                print(f"  - {c.get('client_id')}  name={c.get('client_name')!r}  issuer={c.get('issuer')}  redirects={c.get('redirect_uris')}")
+                kind = "static" if c.get("static") else "dcr"
+                rmode = (
+                    f"redirects={c.get('redirect_uris')}"
+                    if c.get("redirect_uris")
+                    else ("redirects=ALLOWED_AI_HOSTS" if c.get("allow_ai_hosts") else "redirects=[]")
+                )
+                print(f"  - {c.get('client_id')}  kind={kind}  name={c.get('client_name')!r}  issuer={c.get('issuer')}  {rmode}")
         sys.exit(0)
     if mcp_revoke_clients:
         from core.mcp.oauth import default_oauth_state_path, revoke_oauth_clients

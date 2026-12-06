@@ -41,6 +41,75 @@ def _sha256_hex(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _atomic_write_oauth_state(path: str, payload: Dict[str, Any]) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def create_static_oauth_client(
+    client_name: str = "manual-ai-client",
+    redirect_uris: Optional[List[str]] = None,
+    state_path: Optional[str] = None,
+    allowed_ai_hosts: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """Provisions a persistent static confidential OAuth 2.1 client (stores ONLY sha256(client_secret))."""
+    validated_redirects: List[str] = []
+    for u in (redirect_uris or []):
+        validated_redirects.append(validate_ai_redirect_uri(str(u), extra_hosts=allowed_ai_hosts))
+
+    cid = f"silis_client_{secrets.token_hex(8)}"
+    csecret = f"silis_sec_{secrets.token_urlsafe(24)}"
+    rec: Dict[str, Any] = {
+        "client_id": cid,
+        "client_name": str(client_name or "manual-ai-client")[:120],
+        "client_secret_hash": _sha256_hex(csecret),
+        "token_endpoint_auth_method": "client_secret_any",
+        "static": True,
+        "issuer": "*",
+        "redirect_uris": validated_redirects,
+        "allow_ai_hosts": len(validated_redirects) == 0,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "created_at": time.time(),
+    }
+    path = default_oauth_state_path(state_path)
+    data: Dict[str, Any] = {"schema_version": 1, "clients": {}, "access_tokens": {}, "refresh_tokens": {}}
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data.update(loaded)
+        except Exception:
+            pass
+    if not isinstance(data.get("clients"), dict):
+        data["clients"] = {}
+    data["clients"][cid] = rec
+    _atomic_write_oauth_state(path, data)
+    return {
+        "client_id": cid,
+        "client_secret": csecret,
+        "client_name": rec["client_name"],
+        "redirect_uris": validated_redirects,
+        "allow_ai_hosts": rec["allow_ai_hosts"],
+        "static": True,
+        "state_path": path,
+    }
+
+
 def list_oauth_clients(state_path: Optional[str] = None) -> List[Dict[str, Any]]:
     path = default_oauth_state_path(state_path)
     if not os.path.isfile(path):
@@ -136,7 +205,7 @@ class LocalOAuth2Provider:
         for cid, rec in (raw.get("clients") or {}).items():
             if not isinstance(rec, dict):
                 continue
-            if rec.get("issuer") == self.issuer:
+            if rec.get("issuer") in (self.issuer, "*"):
                 self._clients[cid] = rec
                 restored_clients += 1
             else:
@@ -189,21 +258,7 @@ class LocalOAuth2Provider:
             "access_tokens": at_out,
             "refresh_tokens": rt_out,
         }
-        parent = os.path.dirname(self.state_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp = self.state_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self.state_path)
-        try:
-            os.chmod(self.state_path, 0o600)
-        except OSError:
-            pass
+        _atomic_write_oauth_state(self.state_path, payload)
 
     def _rotate_pin_locked(self) -> None:
         self.pin_digits, self.pin_display = _generate_pairing_code()
@@ -216,6 +271,21 @@ class LocalOAuth2Provider:
             "authorization_servers": [self.issuer],
             "bearer_methods_supported": ["header"],
         }
+
+    def create_static_client(
+        self,
+        client_name: str = "manual-ai-client",
+        redirect_uris: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            res = create_static_oauth_client(
+                client_name=client_name,
+                redirect_uris=redirect_uris,
+                state_path=self.state_path,
+                allowed_ai_hosts=self.allowed_ai_hosts,
+            )
+            self._load_state()
+            return res
 
     def authorization_server_metadata(self) -> Dict[str, Any]:
         return {
@@ -403,13 +473,21 @@ responsibility for all security and operational risk.
             client = self._clients.get(cid)
             if not client:
                 return 400, self.render_authorize_page(form, "Unknown client_id."), None
-            if redir not in client.get("redirect_uris", []):
+            pinned_redirects = client.get("redirect_uris") or []
+            if pinned_redirects:
+                if redir not in pinned_redirects:
+                    return 400, self.render_authorize_page(form, "redirect_uri mismatch."), None
+            elif not client.get("allow_ai_hosts"):
                 return 400, self.render_authorize_page(form, "redirect_uri mismatch."), None
+            is_confidential = bool(client.get("client_secret_hash"))
 
         if form.get("accept_risk") != "on":
             return 400, self.render_authorize_page(form, "You must check the AGPLv3 risk acknowledgement box to authorize."), None
 
-        if not challenge or method != "S256":
+        if challenge:
+            if method != "S256":
+                return 400, self.render_authorize_page(form, "PKCE code_challenge_method must be S256."), None
+        elif not is_confidential:
             return 400, self.render_authorize_page(form, "PKCE S256 code_challenge required."), None
 
         try:
@@ -447,6 +525,7 @@ responsibility for all security and operational risk.
         resource: str,
         scope: str = "",
         preserve_refresh_token: Optional[str] = None,
+        redirect_uri: str = "",
     ) -> Dict[str, Any]:
         now = time.time()
         access_tok = secrets.token_urlsafe(32)
@@ -468,6 +547,7 @@ responsibility for all security and operational risk.
                 "issuer": self.issuer,
                 "resource": resource,
                 "scope": scope,
+                "redirect_uri": redirect_uri,
                 "issued_at": now,
                 "expires_at": now + _REFRESH_TTL_S,
             }
@@ -505,9 +585,12 @@ responsibility for all security and operational risk.
             return False
         return hmac.compare_digest(_sha256_hex(presented_secret), str(expected_hash))
 
-    def _is_google_redirect_client_locked(self, client_id: str) -> bool:
+    def _is_google_redirect_client_locked(self, client_id: str, redirect_uri: str = "") -> bool:
         client = self._clients.get(client_id) or {}
-        for u in client.get("redirect_uris", []):
+        cands = list(client.get("redirect_uris", []))
+        if redirect_uri:
+            cands.append(redirect_uri)
+        for u in cands:
             host = (urllib.parse.urlparse(str(u)).hostname or "").lower()
             if host in _GOOGLE_OAUTH_REDIRECT_HOSTS:
                 return True
@@ -545,7 +628,7 @@ responsibility for all security and operational risk.
                         return 400, {"error": "invalid_target", "error_description": str(exc)}
                     if resource.strip().rstrip("/") != rrec.get("resource"):
                         return 400, {"error": "invalid_target", "error_description": "resource mismatch."}
-                keep_rt = self._is_google_redirect_client_locked(rec_cid)
+                keep_rt = self._is_google_redirect_client_locked(rec_cid, str(rrec.get("redirect_uri") or ""))
                 if keep_rt:
                     rrec["expires_at"] = now + _REFRESH_TTL_S
                 else:
@@ -555,6 +638,7 @@ responsibility for all security and operational risk.
                     resource=str(rrec.get("resource") or self.expected_resource),
                     scope=str(rrec.get("scope") or ""),
                     preserve_refresh_token=rt if keep_rt else None,
+                    redirect_uri=str(rrec.get("redirect_uri") or ""),
                 )
             return 200, tok_resp
 
@@ -597,6 +681,7 @@ responsibility for all security and operational risk.
             tok_resp = self._mint_tokens_locked(
                 client_id=cid,
                 resource=rec.get("resource") or self.expected_resource,
+                redirect_uri=redir,
             )
         return 200, tok_resp
 

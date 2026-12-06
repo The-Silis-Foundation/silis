@@ -311,6 +311,8 @@ def handle_cli(args_list):
             "  silis -mcp --tunnel [-p PORT] [--headless]           Expose HTTPS MCP via Tailscale Funnel (OAuth 2.1 + 8-char PIN)\n"
             "         [--public-url URL] [--workspace-root DIR]     Optional custom HTTPS URL & remote workspace jail\n"
             "         [--allow-ai-host HOST]... [--allow-remote-tcl] [--accept-remote-risk]\n"
+            "  silis -mcp --create-client [--client-name NAME] [--redirect-uri URL]...\n"
+            "                                                     Provision static Client ID + Secret (hashed on disk)\n"
             "  silis -mcp --list-clients | --revoke-clients        List or revoke persisted remote OAuth 2.1 clients\n"
             "  silis --mcp-bridge URL [--mcp-token TOKEN]           Stdio-to-HTTP JSON-RPC relay for stdio MCP clients\n"
             "  silis --install-sdk                                  Install host Python SDK bridge (silis.pth) & CLI symlink\n"

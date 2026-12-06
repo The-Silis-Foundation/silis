@@ -372,11 +372,13 @@ class SilisMCPServer:
                 if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp") and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
+                    print(f"[REMOTE-MCP] GET {path} -> 200", file=sys.stderr, flush=True)
                     self._send_json(200, mcp_srv.oauth_provider.protected_resource_metadata())
                     return
                 if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration") and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
+                    print(f"[REMOTE-MCP] GET {path} -> 200", file=sys.stderr, flush=True)
                     self._send_json(200, mcp_srv.oauth_provider.authorization_server_metadata())
                     return
                 if path == "/oauth/authorize" and mcp_srv.oauth_provider:
@@ -388,8 +390,10 @@ class SilisMCPServer:
                         try:
                             validate_ai_redirect_uri(redir, extra_hosts=mcp_srv.oauth_provider.allowed_ai_hosts)
                         except Exception as exc:
+                            print(f"[REMOTE-MCP] GET /oauth/authorize -> 400: {exc}", file=sys.stderr, flush=True)
                             self._send_html(400, mcp_srv.oauth_provider.render_authorize_page(q, str(exc)))
                             return
+                    print(f"[REMOTE-MCP] GET /oauth/authorize -> 200", file=sys.stderr, flush=True)
                     self._send_html(200, mcp_srv.oauth_provider.render_authorize_page(q))
                     return
 
@@ -471,7 +475,9 @@ class SilisMCPServer:
                     if path == "/oauth/register":
                         try:
                             reg_in = json.loads(body_bytes.decode("utf-8") or "{}")
-                            self._send_json(201, mcp_srv.oauth_provider.register_client(reg_in))
+                            reg_out = mcp_srv.oauth_provider.register_client(reg_in)
+                            print(f"[REMOTE-MCP] POST /oauth/register -> 201 (client_id={reg_out.get('client_id')})", file=sys.stderr, flush=True)
+                            self._send_json(201, reg_out)
                         except Exception as exc:
                             print(f"[REMOTE-MCP] /oauth/register rejected (400): {exc}", file=sys.stderr, flush=True)
                             self._send_json(400, {"error": "invalid_client_metadata", "error_description": str(exc)})
@@ -486,6 +492,7 @@ class SilisMCPServer:
                         form = {k: v[0] for k, v in urllib.parse.parse_qs(body_bytes.decode("utf-8", errors="replace")).items()}
                     if path == "/oauth/authorize":
                         code_st, html_out, redir_loc = mcp_srv.oauth_provider.handle_authorize_post(form)
+                        print(f"[REMOTE-MCP] POST /oauth/authorize -> {code_st}", file=sys.stderr, flush=True)
                         if code_st == 302 and redir_loc:
                             self.send_response(302)
                             self.send_header("Location", redir_loc)
@@ -499,10 +506,13 @@ class SilisMCPServer:
                         st_code, tok_body = mcp_srv.oauth_provider.exchange_token(form, auth_header=auth_hdr)
                         if st_code >= 400:
                             print(f"[REMOTE-MCP] /oauth/token rejected ({st_code}): {tok_body.get('error')}: {tok_body.get('error_description', '')}", file=sys.stderr, flush=True)
+                        else:
+                            print(f"[REMOTE-MCP] POST /oauth/token -> {st_code}", file=sys.stderr, flush=True)
                         self._send_json(st_code, tok_body)
                         return
                     if path == "/oauth/revoke":
                         st_code, rev_body = mcp_srv.oauth_provider.revoke_token(form, auth_header=auth_hdr)
+                        print(f"[REMOTE-MCP] POST /oauth/revoke -> {st_code}", file=sys.stderr, flush=True)
                         self._send_json(st_code, rev_body)
                         return
 
