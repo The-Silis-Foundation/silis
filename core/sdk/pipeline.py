@@ -3447,12 +3447,29 @@ class Pipeline:
         # Pre-FPS integer-DBU geometric validator (pad-ring capacity, grid alignment, halo+channel, rectilinear domains)
         self._validate_fps_geometry(macros, regions, fp_blockages, [core_x1, core_y1, core_x2, core_y2], [0.0, 0.0, die_w, die_h], self._spec_fps.get("iopins", {}).get("mode", "macro"), self._spec_fps.get("floorplan", {}))
         # Pre-FPS macro LEF/LIB existence check to prevent OpenROAD ORD-2013 / no network linked
+        import glob as _glob
+        _proj_macro_lefs, _proj_macro_libs = self.project.get_macro_lefs_and_libs() if hasattr(self.project, "get_macro_lefs_and_libs") else ([], [])
+        _pdk_name = str(getattr(self.project, "pdk", "sky130A") or "sky130A")
         for m in macros:
             m_master = str(m.get("cell") or m.get("master") or "")
             if m_master:
-                _cache_dir = os.path.expanduser(f"~/.silis/macrocache/sky130/{m_master}")
-                m_lefs = [p for p in (list(getattr(self.project, "macro_lefs", [])) + list(getattr(self.project, "extra_lefs", [])) + [os.path.join(_cache_dir, f"{m_master}.lef")]) if m_master in os.path.basename(p) and os.path.isfile(p)]
-                m_libs = [p for p in (list(getattr(self.project, "macro_libs", [])) + list(getattr(self.project, "extra_libs", [])) + [os.path.join(_cache_dir, "lib", f"{m_master}__tt_025C_1v80.lib")]) if m_master in os.path.basename(p) and os.path.isfile(p)]
+                _cache_dirs = [
+                    os.path.expanduser(f"~/.silis/macrocache/{_pdk_name}/openram/{m_master}"),
+                    os.path.expanduser(f"~/.silis/macrocache/{_pdk_name}/{m_master}"),
+                    os.path.expanduser(f"~/.silis/macrocache/sky130A/openram/{m_master}"),
+                    os.path.expanduser(f"~/.silis/macrocache/sky130/{m_master}"),
+                ]
+                _lef_cands = list(_proj_macro_lefs) + list(getattr(self.project, "macro_lefs", [])) + list(getattr(self.project, "extra_lefs", []))
+                _lib_cands = list(_proj_macro_libs) + list(getattr(self.project, "macro_libs", [])) + list(getattr(self.project, "extra_libs", []))
+                for _cd in _cache_dirs:
+                    _lef_cands.append(os.path.join(_cd, f"{m_master}.lef"))
+                    _lib_cands.append(os.path.join(_cd, f"{m_master}.lib"))
+                    _lib_cands.append(os.path.join(_cd, "lib", f"{m_master}__tt_025C_1v80.lib"))
+                    if os.path.isdir(_cd):
+                        _lef_cands.extend(_glob.glob(os.path.join(_cd, "**", f"{m_master}*.lef"), recursive=True))
+                        _lib_cands.extend(_glob.glob(os.path.join(_cd, "**", f"{m_master}*.lib"), recursive=True))
+                m_lefs = [p for p in _lef_cands if m_master in os.path.basename(p) and os.path.isfile(p)]
+                m_libs = [p for p in _lib_cands if m_master in os.path.basename(p) and os.path.isfile(p)]
                 if not m_lefs:
                     raise PipelineStateError(f"Pre-FPS macro LEF missing for master '{m_master}'. Compile or import macro before run_fps().")
                 if not m_libs:

@@ -433,6 +433,60 @@ def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
     }
 
 
+def hydrate_upf_into_flow(proj: Any, pipe: Any, upf_path: str, stage_into_flow: bool = True) -> List[Any]:
+    """Parse a UPF file into PowerNetwork, fp.power_domains, domain_areas.tcl, and pipe._configured_power_domains."""
+    if not upf_path or not os.path.isfile(upf_path):
+        return []
+    from core.sdk.def_inspector import DefInspector
+    parsed = DefInspector.__new__(DefInspector).parse_upf(upf_path)
+    pnet = proj.get_power_network()
+    for dname, dinfo in (parsed.get("domains") or {}).items():
+        volt = float(dinfo.get("voltage", 1.80) or 1.80)
+        elems = list(dinfo.get("elements") or [])
+        pd = pnet.get_domain(dname) if hasattr(pnet, "get_domain") else None
+        if pd is None:
+            pd = pnet.create_domain(dname, primary_voltage=volt, elements=elems)
+        else:
+            pd.set_primary_voltage(volt)
+            for el in elems:
+                if el not in getattr(pd, "elements", []):
+                    pd.add_element(el)
+        if dinfo.get("switched"):
+            if hasattr(pd, "enable_physical_power_switches"):
+                pd.enable_physical_power_switches(True)
+        else:
+            pd.enable_physical_switch = False
+            pd.power_switch_cell = None
+            if hasattr(pd, "power_switch_master"):
+                pd.power_switch_master = None
+    for iso in parsed.get("isolations") or []:
+        dname = iso.get("domain")
+        pd = pnet.get_domain(dname) if (dname and hasattr(pnet, "get_domain")) else None
+        if pd is not None:
+            pd.add_isolation_rule(clamp_value=int(iso.get("clamp", 0)))
+    for ls in parsed.get("level_shifters") or []:
+        dname = ls.get("domain")
+        pd = pnet.get_domain(dname) if (dname and hasattr(pnet, "get_domain")) else None
+        if pd is not None:
+            rule_txt = str(ls.get("rule") or "")
+            dir_val = "output" if "outputs" in rule_txt else ("input" if "inputs" in rule_txt else "both")
+            pd.add_level_shifter_rule(sink_domain="PD_TOP", direction=dir_val)
+
+    doms = list(pnet.domains.values()) if isinstance(getattr(pnet, "domains", None), dict) else list(getattr(pnet, "domains", []) or [])
+    if stage_into_flow:
+        os.makedirs(proj.power_dir, exist_ok=True)
+        pnet.export_domain_areas_tcl(os.path.join(proj.power_dir, "domain_areas.tcl"))
+        if doms:
+            pipe._configured_power_domains = doms
+            try:
+                fp = proj.get_floorplan()
+                if fp is not None:
+                    fp.power_domains = doms
+            except Exception:
+                pass
+    return doms
+
+
 def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     from core.pdkmanagers.pdk.manager import SSAForge, PDKCapabilityError, PDKConfigError
 
@@ -451,6 +505,7 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
 
     prev_upf = _read_prev_text_safe(dest)
     raw_content = args.get("content")
+    stage_flag = bool(args.get("stage_into_flow", True))
     if raw_content is not None:
         upf_text = str(raw_content)
         if getattr(ctx, "remote_mode", False):
@@ -458,6 +513,7 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
             validate_remote_tcl(upf_text, source="write_upf")
         wmeta = atomic_write_text(proj.root_dir, dest, upf_text, overwrite=bool(args.get("overwrite", True)))
         proj.import_upf(dest, copy=False)
+        hydrate_upf_into_flow(proj, pipe, dest, stage_into_flow=stage_flag)
     else:
         pnet = proj.get_power_network()
         for dom in args.get("domains") or []:
@@ -486,11 +542,17 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
             "line_count": len(upf_text.splitlines()),
         }
         proj.import_upf(dest, copy=False)
-        if bool(args.get("stage_into_flow", True)):
+        if stage_flag:
             pnet.export_domain_areas_tcl(os.path.join(proj.power_dir, "domain_areas.tcl"))
             doms = list(pnet.domains.values()) if isinstance(getattr(pnet, "domains", None), dict) else list(getattr(pnet, "domains", []) or [])
             if doms:
                 pipe._configured_power_domains = doms
+                try:
+                    fp = proj.get_floorplan()
+                    if fp is not None:
+                        fp.power_domains = doms
+                except Exception:
+                    pass
 
     inst_warnings: List[str] = []
     if bool(args.get("validate_instances", True)):

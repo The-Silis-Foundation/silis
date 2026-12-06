@@ -95,6 +95,55 @@ def _select_mcmm_corners(
     return mcmm
 
 
+def _extract_upf_keep_modules(root: str, upf_path: Optional[str] = None, macros: Optional[List[str]] = None) -> Tuple[bool, List[str]]:
+    """Detect project UPF file and resolve UPF -elements instances to child RTL module names."""
+    cand_upf = upf_path
+    if not cand_upf or not os.path.isfile(cand_upf):
+        proj_json = os.path.join(root, "silis.silisproj")
+        if os.path.isfile(proj_json):
+            try:
+                import json
+                with open(proj_json, "r", encoding="utf-8") as f:
+                    pj = json.load(f)
+                cand_upf = pj.get("upf_file") or ""
+            except Exception:
+                cand_upf = ""
+    if not cand_upf or not os.path.isfile(cand_upf):
+        upfs = sorted(glob.glob(os.path.join(root, "power", "*.upf")))
+        cand_upf = upfs[0] if upfs else ""
+    if not cand_upf or not os.path.isfile(cand_upf):
+        return False, list(macros or [])
+
+    inst_names = set()
+    try:
+        with open(cand_upf, "r", errors="ignore") as f:
+            upf_txt = f.read()
+        for m in re.finditer(r"-elements\s+\{([^}]+)\}", upf_txt):
+            for tok in m.group(1).split():
+                leaf = tok.split("/")[-1].strip()
+                if leaf and leaf != "." and "*" not in leaf:
+                    inst_names.add(leaf)
+    except Exception:
+        pass
+
+    keep_mods = set(macros or [])
+    if inst_names:
+        try:
+            from core.mcp.rtl_ast import parse_file_ast
+            for vf in sorted(glob.glob(os.path.join(root, "rtl", "**", "*.v"), recursive=True) + glob.glob(os.path.join(root, "rtl", "**", "*.sv"), recursive=True)):
+                try:
+                    ast_i = parse_file_ast(vf, max_depth=2)
+                    for nd in ast_i.get("nodes", []):
+                        for c in nd.get("children", []):
+                            if c.get("kind") == "instance" and c.get("name") in inst_names and c.get("master"):
+                                keep_mods.add(str(c["master"]))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return True, sorted(keep_mods)
+
+
 def build_ssa_synthesis_scripts(
     root: str,
     base: str,
@@ -104,6 +153,8 @@ def build_ssa_synthesis_scripts(
     read_cmd: str,
     macros: Optional[List[str]] = None,
     flatten: bool = False,
+    preserve_hierarchy: bool = False,
+    upf_file: Optional[str] = None,
 ) -> Tuple[str, str, str]:
     """
     Builds SSA-backed (ys_script, sta_tcl, abs_sdc) for Yosys + OpenSTA.
@@ -133,12 +184,16 @@ def build_ssa_synthesis_scripts(
                 latch_techmap_cmd = f"techmap -map {cand}\n        "
                 break
 
+    has_upf, keep_mods = _extract_upf_keep_modules(root, upf_path=upf_file, macros=macros)
+    keep_hier = bool(preserve_hierarchy or has_upf)
     synth_lib_path = _filter_dont_use_liberty(root, typ_lib, canon_pdk)
-    flatten_cmd = "flatten\n        " if flatten else "#flatten\n        "
+    keep_attr_cmds = "".join(f"setattr -set keep_hierarchy 1 {m}\n        " for m in keep_mods) if keep_hier else ""
+    synth_cmd = f"synth -top {base}"
+    flatten_cmd = "flatten\n        " if (flatten and not keep_hier) else "#flatten\n        "
     ys = f"""
         read_liberty -lib {typ_lib}
         {macro_lib_cmds_yosys}{read_cmd}
-        synth -top {base}
+        {keep_attr_cmds}{synth_cmd}
         {latch_techmap_cmd}dfflibmap -liberty {synth_lib_path}
         abc -liberty {synth_lib_path}
         {flatten_cmd}tee -o {os.path.join(root, 'reports', 'area.rpt')} stat -liberty {typ_lib} -json

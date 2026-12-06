@@ -1202,8 +1202,11 @@ class SilisMCPContext:
         t0 = time.time()
         proj, pipe = self._require_project()
         import uuid as _uuid
-        _lock_owner = f"sync_pwr_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "power_intent")
+        _skip_lock = bool(args.get("_skip_lock", False))
+        _lock_owner = None
+        if not _skip_lock:
+            _lock_owner = f"sync_pwr_{_uuid.uuid4().hex[:8]}"
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "power_intent")
         try:
             from core.pdkmanagers.pdk.manager import SSAForge, PDKCapabilityError, PDKConfigError
             _pdk_n = getattr(proj, "pdk", None) or SSAForge.DEFAULT_PDK
@@ -1236,6 +1239,10 @@ class SilisMCPContext:
                 for _attr in ("isolation_rules", "level_shifter_rules", "level_shifters", "power_switches", "switches"):
                     if hasattr(pd, _attr) and isinstance(getattr(pd, _attr), list):
                         getattr(pd, _attr).clear()
+                pd.enable_physical_switch = False
+                pd.power_switch_cell = None
+                if hasattr(pd, "power_switch_master"):
+                    pd.power_switch_master = None
                 if dom.get("area"):
                     pd.set_area(list(dom["area"]))
                 for iso in dom.get("isolation_rules") or []:
@@ -1433,6 +1440,26 @@ class SilisMCPContext:
                 "No RTL files registered on project. Call sources_manage(action='add', kind='rtl', "
                 "filename='<name>.v', content=...) or paths=[...] before running flow_run(steps=['synth'])."
             )
+        if any(str(s).lower() in ("fps", "floorplan") for s in steps):
+            from .fps_tool import discover_netlist_macros
+            nl_macros = discover_netlist_macros(proj)
+            if nl_macros:
+                fp_cur = proj.get_floorplan()
+                placed_names = {getattr(m, "name", None) for m in (fp_cur.get_macros() if fp_cur else [])}
+                for m_spec in ((getattr(pipe, "_spec_fps", {}) or {}).get("floorplan", {}) or {}).get("macros", []) or []:
+                    placed_names.add(m_spec.get("inst") or m_spec.get("name"))
+                missing = [m for m in nl_macros if m["inst"] not in placed_names]
+                if missing:
+                    return {
+                        "ok": False,
+                        "error_code": "UNPLACED_MACROS",
+                        "missing_macros": missing,
+                        "error": (
+                            f"UNPLACED_MACROS: {len(missing)} hard macro instance(s) in netlist have no placed coordinates: "
+                            + ", ".join(f"{m['inst']} ({m['master']}, {m.get('width_um', '?')}x{m.get('height_um', '?')} um)" for m in missing)
+                            + ". Call fps(action='auto_plan', apply=True) before running flow(action='run', steps=['fps', ...])."
+                        ),
+                    }
         wait_s = float(args.get("wait_seconds", 30.0))
 
         def _run(prog, cancel):
@@ -1464,16 +1491,46 @@ class SilisMCPContext:
                         pkg = pipe.export_macro(macro_name=args.get("macro_name") or proj.top_module)
                         extra["export_macro"] = pkg
                     elif step.lower() == "compile_openram":
+                        ws = int(args.get("word_size", 32))
+                        nw = int(args.get("num_words", 128))
                         pkg = pipe.compile_openram(
-                            word_size=int(args.get("word_size", 32)),
-                            num_words=int(args.get("num_words", 128)),
+                            word_size=ws,
+                            num_words=nw,
                             write_size=int(args.get("write_size", 8)),
                             num_rw_ports=int(args.get("num_rw_ports", 1)),
                             num_r_ports=int(args.get("num_r_ports", 0)),
                             num_w_ports=int(args.get("num_w_ports", 0)),
                             macro_name=args.get("macro_name"),
                         )
-                        extra["openram"] = pkg
+                        out_ram = dict(pkg or {}) if isinstance(pkg, dict) else {"result": pkg}
+                        out_ram.setdefault("word_size", ws)
+                        out_ram.setdefault("num_words", nw)
+                        out_ram.setdefault("size_bytes", (ws * nw) // 8)
+                        lef_p = out_ram.get("lef")
+                        if lef_p and os.path.isfile(lef_p):
+                            try:
+                                import re as _re
+                                with open(lef_p, "r", errors="ignore") as _lf:
+                                    _ltxt = _lf.read()
+                                _sm = _re.search(r"\bSIZE\s+([0-9.]+)\s+BY\s+([0-9.]+)\s*;", _ltxt)
+                                if _sm:
+                                    out_ram.setdefault("width_um", float(_sm.group(1)))
+                                    out_ram.setdefault("height_um", float(_sm.group(2)))
+                                _pins = _re.findall(r"^\s*PIN\s+([A-Za-z0-9_\[\]]+)", _ltxt, _re.MULTILINE)
+                                if _pins:
+                                    out_ram.setdefault("ports", _pins)
+                            except Exception:
+                                pass
+                        root_r = os.path.realpath(proj.root_dir)
+                        for k_art in ("lef", "lib", "gds", "spice", "verilog"):
+                            v_art = out_ram.get(k_art)
+                            if v_art and os.path.isabs(str(v_art)):
+                                try:
+                                    if os.path.commonpath([root_r, os.path.realpath(str(v_art))]) == root_r:
+                                        out_ram[k_art] = os.path.relpath(str(v_art), root_r)
+                                except Exception:
+                                    pass
+                        extra["openram"] = out_ram
                     elif step.lower() == "fps":
                         self._run_qt_backend(lambda: pipe.run_fps())
                     elif step.lower() in ("sta", "pat"):
@@ -2154,7 +2211,7 @@ class SilisMCPContext:
         act = args["action"]
         proj, pipe = self._require_project()
         import uuid as _uuid
-        if act in ("declare", "write_tcl", "emit_tcl"):
+        if act in ("declare", "write_tcl", "emit_tcl", "auto_plan"):
             _lock_owner = f"sync_fps_{_uuid.uuid4().hex[:8]}"
             try:
                 self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"fps_{act}")
@@ -2182,7 +2239,8 @@ class SilisMCPContext:
         else:
             res = handle_fps(self, proj, pipe, args)
         gv = res.pop("gui_view", None)
-        return self._canonical_envelope("fps", act, t0, data=self._strip_legacy_meta(res), gui_view=gv)
+        warns = res.pop("warnings", [])
+        return self._canonical_envelope("fps", act, t0, data=self._strip_legacy_meta(res), warnings=warns, gui_view=gv)
 
     def _c_flow(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
@@ -2420,13 +2478,16 @@ class SilisMCPContext:
                 },
             }, ["action"]), self._c_rtl_verify),
             "fps": (
-                "Declarative Floorplan Synthesis (FullFlowConfig + silis_fp.tcl): declare full/tab spec, inspect config, emit_tcl, "
+                "Declarative Floorplan Synthesis (FullFlowConfig + silis_fp.tcl): declare full/tab spec, auto_plan (deterministic macro + UPF domain legalizer), inspect config, emit_tcl, "
                 "write_tcl (Silis FP Tcl directives: initialize_floorplan, create_fence, create_region, place_pins, add_global_connection, "
                 "define_pdn_grid, add_pdn_ring, add_pdn_stripe, tapcell), or query budget (density|core_budget|domain_util|fence_region|spatial).",
                 _obj({
-                    "action": {"type": "string", "enum": ["declare", "inspect", "emit_tcl", "write_tcl", "budget"]},
+                    "action": {"type": "string", "enum": ["declare", "inspect", "emit_tcl", "write_tcl", "budget", "auto_plan"]},
                     "section": {"type": "string", "enum": ["all", "floorplan", "io", "power", "pdn", "stages"]},
                     "spec": {"type": "object"}, "dry_run": {"type": "boolean"},
+                    "mode": {"type": "string", "enum": ["auto", "chip", "block"]},
+                    "target_util": {"type": "number"}, "apply": {"type": "boolean"},
+                    "pad_ring_margin": {"type": "number"},
                     "target": {"type": "string", "enum": ["fp", "place", "cts", "route", "fill", "dft"]},
                     "content": {"type": "string"},
                     "kind": {"type": "string", "enum": ["density", "core_budget", "domain_util", "fence_region", "spatial"]},
@@ -2449,9 +2510,12 @@ class SilisMCPContext:
                 "wait_seconds": {"type": "number"}, "step_options": {"type": "object"},
                 "job_id": {"type": "string"}, "timeout_s": {"type": "number"}, "tail_lines": {"type": "integer"},
                 "stage": {"type": "string"}, "allow_unplaced": {"type": "boolean"},
-                "macro_name": {"type": "string"}, "word_size": {"type": "integer"}, "num_words": {"type": "integer"},
-                "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"}, "num_r_ports": {"type": "integer"},
-                "num_w_ports": {"type": "integer"},
+                "macro_name": {"type": "string", "description": "Optional OpenRAM or export_macro target name."},
+                "word_size": {"type": "integer", "description": "OpenRAM word width in bits (e.g. 32)."},
+                "num_words": {"type": "integer", "description": "OpenRAM word depth (e.g. 256 for 1 KB at 32-bit, 128 for 512 B at 32-bit)."},
+                "write_size": {"type": "integer", "description": "OpenRAM write mask granularity in bits (default 8)."},
+                "num_rw_ports": {"type": "integer", "description": "OpenRAM read/write ports (default 1)."},
+                "num_r_ports": {"type": "integer"}, "num_w_ports": {"type": "integer"},
             }, ["action"]), self._c_flow),
             "debug": ("Inspect QoR, netlist hierarchy, EDA error codes, and DefInspector physical DEF checks.", _obj({
                 "action": {"type": "string", "enum": [
@@ -2599,9 +2663,12 @@ class SilisMCPContext:
                 "steps": {"type": "array", "items": {"type": "string", "enum": _flow_step_enum}},
                 "wait_seconds": {"type": "number"},
                 "step_options": {"type": "object"},
-                "macro_name": {"type": "string"}, "word_size": {"type": "integer"}, "num_words": {"type": "integer"},
-                "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"}, "num_r_ports": {"type": "integer"},
-                "num_w_ports": {"type": "integer"},
+                "macro_name": {"type": "string", "description": "Optional OpenRAM or export_macro target name."},
+                "word_size": {"type": "integer", "description": "OpenRAM word width in bits (e.g. 32)."},
+                "num_words": {"type": "integer", "description": "OpenRAM word depth (e.g. 256 for 1 KB at 32-bit, 128 for 512 B at 32-bit)."},
+                "write_size": {"type": "integer", "description": "OpenRAM write mask granularity in bits (default 8)."},
+                "num_rw_ports": {"type": "integer", "description": "OpenRAM read/write ports (default 1)."},
+                "num_r_ports": {"type": "integer"}, "num_w_ports": {"type": "integer"},
             }, ["steps"]), self._t_flow_run),
             "job_control": ("Inspect, wait on, tail, list, or cancel/kill asynchronous EDA jobs.", _obj({
                 "action": {"type": "string", "enum": ["status", "wait", "list", "cancel", "kill"]},

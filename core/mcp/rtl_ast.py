@@ -204,7 +204,7 @@ def _parse_hdl_structural(path: str, text: str, max_depth: int = 2) -> Dict[str,
                     "signature": lines[ts - 1].strip(),
                 })
 
-            # Module instances (depth >= 2)
+            # Module instances (depth >= 2) with balanced-parenthesis #(...) parameter skip
             _kw_skip = {
                 "module", "endmodule", "input", "output", "inout", "wire", "reg", "logic",
                 "assign", "always", "always_ff", "always_comb", "always_latch", "begin", "end",
@@ -212,10 +212,45 @@ def _parse_hdl_structural(path: str, text: str, max_depth: int = 2) -> Dict[str,
                 "endgenerate", "function", "endfunction", "task", "endtask", "return", "localparam",
                 "parameter", "typedef", "struct", "enum", "import", "export", "initial", "final",
             }
-            for im in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_$]*)\s+(?:#\s*\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_$]*)\s*\(", body_text, re.MULTILINE):
-                mod_ref, inst_name = im.group(1), im.group(2)
+            _inst_head_rx = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_$]*)[ \t]+", re.MULTILINE)
+            _inst_name_rx = re.compile(r"([A-Za-z_][A-Za-z0-9_$]*)\s*\(")
+            _pos = 0
+            _blen = len(body_text)
+            while _pos < _blen:
+                im = _inst_head_rx.search(body_text, _pos)
+                if not im:
+                    break
+                mod_ref = im.group(1)
+                _pos = im.end()
                 if mod_ref.lower() in _kw_skip:
                     continue
+                cur = im.end()
+                # Skip optional whitespace/newlines
+                while cur < _blen and body_text[cur].isspace():
+                    cur += 1
+                # Skip balanced #(...) parameter override block if present
+                if cur < _blen and body_text[cur] == "#":
+                    cur += 1
+                    while cur < _blen and body_text[cur].isspace():
+                        cur += 1
+                    if cur < _blen and body_text[cur] == "(":
+                        pdepth = 1
+                        cur += 1
+                        while cur < _blen and pdepth > 0:
+                            ch = body_text[cur]
+                            if ch == "(":
+                                pdepth += 1
+                            elif ch == ")":
+                                pdepth -= 1
+                            cur += 1
+                        while cur < _blen and body_text[cur].isspace():
+                            cur += 1
+                    else:
+                        continue
+                nm = _inst_name_rx.match(body_text, cur)
+                if not nm:
+                    continue
+                inst_name = nm.group(1)
                 is_line = s_line + _line_of_offset(body_text, im.start()) - 1
                 node["children"].append({
                     "kind": "instance",
@@ -225,6 +260,7 @@ def _parse_hdl_structural(path: str, text: str, max_depth: int = 2) -> Dict[str,
                     "end_line": is_line,
                     "signature": f"{mod_ref} {inst_name}",
                 })
+                _pos = nm.end()
 
         nodes.append(node)
 
