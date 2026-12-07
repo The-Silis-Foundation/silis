@@ -265,14 +265,17 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
 
     if action == "emit_tcl":
         tcl_text = pipe.render_fps_tcl()
-        out_path = os.path.join(proj.root_dir, "run_floorplan.tcl")
-        wmeta = atomic_write_text(proj.root_dir, out_path, tcl_text, overwrite=True)
+        dry_run = bool(args.get("dry_run", False))
         out: Dict[str, Any] = {
             "target": "fp",
-            "tcl_path": wmeta["rel_path"],
-            "sha256": wmeta["sha256"],
+            "dry_run": dry_run,
             "tcl": tcl_text,
         }
+        if not dry_run:
+            out_path = os.path.join(proj.root_dir, "run_floorplan.tcl")
+            wmeta = atomic_write_text(proj.root_dir, out_path, tcl_text, overwrite=True)
+            out["tcl_path"] = wmeta["rel_path"]
+            out["sha256"] = wmeta["sha256"]
         stage_t = (args.get("target") or "fp").lower()
         if stage_t in ("place", "cts", "route", "fill"):
             spec_flow = getattr(pipe, "_spec_flow", {}) or {}
@@ -525,6 +528,11 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
         if dry_run:
             return {"dry_run": True, "config": cfg, "warnings": declare_warnings}
 
+        # Build Tcl & spec payload in memory BEFORE touching disk so failed generation never mutates session
+        pipe._custom_fps_tcl = None
+        tcl_text = pipe.render_fps_tcl()
+        cfg_json = json.dumps(cfg, indent=2)
+
         fp_cur = proj.get_floorplan()
         fp_cur.save_session()
         if getattr(ctx, "ide", None) is not None:
@@ -534,10 +542,7 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
                     ctx._run_gui(lambda _d=dlg: _d.reload_from_session(), wait=False)
 
         spec_path = jail_path(proj.root_dir, os.path.join("floorplan", "fps_spec.json"))
-        atomic_write_text(proj.root_dir, spec_path, json.dumps(cfg, indent=2), overwrite=True)
-
-        pipe._custom_fps_tcl = None
-        tcl_text = pipe.render_fps_tcl()
+        atomic_write_text(proj.root_dir, spec_path, cfg_json, overwrite=True)
         tcl_meta = atomic_write_text(proj.root_dir, os.path.join(proj.root_dir, "run_floorplan.tcl"), tcl_text, overwrite=True)
 
         preview_def = os.path.join(proj.results_dir, ".fps_preview.def")

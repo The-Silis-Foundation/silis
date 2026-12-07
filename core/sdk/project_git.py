@@ -319,19 +319,35 @@ def git_diff(
     }
 
 
-def git_restore(root_dir: str, rev: str, path: Optional[str] = None) -> Dict[str, Any]:
+def git_restore(
+    root_dir: str,
+    rev: str,
+    path: Optional[str] = None,
+    paths: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
-    Non-destructive restore: checks out `path` (or all tracked files) from `rev`
+    Non-destructive restore: checks out `paths` / `path` (or all tracked files) from `rev`
     into working tree and creates a new forward commit.
     """
     ensure_project_repo(root_dir)
     r = _validate_rev(rev)
     short_rev = _run_git(root_dir, ["rev-parse", "--short", r]).stdout.strip()
-    if path:
-        rel = _jail_relpath(root_dir, path)
-        _run_git(root_dir, ["checkout", r, "--", rel])
-        targets = [rel]
-        target_lbl = rel
+    raw_targets: List[str] = []
+    if paths:
+        for p in paths:
+            if p and str(p).strip():
+                rel_p = _jail_relpath(root_dir, str(p).strip())
+                if rel_p not in raw_targets:
+                    raw_targets.append(rel_p)
+    if path and str(path).strip():
+        rel_single = _jail_relpath(root_dir, str(path).strip())
+        if rel_single not in raw_targets:
+            raw_targets.append(rel_single)
+
+    if raw_targets:
+        targets = raw_targets
+        _run_git(root_dir, ["checkout", r, "--"] + targets)
+        target_lbl = targets[0] if len(targets) == 1 else f"{len(targets)} paths ({', '.join(targets[:3])})"
     else:
         _run_git(root_dir, ["checkout", r, "--", "."])
         targets = ["."]

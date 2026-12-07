@@ -1977,6 +1977,9 @@ foreach net [$blk getNets] {
 
         if cmd:
             step_tag = step_name.lower().replace(" ", "_")
+            if hasattr(self, "term_log"):
+                self.term_log.append(f"\n=== [OPENROAD] Running Step: {step_name} ===")
+                self.term_log.verticalScrollBar().setValue(self.term_log.verticalScrollBar().maximum())
             step_script = os.path.join(proj_root, f"run_{step_tag}.tcl").replace("\\", "/")
             # If user has an existing customized run_<step>.tcl (e.g. from floorplanner/ioplacer dialogs), preserve it
             if bypass_prompt and os.path.isfile(step_script) and step_tag in ("floorplan", "io_pins", "iopins"):
@@ -2225,6 +2228,10 @@ foreach net [$blk getNets] {
 
     def append_output(self, text):
         if hasattr(self, 'term_log'):
+            app = QApplication.instance()
+            if app is not None and QThread.currentThread() != app.thread():
+                QMetaObject.invokeMethod(self.term_log, "append", Qt.ConnectionType.QueuedConnection, Q_ARG(str, str(text)))
+                return
             self.term_log.append(str(text))
             self.term_log.verticalScrollBar().setValue(self.term_log.verticalScrollBar().maximum())
 
@@ -2382,6 +2389,7 @@ foreach net [$blk getNets] {
         
     def send_command_internal(self, cmd):
         self.term_log.append(f"> {cmd}")
+        self.term_log.verticalScrollBar().setValue(self.term_log.verticalScrollBar().maximum())
         # Preemptive Command Flight Recorder: record session commands
         if not getattr(self, "_replaying_journal", False):
             if not hasattr(self, "cmd_journal"):

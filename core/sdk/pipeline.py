@@ -748,6 +748,7 @@ class Pipeline:
         macro_channel: Tuple[float, float] = (15.0, 15.0),
         check_collisions: bool = True,
         strict_collisions: bool = True,
+        target_util: Optional[float] = None,
     ) -> "Pipeline":
         """
         Declaratively specifies chip die bounds, core utilization, macro placement, halos, blockages, and regions.
@@ -864,6 +865,7 @@ class Pipeline:
             "macro_channel": macro_channel,
             "check_collisions": check_collisions,
             "strict_collisions": strict_collisions,
+            "target_util": float(target_util) if target_util is not None else None,
         }
         if power_domains:
             self._configured_power_domains = list(power_domains)

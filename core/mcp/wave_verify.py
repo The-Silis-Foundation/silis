@@ -178,6 +178,90 @@ def _eval_simple_expr(expr: str, tracker: Any, sig_keys: List[str], time_ps: int
     return True
 
 
+def _is_top_module_file(path: str, top_module: str) -> bool:
+    if not top_module:
+        return False
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if stem == top_module:
+        return True
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            txt = f.read(65536)
+        return bool(re.search(rf"\bmodule\s+{re.escape(top_module)}\b", txt))
+    except Exception:
+        return False
+
+
+def _filter_default_lint_files(proj: Any) -> List[str]:
+    rtl_files = list(getattr(proj, "rtl_files", []) or [])
+    if not rtl_files:
+        return []
+    root_real = os.path.realpath(getattr(proj, "root_dir", "") or ".")
+    top_mod = str(getattr(proj, "top_module", "") or "").strip()
+    macro_names = {
+        str(os.path.splitext(os.path.basename(m))[0]).lower()
+        for m in (getattr(proj, "macros", []) or [])
+        if m
+    }
+    kept: List[str] = []
+    for fpath in rtl_files:
+        if not fpath:
+            continue
+        is_top = _is_top_module_file(fpath, top_mod)
+        if is_top:
+            kept.append(fpath)
+            continue
+        bn = os.path.basename(fpath).lower()
+        stem = os.path.splitext(bn)[0]
+        if (
+            bn.endswith("_tb.v")
+            or bn.endswith("_tb.sv")
+            or bn.startswith("tb_")
+            or "sram" in bn
+            or "macro" in bn
+            or stem in macro_names
+        ):
+            continue
+        try:
+            rel = os.path.relpath(os.path.realpath(fpath), root_real)
+        except Exception:
+            rel = fpath
+        parts = [p.lower() for p in rel.replace("\\", "/").split("/")]
+        if any(p in ("tb", "sim", "testbench", "tests") for p in parts[:-1]):
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read(65536)
+            if re.search(r"\bspecify\b", txt):
+                continue
+        except Exception:
+            pass
+        kept.append(fpath)
+    return kept if kept else rtl_files
+
+
+def _match_wave_signal(full: str, short: str, pat: str) -> bool:
+    if not pat:
+        return True
+    leaf = full.rsplit(".", 1)[-1]
+    cands = (full, short, leaf)
+    p_low = pat.lower()
+    has_glob = any(ch in pat for ch in ("*", "?", "["))
+    for cand in cands:
+        c_low = cand.lower()
+        if fnmatch.fnmatchcase(c_low, p_low):
+            return True
+        if not has_glob and p_low in c_low:
+            return True
+    try:
+        rx = re.compile(pat, re.IGNORECASE)
+        if any(rx.search(c) for c in cands):
+            return True
+    except re.error:
+        pass
+    return False
+
+
 def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     action = args["action"]
 
@@ -189,7 +273,7 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
         if files:
             abs_files = [jail_path(proj.root_dir, f) for f in files]
         else:
-            abs_files = list(getattr(proj, "rtl_files", []) or []) + list(getattr(proj, "tb_files", []) or [])
+            abs_files = _filter_default_lint_files(proj)
         res = run_verilator_lint(
             abs_files,
             strict=bool(args.get("strict", False)),
@@ -387,7 +471,7 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
                 seen_full.add(full)
                 if scope and not full.startswith(scope):
                     continue
-                if pat and not (fnmatch.fnmatch(full, pat) or fnmatch.fnmatch(short, pat)):
+                if pat and not _match_wave_signal(full, short, pat):
                     continue
                 sigs.append({"name": full, "short": short, "width": width})
         sigs.sort(key=lambda x: x["name"])

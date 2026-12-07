@@ -914,6 +914,8 @@ class SynthesisConfirmDialog(QDialog):
 
 
 class SilisIDE(QMainWindow):
+    _mcp_route_signal = pyqtSignal(object)
+
     def _resolve_pdk_config(self, pdk_name):
         """Resolves a PDK ID or alias to a config dict via SSA without crawl_volare()."""
         if not pdk_name:
@@ -1149,6 +1151,7 @@ class SilisIDE(QMainWindow):
         self._route_gui_timer.setInterval(150)
         self._route_gui_timer.timeout.connect(self._flush_route_agent_context)
         self._pending_route_args = None
+        self._mcp_route_signal.connect(self._on_mcp_route_signal, Qt.ConnectionType.QueuedConnection)
         
         self.log_system(f"Silis Initialized. CWD: {self.cwd}")
         self.check_dependencies()
@@ -1545,12 +1548,28 @@ class SilisIDE(QMainWindow):
         if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "explorer_panel"):
             self.tab_compile.explorer_panel.scan_workspace()
 
+    def _on_mcp_route_signal(self, kw):
+        if isinstance(kw, dict):
+            self.schedule_route_agent_context(**kw)
+
     def schedule_route_agent_context(self, **kwargs):
+        app = QApplication.instance()
+        if app is not None and QThread.currentThread() != app.thread():
+            self._mcp_route_signal.emit(dict(kwargs))
+            return
         self._pending_route_args = dict(kwargs)
         if hasattr(self, "_route_gui_timer"):
             self._route_gui_timer.start()
         else:
             self.route_agent_context(**kwargs)
+
+    def _handle_verif_success(self, vcd_path=None):
+        """Main-thread handler: show both schematic and waveform viewer on simulation success."""
+        self.route_agent_context(world=0, subview="verif", artifact_path=vcd_path)
+
+    def _handle_synth_success(self, netlist_path=None):
+        """Main-thread handler: show both schematic and waveform viewer on synthesis success."""
+        self.route_agent_context(world=0, subview="synth", artifact_path=netlist_path)
 
     def _flush_route_agent_context(self):
         kw = self._pending_route_args

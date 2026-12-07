@@ -26,6 +26,7 @@ class FloorplanSpec:
     macro_channel: float = 35.0
     check_collisions: bool = True
     strict_collisions: bool = True
+    target_util: Optional[float] = None
 
     def resolve_defaults(self, pdk_name: Optional[str] = None) -> "FloorplanSpec":
         if not self.site:

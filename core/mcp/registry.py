@@ -1759,17 +1759,141 @@ class SilisMCPContext:
     def _t_checkpoint(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
         proj, pipe = self._require_project()
+        import hashlib as _hashlib
+        import re as _re
+        import shutil as _shutil
         import uuid as _uuid
+
         _lock_owner = f"sync_ckpt_{_uuid.uuid4().hex[:8]}"
         self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "checkpoint")
         try:
             action = args.get("action", "save")
-            tag = args.get("tag", "stage")
+            raw_tag = str(args.get("tag", "stage") or "stage").strip()
+            tag = _re.sub(r"[^A-Za-z0-9._-]", "_", raw_tag)
+            if not tag or tag in (".", ".."):
+                raise ValueError(f"Invalid checkpoint tag: '{raw_tag}'")
+
+            cdir = os.path.join(proj.root_dir, "checkpoints")
+            rdir = getattr(proj, "results_dir", None) or os.path.join(proj.root_dir, "results")
+
+            def _sha256_file(p: str) -> str:
+                h = _hashlib.sha256()
+                with open(p, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                return h.hexdigest()
+
+            def _atomic_copy(src: str, dst: str) -> None:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                tmp = f"{dst}.tmp.{_uuid.uuid4().hex[:8]}"
+                _shutil.copy2(src, tmp)
+                os.replace(tmp, dst)
+
+            def _atomic_write_json(dst: str, payload: Dict[str, Any]) -> None:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                tmp = f"{dst}.tmp.{_uuid.uuid4().hex[:8]}"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                os.replace(tmp, dst)
+
             if action == "save":
-                res = pipe.save_checkpoint(tag=tag)
+                stage_order = ("filled", "routed", "cts", "placed", "floorplan")
+                src_odb = None
+                stage_name = None
+                if os.path.isdir(rdir):
+                    for st in stage_order:
+                        cand = os.path.join(rdir, f"{st}.odb")
+                        if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+                            src_odb = cand
+                            stage_name = st
+                            break
+                    if src_odb is None:
+                        other_odbs = [
+                            os.path.join(rdir, fn)
+                            for fn in os.listdir(rdir)
+                            if fn.endswith(".odb") and os.path.isfile(os.path.join(rdir, fn)) and os.path.getsize(os.path.join(rdir, fn)) > 0
+                        ]
+                        if other_odbs:
+                            other_odbs.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                            src_odb = other_odbs[0]
+                            stage_name = os.path.splitext(os.path.basename(src_odb))[0]
+                if not src_odb:
+                    raise FileNotFoundError(
+                        "No real non-empty OpenDB (.odb) artifact found in results/ to checkpoint. "
+                        "Run a backend flow stage (floorplan, place, cts, or route) first."
+                    )
+                os.makedirs(cdir, exist_ok=True)
+                dst_odb = os.path.join(cdir, f"{tag}.odb")
+                meta_path = os.path.join(cdir, f"{tag}.json")
+                sha = _sha256_file(src_odb)
+                bsize = os.path.getsize(src_odb)
+                _atomic_copy(src_odb, dst_odb)
+                flow_snap = {}
+                try:
+                    from .flow_state import load_flow_state
+                    flow_snap = load_flow_state(proj) or {}
+                except Exception:
+                    flow_snap = {}
+                meta = {
+                    "tag": tag,
+                    "stage": stage_name,
+                    "source_odb": os.path.relpath(src_odb, proj.root_dir),
+                    "checkpoint_odb": os.path.relpath(dst_odb, proj.root_dir),
+                    "sha256": sha,
+                    "byte_size": bsize,
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "flow_state": flow_snap,
+                }
+                _atomic_write_json(meta_path, meta)
+                res = {
+                    "ok": True,
+                    "tag": tag,
+                    "stage": stage_name,
+                    "sha256": sha,
+                    "byte_size": bsize,
+                    "checkpoint_odb": meta["checkpoint_odb"],
+                    "metadata_path": os.path.relpath(meta_path, proj.root_dir),
+                }
             elif action == "restore":
-                res = pipe.load_checkpoint(tag=tag)
+                ckpt_odb = os.path.join(cdir, f"{tag}.odb")
+                meta_path = os.path.join(cdir, f"{tag}.json")
+                if not os.path.isfile(ckpt_odb) or os.path.getsize(ckpt_odb) == 0:
+                    raise FileNotFoundError(f"Checkpoint OpenDB file not found or empty for tag '{tag}': {ckpt_odb}")
+                meta = {}
+                if os.path.isfile(meta_path):
+                    with open(meta_path, "r", encoding="utf-8") as mf:
+                        meta = json.load(mf)
+                actual_sha = _sha256_file(ckpt_odb)
+                expected_sha = meta.get("sha256")
+                if expected_sha and actual_sha != expected_sha:
+                    raise ValueError(
+                        f"Checkpoint '{tag}' SHA256 integrity verification failed: "
+                        f"expected {expected_sha}, got {actual_sha}."
+                    )
+                stage_name = str(meta.get("stage") or "floorplan")
+                rel_src = meta.get("source_odb") or os.path.join("results", f"{stage_name}.odb")
+                target_odb = os.path.join(proj.root_dir, rel_src)
+                _atomic_copy(ckpt_odb, target_odb)
+                bsize = os.path.getsize(target_odb)
+                try:
+                    from .flow_state import record_flow_stage
+                    record_flow_stage(
+                        proj,
+                        stage_name,
+                        status="restored",
+                        details={"checkpoint_tag": tag, "sha256": actual_sha, "byte_size": bsize},
+                    )
+                except Exception:
+                    pass
                 self._route_gui(1, "layout", artifact_path=proj.get_def())
+                res = {
+                    "ok": True,
+                    "tag": tag,
+                    "stage": stage_name,
+                    "sha256": actual_sha,
+                    "byte_size": bsize,
+                    "restored_odb": os.path.relpath(target_odb, proj.root_dir),
+                }
             elif action == "stash":
                 res = pipe.stash(name=tag)
             elif action == "undo":
@@ -2265,7 +2389,38 @@ class SilisMCPContext:
         if act == "checkpoint_list":
             proj, _ = self._require_project()
             cdir = os.path.join(proj.root_dir, "checkpoints")
-            ckpts = sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []
+            ckpts = []
+            if os.path.isdir(cdir):
+                seen_tags = set()
+                for fn in sorted(os.listdir(cdir)):
+                    if fn.endswith(".json"):
+                        p = os.path.join(cdir, fn)
+                        try:
+                            with open(p, "r", encoding="utf-8") as mf:
+                                meta = json.load(mf)
+                            tname = meta.get("tag") or fn[:-5]
+                            seen_tags.add(tname)
+                            ckpts.append({
+                                "tag": tname,
+                                "stage": meta.get("stage"),
+                                "sha256": meta.get("sha256"),
+                                "byte_size": meta.get("byte_size"),
+                                "timestamp": meta.get("timestamp"),
+                                "checkpoint_odb": meta.get("checkpoint_odb"),
+                            })
+                        except Exception:
+                            pass
+                for fn in sorted(os.listdir(cdir)):
+                    if fn.endswith(".odb") and fn[:-4] not in seen_tags:
+                        p = os.path.join(cdir, fn)
+                        ckpts.append({
+                            "tag": fn[:-4],
+                            "stage": None,
+                            "sha256": None,
+                            "byte_size": os.path.getsize(p) if os.path.isfile(p) else 0,
+                            "timestamp": None,
+                            "checkpoint_odb": os.path.relpath(p, proj.root_dir),
+                        })
             return self._canonical_envelope("project", act, t0, data={"checkpoints": ckpts})
         if act in ("git_status", "git_log", "git_diff", "git_restore", "git_checkpoint"):
             proj, _ = self._require_project()
@@ -2284,7 +2439,7 @@ class SilisMCPContext:
                 _lock_owner = f"sync_git_{_uuid.uuid4().hex[:8]}"
                 self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "project_git_restore")
                 try:
-                    res = git_restore(proj.root_dir, rev=str(rev), path=args.get("path"))
+                    res = git_restore(proj.root_dir, rev=str(rev), path=args.get("path"), paths=args.get("paths"))
                 finally:
                     self.jobs.release_project_lock(proj.root_dir, _lock_owner)
                 if self.ide is not None and res.get("restored_files"):
@@ -2443,9 +2598,10 @@ class SilisMCPContext:
         t0 = time.time()
         act = args["action"]
         if act == "run":
-            wait_s = float(args.get("wait_seconds", 20.0 if self.remote_mode else 30.0))
+            async_mode = bool(args.get("async_mode", False))
+            wait_s = 0.0 if async_mode else float(args.get("wait_seconds", 12.0))
             if self.remote_mode:
-                wait_s = min(wait_s, 20.0)
+                wait_s = min(wait_s, 12.0)
             run_args = {
                 "steps": args.get("steps"),
                 "wait_seconds": wait_s,
@@ -2466,7 +2622,11 @@ class SilisMCPContext:
                 )
             job_obj = dict(res)
             job_obj.setdefault("steps", args.get("steps") or [])
-            is_failed = (str(job_obj.get("status", "")).upper() == "FAILED")
+            st_up = str(job_obj.get("status", "")).upper()
+            if st_up in ("QUEUED", "RUNNING"):
+                job_obj["status"] = "running"
+                job_obj["poll_hint"] = "Call flow(action='status') or flow(action='list_jobs')"
+            is_failed = (st_up == "FAILED")
             err_obj = None
             if is_failed:
                 err_obj = {
@@ -2593,6 +2753,7 @@ class SilisMCPContext:
             "project": ("Manage Silis ASIC projects, DB checkpoints, and auto-maintained project Git history (list, create, open, register, checkpoint_save, checkpoint_restore, checkpoint_list, git_status, git_log, git_diff, git_restore, git_checkpoint).", _obj({
                 "action": {"type": "string", "enum": ["list", "create", "open", "register", "checkpoint_save", "checkpoint_restore", "checkpoint_list", "git_status", "git_log", "git_diff", "git_restore", "git_checkpoint"]},
                 "name": {"type": "string"}, "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
                 "top": {"type": "string"}, "top_module": {"type": "string"},
                 "pdk": {"type": "string"}, "loc": {"type": "string"}, "location": {"type": "string"},
                 "scaffold_template": {"type": "boolean"},
@@ -2739,7 +2900,7 @@ class SilisMCPContext:
             "flow": ("Execute PnR & signoff pipeline jobs: run steps, wait/status/cancel/list_jobs, or drc_verify.", _obj({
                 "action": {"type": "string", "enum": ["run", "wait", "status", "cancel", "list_jobs", "drc_verify"]},
                 "steps": {"type": "array", "items": {"type": "string", "enum": _flow_step_enum}},
-                "wait_seconds": {"type": "number"}, "step_options": {"type": "object"},
+                "wait_seconds": {"type": "number"}, "async_mode": {"type": "boolean"}, "step_options": {"type": "object"},
                 "fill_masters": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit list of filler/decap cell masters for step 'fill'."},
                 "insert_decap": {"type": "boolean", "description": "Whether to insert decap cells during step 'fill' (default True)."},
                 "job_id": {"type": "string"}, "timeout_s": {"type": "number"}, "tail_lines": {"type": "integer"},
@@ -2784,6 +2945,7 @@ class SilisMCPContext:
             "project_manage": ("List, load, create, register, or summarize Silis ASIC projects and sync IDE.", _obj({
                 "action": {"type": "string", "enum": ["list", "load", "create", "register", "summary"]},
                 "name": {"type": "string"}, "path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
                 "top": {"type": "string"}, "top_module": {"type": "string"},
                 "pdk": {"type": "string"}, "loc": {"type": "string"}, "location": {"type": "string"},
                 "rtl": {"type": "array", "items": {"type": "string"}},
