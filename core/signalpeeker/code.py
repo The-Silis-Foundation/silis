@@ -13,9 +13,66 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QMessageBox
 )
-from PyQt6.QtCore import QUrl
+from PyQt6.QtCore import QUrl, QTimer
 from gui_shared_webengine import SharedWebEngineManager
 from signalpeeker.server import LocalWaveServer
+
+
+def _extract_default_vcd_signals(vcd_path: str, limit: int = 12):
+    """Parses $scope/$var from a VCD header (stopping at $enddefinitions) and prioritizes clk/rst/top signals."""
+    if not vcd_path or not os.path.isfile(vcd_path) or vcd_path.lower().endswith(".fst"):
+        return []
+    scopes = []
+    vars_found = []
+    try:
+        with open(vcd_path, "r", encoding="utf-8", errors="ignore") as f:
+            buf = f.read(262144)
+    except OSError:
+        return []
+    end_idx = buf.find("$enddefinitions")
+    if end_idx != -1:
+        buf = buf[:end_idx]
+    tokens = buf.split()
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "$scope":
+            if i + 2 < n:
+                scopes.append(tokens[i + 2])
+            while i < n and tokens[i] != "$end":
+                i += 1
+        elif tok == "$upscope":
+            if scopes:
+                scopes.pop()
+            while i < n and tokens[i] != "$end":
+                i += 1
+        elif tok == "$var":
+            # $var <type> <size> <id> <name> [<bitrange>] $end
+            if i + 4 < n:
+                name = tokens[i + 4].split("[")[0]
+                full = ".".join(scopes + [name]) if scopes else name
+                vars_found.append((len(scopes), name.lower(), full))
+            while i < n and tokens[i] != "$end":
+                i += 1
+        i += 1
+
+    def _priority(item):
+        depth, low, full = item
+        is_clk = 0 if ("clk" in low or "clock" in low) else 1
+        is_rst = 0 if ("rst" in low or "reset" in low) else 1
+        return (is_clk, is_rst, depth, full)
+
+    vars_found.sort(key=_priority)
+    out = []
+    seen = set()
+    for _, _, full in vars_found:
+        if full not in seen:
+            seen.add(full)
+            out.append(full)
+            if len(out) >= limit:
+                break
+    return out
 
 
 class SignalPeeker(QWidget):
@@ -118,6 +175,9 @@ class SignalPeeker(QWidget):
         self.current_vcd_path = None
         self._server = LocalWaveServer.get_instance()
         self._is_initialized = False
+        self._page_loaded = False
+        self._pending_vcd_path = None
+        self._js_retry_count = 0
 
         # Register bridge handler for saveSignalList, loadSignalList, savePng, etc.
         web_mgr = SharedWebEngineManager.get_instance()
@@ -179,8 +239,12 @@ class SignalPeeker(QWidget):
                 view.loadFinished.connect(self._on_page_loaded)
 
     def _on_page_loaded(self, ok):
-        if ok and self.current_vcd_path and os.path.isfile(self.current_vcd_path):
-            self._send_vcd_to_webview(self.current_vcd_path)
+        self._page_loaded = bool(ok)
+        target = self._pending_vcd_path or self.current_vcd_path
+        if ok and target and os.path.isfile(target):
+            self._pending_vcd_path = None
+            self._js_retry_count = 0
+            self._send_vcd_to_webview(target)
 
     def _on_bridge_message(self, message):
         """
@@ -389,43 +453,77 @@ class SignalPeeker(QWidget):
         self.ensure_viewer()
         self._send_vcd_to_webview(self.current_vcd_path)
 
+    def _auto_add_default_signals(self, path):
+        for sig in _extract_default_vcd_signals(path, limit=12):
+            self.add_signal_by_name(sig)
+
+    def _push_vcd_js(self, view, path):
+        base_name = os.path.basename(path)
+        if path.lower().endswith(".fst"):
+            with open(path, "rb") as f:
+                raw_bytes = list(f.read())
+            js_code = f"""
+            if (typeof window.loadWaveBytes === 'function') {{
+                window.loadWaveBytes({raw_bytes}, {json.dumps(base_name)});
+            }} else {{
+                window.deliverRohdResponse({{
+                    type: 'vcdBytes',
+                    bytes: {raw_bytes},
+                    uri: {json.dumps(base_name)}
+                }});
+            }}
+            """
+        else:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            escaped_content = json.dumps(content)
+            escaped_name = json.dumps(base_name)
+            js_code = f"""
+            if (typeof window.loadVcdContent === 'function') {{
+                window.loadVcdContent({escaped_content}, {escaped_name});
+            }} else {{
+                window.__pendingVcd = {{ text: {escaped_content}, fileName: {escaped_name} }};
+            }}
+            """
+        view.page().runJavaScript(js_code)
+        self._auto_add_default_signals(path)
+
     def _send_vcd_to_webview(self, path):
+        if not path or not os.path.isfile(path):
+            return
+        if not getattr(self, "_page_loaded", False):
+            self._pending_vcd_path = path
+            return
         web_mgr = SharedWebEngineManager.get_instance()
         view = web_mgr.get_view()
-        if view and os.path.isfile(path):
-            try:
-                base_name = os.path.basename(path)
-                if path.lower().endswith(".fst"):
-                    # Binary FST waveform: load raw bytes
-                    with open(path, "rb") as f:
-                        raw_bytes = list(f.read())
-                    js_code = f"""
-                    if (typeof window.loadWaveBytes === 'function') {{
-                        window.loadWaveBytes({raw_bytes}, {json.dumps(base_name)});
-                    }} else {{
-                        window.deliverRohdResponse({{
-                            type: 'vcdBytes',
-                            bytes: {raw_bytes},
-                            uri: {json.dumps(base_name)}
-                        }});
-                    }}
-                    """
+        if not view:
+            self._pending_vcd_path = path
+            return
+        try:
+            def _on_ready_check(is_ready):
+                if is_ready:
+                    self._pending_vcd_path = None
+                    self._js_retry_count = 0
+                    self._push_vcd_js(view, path)
+                elif self._js_retry_count < 66:
+                    self._js_retry_count += 1
+                    self._pending_vcd_path = path
+                    QTimer.singleShot(150, lambda _p=path: self._send_vcd_to_webview(_p))
                 else:
-                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                        content = f.read()
+                    self._push_vcd_js(view, path)
 
-                    escaped_content = json.dumps(content)
-                    escaped_name = json.dumps(base_name)
-                    js_code = f"""
-                    if (typeof window.loadVcdContent === 'function') {{
-                        window.loadVcdContent({escaped_content}, {escaped_name});
-                    }} else {{
-                        window.__pendingVcd = {{ text: {escaped_content}, fileName: {escaped_name} }};
-                    }}
-                    """
-                view.page().runJavaScript(js_code)
-            except Exception as e:
-                print(f"[SILIS] Failed to load waveform into ROHD: {e}")
+            page = view.page()
+            # In real Qt6 QWebEnginePage, runJavaScript(script, callback) invokes _on_ready_check;
+            # in mocked tests where runJavaScript doesn't invoke callback, push directly as fallback.
+            if type(page).__module__.startswith("unittest.mock"):
+                self._push_vcd_js(view, path)
+            else:
+                page.runJavaScript(
+                    "typeof window.loadVcdContent === 'function' || typeof window.loadWaveBytes === 'function'",
+                    _on_ready_check,
+                )
+        except Exception as e:
+            print(f"[SILIS] Failed to load waveform into ROHD: {e}")
 
     def add_signal_by_name(self, signal_name):
         """

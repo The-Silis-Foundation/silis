@@ -353,12 +353,43 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
             except Exception:
                 pass
             vcds = proj.get_vcd_files()
+            rep_md_path = None
+            try:
+                rdir = getattr(proj, "reports_dir", None) or os.path.join(proj.root_dir, "reports")
+                os.makedirs(rdir, exist_ok=True)
+                rep_md_path = os.path.join(rdir, "verification_report.md")
+                sim_log_lines = []
+                sim_lp = getattr(sim_res, "log_path", None)
+                if sim_lp and os.path.isfile(sim_lp):
+                    with open(sim_lp, "r", encoding="utf-8", errors="ignore") as _lf:
+                        sim_log_lines = _lf.read().splitlines()[-200:]
+                try:
+                    from core.verification.verificationprt import VerificationReport
+                    VerificationReport.generate(
+                        project_name=getattr(proj, "name", os.path.basename(proj.root_dir)),
+                        top_module=getattr(proj, "top_module", "top"),
+                        test_name=args.get("top_tb") or f"{getattr(proj, 'top_module', 'top')}_tb",
+                        methodology="Verilator Simulation",
+                        sim_logs=sim_log_lines or [f"Status: {getattr(sim_res, 'status', 'DONE')}"],
+                        out_path=rep_md_path,
+                    )
+                except Exception:
+                    with open(rep_md_path, "w", encoding="utf-8") as _mf:
+                        _mf.write(
+                            f"# Verification Report: `{getattr(proj, 'top_module', 'top')}`\n\n"
+                            f"- **Status:** {getattr(sim_res, 'status', 'DONE')}\n"
+                            f"- **Waveforms:** {', '.join(vcds) if vcds else 'None'}\n"
+                        )
+            except Exception:
+                rep_md_path = None
             if getattr(ctx, "ide", None) is not None:
                 _first_vcd = vcds[0] if vcds else None
                 if hasattr(ctx.ide, "load_and_show_schematic"):
                     ctx._run_gui(lambda: ctx.ide.load_and_show_schematic(), wait=False)
                 if hasattr(ctx.ide, "load_and_show_waveform"):
                     ctx._run_gui(lambda _v=_first_vcd: ctx.ide.load_and_show_waveform(_v), wait=False)
+                if rep_md_path and os.path.isfile(rep_md_path) and hasattr(ctx.ide, "open_file_in_editor"):
+                    ctx._run_gui(lambda _rp=rep_md_path: ctx.ide.open_file_in_editor(_rp), wait=False)
             gv = ctx._route_gui(0, "verif", artifact_path=vcds[0] if vcds else None)
             return {
                 "ok": True,

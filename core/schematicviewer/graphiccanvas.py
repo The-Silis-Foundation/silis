@@ -32,6 +32,8 @@ class SilisSchematic(QWidget):
         self.stack = QStackedWidget(self)
         self.fast_view = None
         self.native_fast_view = None
+        self._engine_loaded = False
+        self._pending_load = None
         self.layout.addWidget(self.stack)
 
     def ensure_engine(self):
@@ -54,6 +56,10 @@ class SilisSchematic(QWidget):
                 self.native_fast_view = sip.wrapinstance(ptr, QWebEngineView)
                 self.native_fast_view.installEventFilter(self)
                 self.native_fast_view.titleChanged.connect(self._on_title_changed)
+                if hasattr(self.native_fast_view, "loadFinished"):
+                    self.native_fast_view.loadFinished.connect(self._on_engine_load_finished)
+                else:
+                    self._engine_loaded = True
                 self.stack.addWidget(self.native_fast_view)
             except Exception as e:
                 self.fast_view = None
@@ -104,9 +110,25 @@ class SilisSchematic(QWidget):
         self.svg_scene.addItem(item)
         self.svg_view.fitInView(self.svg_scene.itemsBoundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
+    def _on_engine_load_finished(self, ok):
+        self._engine_loaded = bool(ok)
+        if ok and getattr(self, "_pending_load", None):
+            QTimer.singleShot(100, self._flush_pending_load)
+
+    def _flush_pending_load(self):
+        pending = getattr(self, "_pending_load", None)
+        if not pending:
+            return
+        self._pending_load = None
+        path, module, mode = pending
+        self.load_json(path, module, mode)
+
     def load_json(self, path, module, mode):
         self.ensure_engine()
         if schematic_engine and self.fast_view:
+            if not getattr(self, "_engine_loaded", False):
+                self._pending_load = (path, module, mode)
+                return
             self.stack.setCurrentWidget(self.native_fast_view)
             self.fast_view.clear()
             if not (os.path.exists(path) and path.endswith(".json")): return

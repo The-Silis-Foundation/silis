@@ -1718,6 +1718,27 @@ class SilisIDE(QMainWindow):
     def _discover_latest_schematic(self, proj_root, top_module):
         if not proj_root or not os.path.isdir(proj_root):
             return None
+        # Priority 1: Yosys structural JSON in build/ (produced by YosysStructuralWorker / YosysWorker.cpp)
+        build_dir = os.path.join(proj_root, "build")
+        if os.path.isdir(build_dir):
+            if top_module:
+                exact = os.path.join(build_dir, f"structural_{top_module}.json")
+                if os.path.isfile(exact) and os.path.getsize(exact) > 0:
+                    return exact
+            try:
+                struct_cands = [
+                    os.path.join(build_dir, fn)
+                    for fn in os.listdir(build_dir)
+                    if fn.startswith("structural_") and fn.lower().endswith(".json")
+                    and os.path.isfile(os.path.join(build_dir, fn))
+                    and os.path.getsize(os.path.join(build_dir, fn)) > 0
+                ]
+                if struct_cands:
+                    struct_cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+                    return struct_cands[0]
+            except OSError:
+                pass
+
         ignored_json = {"fps_spec.json", "compile_commands.json"}
         json_cands = []
         for sub in ("results", "netlist", "reports", ""):
@@ -2202,6 +2223,22 @@ class SilisIDE(QMainWindow):
                 img = None
         if _is_blank(img):
             img = target_widget.grab().toImage()
+        if _is_blank(img):
+            try:
+                from PyQt6.QtGui import QGuiApplication
+                screen = QGuiApplication.primaryScreen()
+                if screen is not None:
+                    top_win = target_widget.window()
+                    w = max(1, int(target_widget.width()))
+                    h = max(1, int(target_widget.height()))
+                    if top_win is not None and hasattr(top_win, "winId"):
+                        rel_pos = target_widget.mapTo(top_win, QPoint(0, 0))
+                        img = screen.grabWindow(int(top_win.winId()), rel_pos.x(), rel_pos.y(), w, h).toImage()
+                    if _is_blank(img):
+                        g_pos = target_widget.mapToGlobal(QPoint(0, 0))
+                        img = screen.grabWindow(0, g_pos.x(), g_pos.y(), w, h).toImage()
+            except Exception:
+                pass
         if _is_blank(img):
             return None
 

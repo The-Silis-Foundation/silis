@@ -998,12 +998,43 @@ class SilisMCPContext:
                 )
             )
             vcds = proj.get_vcd_files()
+            rep_md_path = None
+            try:
+                rdir = getattr(proj, "reports_dir", None) or os.path.join(proj.root_dir, "reports")
+                os.makedirs(rdir, exist_ok=True)
+                rep_md_path = os.path.join(rdir, "verification_report.md")
+                sim_log_lines = []
+                sim_lp = getattr(res, "log_path", None)
+                if sim_lp and os.path.isfile(sim_lp):
+                    with open(sim_lp, "r", encoding="utf-8", errors="ignore") as _lf:
+                        sim_log_lines = _lf.read().splitlines()[-200:]
+                try:
+                    from core.verification.verificationprt import VerificationReport
+                    VerificationReport.generate(
+                        project_name=getattr(proj, "name", os.path.basename(proj.root_dir)),
+                        top_module=getattr(proj, "top_module", "top"),
+                        test_name=f"{getattr(proj, 'top_module', 'top')}_tb",
+                        methodology="Verilator Simulation",
+                        sim_logs=sim_log_lines or [f"Status: {getattr(res, 'status', 'DONE')}"],
+                        out_path=rep_md_path,
+                    )
+                except Exception:
+                    with open(rep_md_path, "w", encoding="utf-8") as _mf:
+                        _mf.write(
+                            f"# Verification Report: `{getattr(proj, 'top_module', 'top')}`\n\n"
+                            f"- **Status:** {getattr(res, 'status', 'DONE')}\n"
+                            f"- **Waveforms:** {', '.join(vcds) if vcds else 'None'}\n"
+                        )
+            except Exception:
+                rep_md_path = None
             if self.ide is not None:
                 _first_vcd = vcds[0] if vcds else None
                 if hasattr(self.ide, "load_and_show_schematic"):
                     self._run_gui(lambda: self.ide.load_and_show_schematic(), wait=False)
                 if hasattr(self.ide, "load_and_show_waveform"):
                     self._run_gui(lambda _v=_first_vcd: self.ide.load_and_show_waveform(_v), wait=False)
+                if rep_md_path and os.path.isfile(rep_md_path) and hasattr(self.ide, "open_file_in_editor"):
+                    self._run_gui(lambda _rp=rep_md_path: self.ide.open_file_in_editor(_rp), wait=False)
             gv = self._route_gui(0, "waveform", artifact_path=vcds[0] if vcds else None)
             return self._envelope("rtl_simulate", t0, {"simulation": res, "waveforms": vcds}, gui_view=gv)
 
@@ -1713,10 +1744,26 @@ class SilisMCPContext:
                 try:
                     _step_ok = extra.get("ok", True) is not False
                     record_flow_stage(proj, step, status="DONE" if _step_ok else "FAILED")
-                    if step.lower() in ("synth", "synthesis") and self.ide is not None and hasattr(self.ide, "on_mcp_diagnostics"):
+                    if step.lower() in ("synth", "synthesis"):
                         _sc = scan_stage_log(proj, "synth")
-                        _mk = [] if _sc.get("status") == "CLEAN" else list(_sc.get("file_markers") or [])
-                        self._run_gui(lambda _m=_mk: self.ide.on_mcp_diagnostics(_m), wait=False)
+                        if self.ide is not None and hasattr(self.ide, "on_mcp_diagnostics"):
+                            _mk = [] if _sc.get("status") == "CLEAN" else list(_sc.get("file_markers") or [])
+                            self._run_gui(lambda _m=_mk: self.ide.on_mcp_diagnostics(_m), wait=False)
+                        rdir = getattr(proj, "reports_dir", None) or os.path.join(proj.root_dir, "reports")
+                        os.makedirs(rdir, exist_ok=True)
+                        synth_md = os.path.join(rdir, "synthesis_report.md")
+                        if not os.path.isfile(synth_md) or os.path.getsize(synth_md) == 0:
+                            net_p = os.path.join(proj.root_dir, "netlist", f"{proj.top_module}_netlist.v")
+                            with open(synth_md, "w", encoding="utf-8") as _sf:
+                                _sf.write(
+                                    f"# Synthesis Report: `{proj.top_module}`\n\n"
+                                    f"- **PDK:** `{getattr(proj, 'pdk', 'unknown')}`\n"
+                                    f"- **Status:** `{_sc.get('status', 'DONE')}`\n"
+                                    f"- **Errors:** {_sc.get('error_count', 0)} | **Warnings:** {_sc.get('warning_count', 0)}\n"
+                                    f"- **Netlist:** `{net_p if os.path.isfile(net_p) else 'pending'}`\n"
+                                )
+                        if self.ide is not None and os.path.isfile(synth_md) and hasattr(self.ide, "open_file_in_editor"):
+                            self._run_gui(lambda _sm=synth_md: self.ide.open_file_in_editor(_sm), wait=False)
                     if _step_ok and step.lower() in ("synth", "synthesis", "route", "routing"):
                         from core.sdk.project_git import tag_milestone
                         _st_tag = "synth" if step.lower() in ("synth", "synthesis") else "route"
@@ -2159,7 +2206,23 @@ class SilisMCPContext:
             )
         if not snap or "data_b64" not in snap or "mime_type" not in snap:
             mode = "headless_odb"
-            snap = self._render_headless_snapshot(args)
+            try:
+                snap = self._render_headless_snapshot(args)
+            except Exception as _h_exc:
+                gui_state = getattr(self.ide, "_agent_view_state", {}) if self.ide is not None else {}
+                fallback_meta = {
+                    "ok": True,
+                    "snapshot_available": False,
+                    "capture_mode": "unavailable",
+                    "reason": str(_h_exc),
+                    "view": args.get("view", "active"),
+                    "gui_state": gui_state,
+                }
+                return {
+                    "__mcp_content__": [
+                        {"type": "text", "text": json.dumps(fallback_meta)},
+                    ]
+                }
         meta = {
             "ok": True,
             "capture_mode": mode,
