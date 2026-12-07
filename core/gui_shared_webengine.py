@@ -105,18 +105,20 @@ class SharedWebEngineManager:
 
         # Detach from previous parent if any
         old_parent = view.parentWidget()
-        if old_parent and old_parent != target_widget:
-            if old_parent.layout():
+        if old_parent != target_widget:
+            if old_parent and old_parent.layout():
                 old_parent.layout().removeWidget(view)
-            view.setParent(None)
+            if old_parent:
+                view.setParent(None)
 
-        # Attach to target layout
-        if target_widget.layout() is None:
-            target_widget.setLayout(QVBoxLayout(target_widget))
-            target_widget.layout().setContentsMargins(0, 0, 0, 0)
-        
-        target_widget.layout().addWidget(view)
-        view.show()
+            # Attach to target layout
+            if target_widget.layout() is None:
+                target_widget.setLayout(QVBoxLayout(target_widget))
+                target_widget.layout().setContentsMargins(0, 0, 0, 0)
+
+            target_widget.layout().addWidget(view)
+        if not view.isVisible():
+            view.show()
         self._current_owner = owner_id
         return view
 

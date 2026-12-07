@@ -1806,56 +1806,77 @@ class SilisIDE(QMainWindow):
             if app is not None and QThread.currentThread() != self.thread():
                 self._mcp_load_wave_signal.emit(vcd_path)
                 return
-        except Exception:
-            pass
-
-        proj_root = getattr(self, "cwd", None)
-        if not proj_root and hasattr(self, "get_proj_root") and hasattr(self, "get_context"):
-            try:
-                proj_root = self.get_proj_root(self.get_context()[0] or "design")
-            except Exception:
-                proj_root = None
-
-        if not vcd_path or not os.path.isfile(vcd_path):
-            vcd_path = self._discover_latest_waveform(proj_root)
+        except Exception as exc:
+            print(f"[UI-TRACE] load_and_show_waveform thread-check error: {exc}", file=sys.stderr, flush=True)
 
         tc = getattr(self, "tab_compile", None)
         wave_w = getattr(self, "tab_waves", None) or (getattr(tc, "wave_view", None) if tc else None)
+        w_vis = wave_w.isVisible() if (wave_w is not None and hasattr(wave_w, "isVisible")) else None
+        w_sz = (wave_w.width(), wave_w.height()) if (wave_w is not None and hasattr(wave_w, "width")) else None
+        p_vis = tc.bottom_tabs.isVisible() if (tc is not None and hasattr(tc, "bottom_tabs") and hasattr(tc.bottom_tabs, "isVisible")) else None
+        print(
+            f"[UI-TRACE] load_and_show_waveform ENTER path={vcd_path!r} visible={w_vis} size={w_sz} parent_visible={p_vis}",
+            file=sys.stderr,
+            flush=True,
+        )
 
-        if vcd_path and os.path.isfile(vcd_path) and wave_w is not None:
-            try:
-                st = os.stat(vcd_path)
-                cache_key = (os.path.realpath(vcd_path), st.st_mtime_ns, st.st_size)
-            except OSError:
-                cache_key = (os.path.realpath(vcd_path), None, None)
+        try:
+            proj_root = getattr(self, "cwd", None)
+            if not proj_root and hasattr(self, "get_proj_root") and hasattr(self, "get_context"):
+                try:
+                    proj_root = self.get_proj_root(self.get_context()[0] or "design")
+                except Exception:
+                    proj_root = None
 
-            already_loaded = (
-                getattr(wave_w, "_loaded_wave_cache", None) == cache_key
-                and getattr(wave_w, "current_vcd_path", None) == os.path.abspath(vcd_path)
+            if not vcd_path or not os.path.isfile(vcd_path):
+                vcd_path = self._discover_latest_waveform(proj_root)
+
+            if vcd_path and os.path.isfile(vcd_path) and wave_w is not None:
+                try:
+                    st = os.stat(vcd_path)
+                    cache_key = (os.path.realpath(vcd_path), st.st_mtime_ns, st.st_size)
+                except OSError:
+                    cache_key = (os.path.realpath(vcd_path), None, None)
+
+                already_loaded = (
+                    getattr(wave_w, "_loaded_wave_cache", None) == cache_key
+                    and getattr(wave_w, "current_vcd_path", None) == os.path.abspath(vcd_path)
+                )
+                if not already_loaded and hasattr(wave_w, "load_file"):
+                    wave_w.load_file(vcd_path)
+                    wave_w._loaded_wave_cache = cache_key
+
+            if tc is not None:
+                if hasattr(self, "stack"):
+                    self.stack.setCurrentIndex(0)
+                if hasattr(self, "btn_front") and hasattr(self, "btn_back"):
+                    self.btn_front.setChecked(True)
+                    self.btn_back.setChecked(False)
+                if hasattr(tc, "bottom_tabs"):
+                    tc.bottom_tabs.setVisible(True)
+                    if wave_w is not None:
+                        tc.bottom_tabs.setCurrentWidget(wave_w)
+                    else:
+                        tc.bottom_tabs.setCurrentIndex(2)
+                if hasattr(tc, "right_split"):
+                    rs = tc.right_split.sizes()
+                    if len(rs) == 2 and (rs[1] < 220 or sum(rs) <= 0):
+                        tot = max(sum(rs), 800)
+                        tc.right_split.setSizes([max(200, int(tot * 0.70)), max(220, int(tot * 0.30))])
+            if hasattr(self, "act_view_waveform"):
+                self.act_view_waveform.setChecked(True)
+
+            w_vis2 = wave_w.isVisible() if (wave_w is not None and hasattr(wave_w, "isVisible")) else None
+            w_sz2 = (wave_w.width(), wave_w.height()) if (wave_w is not None and hasattr(wave_w, "width")) else None
+            p_vis2 = tc.bottom_tabs.isVisible() if (tc is not None and hasattr(tc, "bottom_tabs") and hasattr(tc.bottom_tabs, "isVisible")) else None
+            print(
+                f"[UI-TRACE] load_and_show_waveform EXIT path={vcd_path!r} visible={w_vis2} size={w_sz2} parent_visible={p_vis2}",
+                file=sys.stderr,
+                flush=True,
             )
-            if not already_loaded and hasattr(wave_w, "load_file"):
-                wave_w.load_file(vcd_path)
-                wave_w._loaded_wave_cache = cache_key
-
-        if tc is not None:
-            if hasattr(self, "stack"):
-                self.stack.setCurrentIndex(0)
-            if hasattr(self, "btn_front") and hasattr(self, "btn_back"):
-                self.btn_front.setChecked(True)
-                self.btn_back.setChecked(False)
-            if hasattr(tc, "bottom_tabs"):
-                tc.bottom_tabs.setVisible(True)
-                if wave_w is not None:
-                    tc.bottom_tabs.setCurrentWidget(wave_w)
-                else:
-                    tc.bottom_tabs.setCurrentIndex(2)
-            if hasattr(tc, "right_split"):
-                rs = tc.right_split.sizes()
-                if len(rs) == 2 and (rs[1] < 220 or sum(rs) <= 0):
-                    tot = max(sum(rs), 800)
-                    tc.right_split.setSizes([max(200, int(tot * 0.70)), max(220, int(tot * 0.30))])
-        if hasattr(self, "act_view_waveform"):
-            self.act_view_waveform.setChecked(True)
+        except Exception as exc:
+            print(f"[UI-TRACE] load_and_show_waveform ERROR: {exc}", file=sys.stderr, flush=True)
+            raise
 
     def load_and_show_schematic(self, netlist_or_json_path=None):
         """Thread-safe canonical loader that discovers/loads schematic JSON/RTL and expands the Schematic pane."""
@@ -1864,65 +1885,111 @@ class SilisIDE(QMainWindow):
             if app is not None and QThread.currentThread() != self.thread():
                 self._mcp_load_schem_signal.emit(netlist_or_json_path)
                 return
-        except Exception:
-            pass
-
-        proj_root = getattr(self, "cwd", None)
-        if not proj_root and hasattr(self, "get_proj_root") and hasattr(self, "get_context"):
-            try:
-                proj_root = self.get_proj_root(self.get_context()[0] or "design")
-            except Exception:
-                proj_root = None
-
-        top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
-        if not netlist_or_json_path or not os.path.isfile(netlist_or_json_path):
-            netlist_or_json_path = self._discover_latest_schematic(proj_root, top_m)
+        except Exception as exc:
+            print(f"[UI-TRACE] load_and_show_schematic thread-check error: {exc}", file=sys.stderr, flush=True)
 
         tc = getattr(self, "tab_compile", None)
         schem_w = getattr(self, "tab_schem", None) or (getattr(tc, "schem_view", None) if tc else None)
+        top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
+        s_vis = schem_w.isVisible() if (schem_w is not None and hasattr(schem_w, "isVisible")) else None
+        s_sz = (schem_w.width(), schem_w.height()) if (schem_w is not None and hasattr(schem_w, "width")) else None
+        p_vis = tc.schem_container.isVisible() if (tc is not None and hasattr(tc, "schem_container") and hasattr(tc.schem_container, "isVisible")) else None
+        print(
+            f"[UI-TRACE] load_and_show_schematic ENTER path={netlist_or_json_path!r} top_m={top_m!r} "
+            f"visible={s_vis} size={s_sz} parent_visible={p_vis}",
+            file=sys.stderr,
+            flush=True,
+        )
 
-        if tc is not None:
-            if hasattr(self, "stack"):
-                self.stack.setCurrentIndex(0)
-            if hasattr(self, "btn_front") and hasattr(self, "btn_back"):
-                self.btn_front.setChecked(True)
-                self.btn_back.setChecked(False)
-            if hasattr(tc, "show_schematic"):
-                tc.show_schematic(True)
-            if hasattr(tc, "schem_container"):
-                tc.schem_container.setVisible(True)
-            if hasattr(tc, "top_work_split"):
-                tc.top_work_split.setVisible(True)
-                tws = tc.top_work_split.sizes()
-                if len(tws) == 2 and (tws[1] < 320 or sum(tws) <= 0):
-                    tot = max(sum(tws), 1000)
-                    tc.top_work_split.setSizes([max(300, int(tot * 0.65)), max(320, int(tot * 0.35))])
-        if hasattr(self, "act_view_schematic"):
-            self.act_view_schematic.setChecked(True)
+        try:
+            proj_root = getattr(self, "cwd", None)
+            if not proj_root and hasattr(self, "get_proj_root") and hasattr(self, "get_context"):
+                try:
+                    proj_root = self.get_proj_root(self.get_context()[0] or "design")
+                except Exception:
+                    proj_root = None
 
-        if schem_w is None:
-            return
+            if not netlist_or_json_path or not os.path.isfile(netlist_or_json_path):
+                netlist_or_json_path = self._discover_latest_schematic(proj_root, top_m)
 
-        if netlist_or_json_path and os.path.isfile(netlist_or_json_path) and netlist_or_json_path.lower().endswith(".json"):
-            try:
-                st = os.stat(netlist_or_json_path)
-                cache_key = (os.path.realpath(netlist_or_json_path), st.st_mtime_ns, st.st_size)
-            except OSError:
-                cache_key = (os.path.realpath(netlist_or_json_path), None, None)
+            # Auto-resolve top_m from Yosys JSON if missing or mismatched
+            if netlist_or_json_path and os.path.isfile(netlist_or_json_path) and netlist_or_json_path.lower().endswith(".json"):
+                try:
+                    with open(netlist_or_json_path, "r", encoding="utf-8", errors="ignore") as _jf:
+                        _jdata = json.load(_jf) or {}
+                    _mods = _jdata.get("modules") or {}
+                    if isinstance(_mods, dict) and _mods and top_m not in _mods:
+                        _resolved = None
+                        for _k, _mdata in _mods.items():
+                            _attr_top = str(((_mdata or {}).get("attributes") or {}).get("top", "")).strip()
+                            if _attr_top == "1" or (_attr_top and set(_attr_top) <= {"0", "1"} and _attr_top.endswith("1")):
+                                _resolved = _k
+                                break
+                        if not _resolved:
+                            _bn = os.path.basename(netlist_or_json_path)
+                            if _bn.startswith("structural_") and _bn.lower().endswith(".json"):
+                                _stem = _bn[len("structural_"):-len(".json")]
+                                if _stem.endswith("_gate"):
+                                    _stem = _stem[:-len("_gate")]
+                                if _stem in _mods:
+                                    _resolved = _stem
+                        top_m = _resolved or next(iter(_mods.keys()))
+                except Exception as _je:
+                    print(f"[UI-TRACE] load_and_show_schematic JSON top_m resolve error: {_je}", file=sys.stderr, flush=True)
 
-            if getattr(schem_w, "_loaded_schem_cache", None) != cache_key:
-                if hasattr(schem_w, "load_from_path"):
-                    schem_w.load_from_path(netlist_or_json_path, top_m, "block")
-                elif hasattr(schem_w, "view") and hasattr(schem_w.view, "load_json"):
-                    schem_w.view.load_json(netlist_or_json_path, top_m, "block")
-                elif hasattr(schem_w, "load_json"):
-                    schem_w.load_json(netlist_or_json_path, top_m, "block")
-                schem_w._loaded_schem_cache = cache_key
-        else:
-            if hasattr(schem_w, "invoke_engine") and top_m:
-                schem_w.invoke_engine(top_m, "block")
-            elif hasattr(schem_w, "load_json"):
-                schem_w.load_json(netlist_or_json_path or "", top_m, "block")
+            if tc is not None:
+                if hasattr(self, "stack"):
+                    self.stack.setCurrentIndex(0)
+                if hasattr(self, "btn_front") and hasattr(self, "btn_back"):
+                    self.btn_front.setChecked(True)
+                    self.btn_back.setChecked(False)
+                if hasattr(tc, "show_schematic"):
+                    tc.show_schematic(True)
+                if hasattr(tc, "schem_container"):
+                    tc.schem_container.setVisible(True)
+                if hasattr(tc, "top_work_split"):
+                    tc.top_work_split.setVisible(True)
+                    tws = tc.top_work_split.sizes()
+                    if len(tws) == 2 and (tws[1] < 320 or sum(tws) <= 0):
+                        tot = max(sum(tws), 1000)
+                        tc.top_work_split.setSizes([max(300, int(tot * 0.65)), max(320, int(tot * 0.35))])
+            if hasattr(self, "act_view_schematic"):
+                self.act_view_schematic.setChecked(True)
+
+            if schem_w is not None:
+                if netlist_or_json_path and os.path.isfile(netlist_or_json_path) and netlist_or_json_path.lower().endswith(".json"):
+                    try:
+                        st = os.stat(netlist_or_json_path)
+                        cache_key = (os.path.realpath(netlist_or_json_path), st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        cache_key = (os.path.realpath(netlist_or_json_path), None, None)
+
+                    if getattr(schem_w, "_loaded_schem_cache", None) != cache_key:
+                        if hasattr(schem_w, "load_from_path"):
+                            schem_w.load_from_path(netlist_or_json_path, top_m, "block")
+                        elif hasattr(schem_w, "view") and hasattr(schem_w.view, "load_json"):
+                            schem_w.view.load_json(netlist_or_json_path, top_m, "block")
+                        elif hasattr(schem_w, "load_json"):
+                            schem_w.load_json(netlist_or_json_path, top_m, "block")
+                        schem_w._loaded_schem_cache = cache_key
+                else:
+                    if hasattr(schem_w, "invoke_engine") and top_m:
+                        schem_w.invoke_engine(top_m, "block")
+                    elif hasattr(schem_w, "load_json"):
+                        schem_w.load_json(netlist_or_json_path or "", top_m, "block")
+
+            s_vis2 = schem_w.isVisible() if (schem_w is not None and hasattr(schem_w, "isVisible")) else None
+            s_sz2 = (schem_w.width(), schem_w.height()) if (schem_w is not None and hasattr(schem_w, "width")) else None
+            p_vis2 = tc.schem_container.isVisible() if (tc is not None and hasattr(tc, "schem_container") and hasattr(tc.schem_container, "isVisible")) else None
+            print(
+                f"[UI-TRACE] load_and_show_schematic EXIT path={netlist_or_json_path!r} top_m={top_m!r} "
+                f"visible={s_vis2} size={s_sz2} parent_visible={p_vis2}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[UI-TRACE] load_and_show_schematic ERROR: {exc}", file=sys.stderr, flush=True)
+            raise
 
     def _handle_verif_success(self, vcd_path=None):
         """Main-thread handler: show both schematic and waveform viewer on simulation success."""

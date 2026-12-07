@@ -450,22 +450,52 @@ class SignalPeeker(QWidget):
         if candidates:
             self.load_file(max(candidates, key=os.path.getctime))
 
-    def load_file(self, path):
-        self.current_vcd_path = os.path.abspath(path)
-        base_name = os.path.basename(self.current_vcd_path)
-        if hasattr(self.ide, "log_system"):
-            self.ide.log_system(f"Loading Waves: {base_name}")
-
-        # Index VCD for timeline scrubbing and live schematic wire animations
+    def _trace_geom(self):
         try:
-            from signalpeeker.vcd_tracker import FastVcdTracker
-            self._vcd_tracker = FastVcdTracker(self.current_vcd_path)
-        except Exception as e:
-            print(f"[SILIS] Could not initialize VCD tracker: {e}")
-            self._vcd_tracker = None
+            p = self.parentWidget()
+            return (
+                self.isVisible(),
+                (self.width(), self.height()),
+                p.isVisible() if p is not None else None,
+            )
+        except Exception:
+            return (None, None, None)
 
-        self.ensure_viewer()
-        self._send_vcd_to_webview(self.current_vcd_path)
+    def load_file(self, path):
+        import sys as _sys
+        vis, sz, p_vis = self._trace_geom()
+        print(
+            f"[UI-TRACE] SignalPeeker.load_file ENTER path={path!r} "
+            f"visible={vis} size={sz} parent_visible={p_vis}",
+            file=_sys.stderr,
+            flush=True,
+        )
+        try:
+            self.current_vcd_path = os.path.abspath(path)
+            base_name = os.path.basename(self.current_vcd_path)
+            if hasattr(self.ide, "log_system"):
+                self.ide.log_system(f"Loading Waves: {base_name}")
+
+            # Index VCD for timeline scrubbing and live schematic wire animations
+            try:
+                from signalpeeker.vcd_tracker import FastVcdTracker
+                self._vcd_tracker = FastVcdTracker(self.current_vcd_path)
+            except Exception as e:
+                print(f"[UI-TRACE] SignalPeeker.load_file FastVcdTracker error: {e}", file=_sys.stderr, flush=True)
+                self._vcd_tracker = None
+
+            self.ensure_viewer()
+            self._send_vcd_to_webview(self.current_vcd_path)
+            vis2, sz2, p_vis2 = self._trace_geom()
+            print(
+                f"[UI-TRACE] SignalPeeker.load_file EXIT path={self.current_vcd_path!r} "
+                f"visible={vis2} size={sz2} parent_visible={p_vis2}",
+                file=_sys.stderr,
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[UI-TRACE] SignalPeeker.load_file ERROR: {exc}", file=_sys.stderr, flush=True)
+            raise
 
     def _auto_add_default_signals(self, path):
         for sig in _extract_default_vcd_signals(path, limit=8):
@@ -503,7 +533,16 @@ class SignalPeeker(QWidget):
         self._auto_add_default_signals(path)
 
     def _send_vcd_to_webview(self, path):
+        import sys as _sys
+        vis, sz, p_vis = self._trace_geom()
+        print(
+            f"[UI-TRACE] SignalPeeker._send_vcd_to_webview ENTER path={path!r} "
+            f"visible={vis} size={sz} parent_visible={p_vis}",
+            file=_sys.stderr,
+            flush=True,
+        )
         if not path or not os.path.isfile(path):
+            print(f"[UI-TRACE] SignalPeeker._send_vcd_to_webview SKIPPED (missing file) path={path!r}", file=_sys.stderr, flush=True)
             return
         web_mgr = SharedWebEngineManager.get_instance()
         wc = self.__dict__.get("web_container")
@@ -512,6 +551,7 @@ class SignalPeeker(QWidget):
             view = web_mgr.get_view()
         if not view:
             self._pending_vcd_path = path
+            print(f"[UI-TRACE] SignalPeeker._send_vcd_to_webview DEFERRED (no WebEngine view) path={path!r}", file=_sys.stderr, flush=True)
             return
         try:
             def _on_ready_check(is_ready):
@@ -520,24 +560,39 @@ class SignalPeeker(QWidget):
                     self._pending_vcd_path = None
                     self._js_retry_count = 0
                     self._push_vcd_js(view, path)
+                    print(
+                        f"[UI-TRACE] SignalPeeker._send_vcd_to_webview EXIT (pushed) path={path!r}",
+                        file=_sys.stderr,
+                        flush=True,
+                    )
                 elif self._js_retry_count < 75:
                     self._js_retry_count += 1
                     self._pending_vcd_path = path
                     QTimer.singleShot(200, lambda _p=path: self._send_vcd_to_webview(_p))
                 else:
                     self._push_vcd_js(view, path)
+                    print(
+                        f"[UI-TRACE] SignalPeeker._send_vcd_to_webview EXIT (timeout fallback push) path={path!r}",
+                        file=_sys.stderr,
+                        flush=True,
+                    )
 
             page = view.page()
             # In mocked tests where runJavaScript doesn't invoke callback, push directly as fallback.
             if type(page).__module__.startswith("unittest.mock"):
                 self._push_vcd_js(view, path)
+                print(
+                    f"[UI-TRACE] SignalPeeker._send_vcd_to_webview EXIT (mock push) path={path!r}",
+                    file=_sys.stderr,
+                    flush=True,
+                )
             else:
                 page.runJavaScript(
                     "Boolean(window.loadVcdContent && window.__rohdMessageCallback)",
                     _on_ready_check,
                 )
         except Exception as e:
-            print(f"[SILIS] Failed to load waveform into ROHD: {e}")
+            print(f"[UI-TRACE] SignalPeeker._send_vcd_to_webview ERROR: {e}", file=_sys.stderr, flush=True)
 
     def add_signal_by_name(self, signal_name):
         """

@@ -123,17 +123,84 @@ class SilisSchematic(QWidget):
         path, module, mode = pending
         self.load_json(path, module, mode)
 
+    def _resolve_top_module_from_json(self, path, module):
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                data = json.load(f) or {}
+            mods = data.get("modules") or {}
+            if not isinstance(mods, dict) or not mods:
+                return module
+            if module and module in mods:
+                return module
+            for k, mdata in mods.items():
+                attrs = (mdata or {}).get("attributes") or {}
+                top_attr = str(attrs.get("top", "")).strip()
+                if top_attr == "1" or (top_attr and set(top_attr) <= {"0", "1"} and top_attr.endswith("1")):
+                    return k
+            bn = os.path.basename(path)
+            if bn.startswith("structural_") and bn.lower().endswith(".json"):
+                stem = bn[len("structural_"):-len(".json")]
+                if stem.endswith("_gate"):
+                    stem = stem[:-len("_gate")]
+                if stem in mods:
+                    return stem
+            return next(iter(mods.keys()))
+        except Exception as exc:
+            print(f"[UI-TRACE] SilisSchematic._resolve_top_module_from_json error: {exc}", file=sys.stderr, flush=True)
+            return module
+
+    def _trace_geom(self):
+        try:
+            p = self.parentWidget()
+            return (
+                self.isVisible(),
+                (self.width(), self.height()),
+                p.isVisible() if p is not None else None,
+            )
+        except Exception:
+            return (None, None, None)
+
     def load_json(self, path, module, mode):
-        self.ensure_engine()
-        if schematic_engine and self.fast_view:
-            if not getattr(self, "_engine_loaded", False):
-                self._pending_load = (path, module, mode)
-                return
-            self.stack.setCurrentWidget(self.native_fast_view)
-            self.fast_view.clear()
-            if not (os.path.exists(path) and path.endswith(".json")): return
-            self.fast_view.load_json(path, module, mode)
-            self.fast_view.fit_in_view()
+        vis, sz, p_vis = self._trace_geom()
+        print(
+            f"[UI-TRACE] SilisSchematic.load_json ENTER path={path!r} top_m={module!r} mode={mode!r} "
+            f"visible={vis} size={sz} parent_visible={p_vis}",
+            file=sys.stderr,
+            flush=True,
+        )
+        try:
+            self.ensure_engine()
+            if schematic_engine and self.fast_view:
+                if not getattr(self, "_engine_loaded", False):
+                    self._pending_load = (path, module, mode)
+                    print(
+                        f"[UI-TRACE] SilisSchematic.load_json DEFERRED (engine not loaded) path={path!r} top_m={module!r}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return
+                self.stack.setCurrentWidget(self.native_fast_view)
+                self.fast_view.clear()
+                if not (os.path.exists(path) and path.endswith(".json")):
+                    print(
+                        f"[UI-TRACE] SilisSchematic.load_json SKIPPED (missing/non-json) path={path!r}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return
+                resolved_mod = self._resolve_top_module_from_json(path, module)
+                self.fast_view.load_json(path, resolved_mod, mode)
+                self.fast_view.fit_in_view()
+                vis2, sz2, p_vis2 = self._trace_geom()
+                print(
+                    f"[UI-TRACE] SilisSchematic.load_json EXIT path={path!r} top_m={resolved_mod!r} "
+                    f"visible={vis2} size={sz2} parent_visible={p_vis2}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[UI-TRACE] SilisSchematic.load_json ERROR: {exc}", file=sys.stderr, flush=True)
+            raise
 
     def set_wire_values(self, updates):
         if not updates: return
