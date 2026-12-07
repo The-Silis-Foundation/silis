@@ -202,6 +202,14 @@ def _notify_ide_file_edit(ctx: Any, abs_path: str, new_text: str, diff_meta: Dic
         _refresh_ide_workspace(ctx)
 
 
+def _auto_commit_mcp(proj: Any, paths: List[str], message: str) -> None:
+    try:
+        from core.sdk.project_git import commit_source_change
+        commit_source_change(proj.root_dir, paths, message)
+    except Exception:
+        pass
+
+
 def _normalize_subdir(raw_subdir: str, default_dir: str) -> str:
     s = (raw_subdir or "").strip().replace("\\", "/").strip("/")
     d = default_dir.strip("/")
@@ -304,6 +312,7 @@ def handle_define_rtl(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
         ast_summary = read_ast([(wmeta["rel_path"], dest)], max_depth=2, fmt="tree")
 
     _notify_ide_file_edit(ctx, dest, content, diff_meta)
+    _auto_commit_mcp(proj, [dest, getattr(proj, "proj_file", "")], f"mcp(rtl:define_rtl): {wmeta['rel_path']} ({diff_meta['summary']})")
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -356,6 +365,7 @@ def handle_define_tb(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any
         )
 
     _notify_ide_file_edit(ctx, dest, content, diff_meta)
+    _auto_commit_mcp(proj, [dest, getattr(proj, "proj_file", "")], f"mcp(rtl:define_tb): {wmeta['rel_path']} ({diff_meta['summary']})")
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -443,6 +453,7 @@ def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, An
                         port_warnings.append(f"SDC references port '{p}' not found on top module '{proj.top_module}' (known: {sorted(known_ports)[:15]}).")
 
     _notify_ide_file_edit(ctx, dest, sdc_text, diff_sdc)
+    _auto_commit_mcp(proj, [dest, getattr(proj, "proj_file", "")], f"mcp(constraints:define_sdc): {wmeta['rel_path']} ({diff_sdc['summary']})")
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -594,6 +605,7 @@ def handle_write_upf(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Di
                         inst_warnings.append(f"UPF element '{tok}' not found among RTL instances ({sorted(known_insts)[:12]}).")
 
     _notify_ide_file_edit(ctx, dest, upf_text, _compute_diff_meta(prev_upf, upf_text, "write_upf"))
+    _auto_commit_mcp(proj, [dest, getattr(proj, "proj_file", "")], f"mcp(constraints:write_upf): {wmeta['rel_path']}")
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -671,6 +683,7 @@ def handle_write_pin_config(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]
         pipe._spec_fps.setdefault("iopins", {}).update(prev_io)
 
     _notify_ide_file_edit(ctx, dest, cfg_text, _compute_diff_meta(prev_pin, cfg_text, "write_pin_config"))
+    _auto_commit_mcp(proj, [dest, getattr(proj, "proj_file", "")], f"mcp(constraints:write_pin_config): {wmeta['rel_path']}")
     gv = ctx._route_gui(0, "editor", artifact_path=dest)
     return {
         "ok": True,
@@ -736,6 +749,7 @@ def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str
             elif rel_written.startswith("tb/"):
                 proj.add_tb(target)
         _notify_ide_file_edit(ctx, target, content, _compute_diff_meta(prev_txt, content, "workspace.write"))
+        _auto_commit_mcp(proj, [target, getattr(proj, "proj_file", "")], f"mcp(workspace:write): {rel_written}")
         return {"ok": True, "action": "write", "file": wmeta}
 
     if action == "move":
@@ -761,11 +775,14 @@ def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str
             proj.save()
         _refresh_ide_workspace(ctx)
         root_real = os.path.realpath(proj.root_dir)
+        rel_s = os.path.relpath(src_p, root_real)
+        rel_d = os.path.relpath(dst_p, root_real)
+        _auto_commit_mcp(proj, [src_p, dst_p, getattr(proj, "proj_file", "")], f"mcp(workspace:move): {rel_s} -> {rel_d}")
         return {
             "ok": True,
             "action": "move",
-            "src": os.path.relpath(src_p, root_real),
-            "dst": os.path.relpath(dst_p, root_real),
+            "src": rel_s,
+            "dst": rel_d,
         }
 
     if action == "list":
@@ -850,7 +867,9 @@ def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str
                 from .security import validate_remote_hdl
                 validate_remote_hdl(new_full, filename=args["path"])
         wmeta = atomic_write_text(proj.root_dir, target, new_full, overwrite=True)
-        _notify_ide_file_edit(ctx, target, new_full, _compute_diff_meta(old_full, new_full, "workspace.patch"))
+        _patch_meta = _compute_diff_meta(old_full, new_full, "workspace.patch")
+        _notify_ide_file_edit(ctx, target, new_full, _patch_meta)
+        _auto_commit_mcp(proj, [target], f"mcp(workspace:patch): {wmeta['rel_path']} ({_patch_meta['summary']})")
         return {"ok": True, "action": "patch", "dry_run": False, "diff": diff_txt, "file": wmeta}
 
     if action == "search":
@@ -921,7 +940,9 @@ def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str
         if changed:
             proj.save()
         _refresh_ide_workspace(ctx)
-        return {"ok": True, "action": "delete", "deleted": os.path.relpath(target, os.path.realpath(proj.root_dir))}
+        del_rel = os.path.relpath(target, os.path.realpath(proj.root_dir))
+        _auto_commit_mcp(proj, [target, getattr(proj, "proj_file", "")], f"mcp(workspace:delete): {del_rel}")
+        return {"ok": True, "action": "delete", "deleted": del_rel}
 
     if action == "read_ast":
         if args.get("path"):

@@ -3748,7 +3748,7 @@ class SilisIDE(QMainWindow):
     def new_file(self): 
         self.current_file = None; self.tab_compile.editor.clear(); self.lbl_proj.setText("Untitled")
 
-    def save_file(self):
+    def save_file(self, commit_reason=None):
         if not self.current_file:
             f, _ = QFileDialog.getSaveFileName(self, "Save", self.cwd)
             if f: self.current_file = f
@@ -3761,6 +3761,13 @@ class SilisIDE(QMainWindow):
             with open(self.current_file, 'w') as f: f.write(content)
             self.log_system(f"Saved {os.path.basename(self.current_file)}")
             self.lbl_proj.setText(os.path.basename(self.current_file))
+            if commit_reason and getattr(self, "cwd", None) and os.path.isdir(os.path.join(self.cwd, ".git")):
+                try:
+                    from core.sdk.project_git import commit_source_change
+                    rel_f = os.path.relpath(os.path.realpath(self.current_file), os.path.realpath(self.cwd))
+                    commit_source_change(self.cwd, [self.current_file], f"{commit_reason}: {rel_f}")
+                except Exception:
+                    pass
             if hasattr(self.tab_compile, 'editor') and hasattr(self.tab_compile.editor, 'mark_dirty'):
                 self.tab_compile.editor.mark_dirty(self.current_file, False)
                 if hasattr(self.tab_compile.editor, 'run_linter'):

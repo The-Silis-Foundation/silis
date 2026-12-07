@@ -223,6 +223,7 @@ class SilisMCPServer:
                         "Note: generated OpenRAM macro stubs are ALREADY created & registered in rtl/ — instantiate directly without duplicating. "
                         "(3) fps(action='auto_plan'|'declare', ...) -> flow(action='run', steps=['fps','place','cts','route','fill','gds']), checking debug(action='scan_log') between stages. "
                         "(4) Verify via flow(action='drc_verify') + debug(action='def_verify_all') + debug(action='qor', kind='signoff_summary') + gui(action='snapshot'). "
+                        "(5) Every project has an auto-maintained Git history (one commit per MCP source change, auto pass/<stage>-<N> tags); inspect or roll back safely via project(action='git_status'|'git_log'|'git_diff'|'git_restore'|'git_checkpoint'). "
                         + ("Use execute_sdk_python (returns `stdout` and `result`) for any extra SDK call." if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") == "1" else "")
                     ),
                 }

@@ -809,6 +809,11 @@ class SilisMCPContext:
                         proj.save()
                 with self._lock:
                     self._bind_project(proj.root_dir)
+                try:
+                    from core.sdk.project_git import ensure_project_repo
+                    ensure_project_repo(proj.root_dir)
+                except Exception:
+                    pass
                 self._sync_ide_project(proj.root_dir, proj.pdk)
                 return self._envelope("project_create", t0, {"project": proj.to_dict(), **self._project_hygiene_meta(proj)})
             finally:
@@ -840,6 +845,11 @@ class SilisMCPContext:
                 self.jobs.release_project_lock(self._project.root_dir, _cur_lock)
             with self._lock:
                 proj, _ = self._bind_project(path_or_name)
+            try:
+                from core.sdk.project_git import ensure_project_repo
+                ensure_project_repo(proj.root_dir)
+            except Exception:
+                pass
             self._sync_ide_project(proj.root_dir, proj.pdk)
             return self._envelope("project_load", t0, {"project": proj.to_dict(), **self._project_hygiene_meta(proj)})
         if action == "summary":
@@ -1679,6 +1689,10 @@ class SilisMCPContext:
                         _sc = scan_stage_log(proj, "synth")
                         _mk = [] if _sc.get("status") == "CLEAN" else list(_sc.get("file_markers") or [])
                         self._run_gui(lambda _m=_mk: self.ide.on_mcp_diagnostics(_m), wait=False)
+                    if _step_ok and step.lower() in ("synth", "synthesis", "route", "routing"):
+                        from core.sdk.project_git import tag_milestone
+                        _st_tag = "synth" if step.lower() in ("synth", "synthesis") else "route"
+                        tag_milestone(proj.root_dir, _st_tag)
                 except Exception:
                     pass
                 gv = _route_for_step(step)
@@ -2253,6 +2267,42 @@ class SilisMCPContext:
             cdir = os.path.join(proj.root_dir, "checkpoints")
             ckpts = sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []
             return self._canonical_envelope("project", act, t0, data={"checkpoints": ckpts})
+        if act in ("git_status", "git_log", "git_diff", "git_restore", "git_checkpoint"):
+            proj, _ = self._require_project()
+            from core.sdk.project_git import git_status, git_log, git_diff, git_restore, git_checkpoint
+            if act == "git_status":
+                return self._canonical_envelope("project", act, t0, data=git_status(proj.root_dir))
+            if act == "git_log":
+                return self._canonical_envelope("project", act, t0, data=git_log(proj.root_dir, limit=int(args.get("limit", 15)), path=args.get("path")))
+            if act == "git_diff":
+                return self._canonical_envelope("project", act, t0, data=git_diff(proj.root_dir, rev=args.get("rev"), rev2=args.get("rev2"), path=args.get("path"), max_lines=int(args.get("max_lines", 250))))
+            if act == "git_restore":
+                import uuid as _uuid
+                rev = args.get("rev")
+                if not rev:
+                    raise ValueError("project(action='git_restore') requires 'rev'.")
+                _lock_owner = f"sync_git_{_uuid.uuid4().hex[:8]}"
+                self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "project_git_restore")
+                try:
+                    res = git_restore(proj.root_dir, rev=str(rev), path=args.get("path"))
+                finally:
+                    self.jobs.release_project_lock(proj.root_dir, _lock_owner)
+                if self.ide is not None and res.get("restored_files"):
+                    for r_rel in res["restored_files"]:
+                        abs_r = os.path.join(os.path.realpath(proj.root_dir), r_rel)
+                        if os.path.isfile(abs_r) and hasattr(self.ide, "on_mcp_file_edited"):
+                            try:
+                                with open(abs_r, "r", encoding="utf-8", errors="ignore") as _rf:
+                                    _rtxt = _rf.read()
+                                self._run_gui(lambda _p=abs_r, _t=_rtxt: self.ide.on_mcp_file_edited(_p, _t, {"tool": "git_restore", "added_count": 0, "deleted_count": 0, "summary": f"Restored from {res.get('restored_from')}"}), wait=False)
+                            except Exception:
+                                pass
+                return self._canonical_envelope("project", act, t0, data=res)
+            if act == "git_checkpoint":
+                lbl = args.get("label") or args.get("tag")
+                if not lbl:
+                    raise ValueError("project(action='git_checkpoint') requires 'label'.")
+                return self._canonical_envelope("project", act, t0, data=git_checkpoint(proj.root_dir, label=str(lbl)))
         raise ValueError(f"Unsupported project action '{act}'.")
 
     def _c_workspace(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -2540,8 +2590,8 @@ class SilisMCPContext:
                 "pdk_name": {"type": "string"}, "pdk": {"type": "string"}, "remote": {"type": "boolean"},
                 "set_default": {"type": "boolean"}, "shallow": {"type": "boolean"},
             }, ["action"]), self._c_pdk),
-            "project": ("Manage Silis ASIC projects and DB checkpoints (list, create, open, register, checkpoint_save, checkpoint_restore, checkpoint_list).", _obj({
-                "action": {"type": "string", "enum": ["list", "create", "open", "register", "checkpoint_save", "checkpoint_restore", "checkpoint_list"]},
+            "project": ("Manage Silis ASIC projects, DB checkpoints, and auto-maintained project Git history (list, create, open, register, checkpoint_save, checkpoint_restore, checkpoint_list, git_status, git_log, git_diff, git_restore, git_checkpoint).", _obj({
+                "action": {"type": "string", "enum": ["list", "create", "open", "register", "checkpoint_save", "checkpoint_restore", "checkpoint_list", "git_status", "git_log", "git_diff", "git_restore", "git_checkpoint"]},
                 "name": {"type": "string"}, "path": {"type": "string"},
                 "top": {"type": "string"}, "top_module": {"type": "string"},
                 "pdk": {"type": "string"}, "loc": {"type": "string"}, "location": {"type": "string"},
@@ -2551,6 +2601,8 @@ class SilisMCPContext:
                 "sdc": {"type": "array", "items": {"type": "string"}},
                 "macros": {"type": "array", "items": {"type": "string"}},
                 "tag": {"type": "string"},
+                "limit": {"type": "integer"}, "rev": {"type": "string"}, "rev2": {"type": "string"},
+                "label": {"type": "string"}, "max_lines": {"type": "integer"},
             }, ["action"]), self._c_project),
             "workspace": ("Jailed shell-free workspace file & AST operations: tree, list, read, write, patch, move, search, stat, delete, read_ast, read_symbol.", _obj({
                 "action": {"type": "string", "enum": ["tree", "list", "read", "write", "patch", "move", "search", "stat", "delete", "read_ast", "read_symbol"]},

@@ -542,6 +542,15 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
 
         preview_def = os.path.join(proj.results_dir, ".fps_preview.def")
         fp_cur.export_def(preview_def)
+        try:
+            from core.sdk.project_git import commit_source_change
+            commit_source_change(
+                proj.root_dir,
+                [spec_path, os.path.join(proj.root_dir, ".silis_fp_session.json"), getattr(proj, "proj_file", ""), os.path.join(proj.root_dir, "run_floorplan.tcl")],
+                "mcp(fps:declare): updated floorplan/PDN/IO spec",
+            )
+        except Exception:
+            pass
         gv = ctx._route_gui(1, "layout", artifact_path=preview_def)
         return {
             "dry_run": False,

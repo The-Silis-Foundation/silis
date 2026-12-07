@@ -257,6 +257,12 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
                     error_count=sc["error_count"],
                     warning_count=sc["warning_count"],
                 )
+                if sim_ok:
+                    try:
+                        from core.sdk.project_git import tag_milestone
+                        tag_milestone(proj.root_dir, "sim")
+                    except Exception:
+                        pass
                 if getattr(ctx, "ide", None) is not None and hasattr(ctx.ide, "on_mcp_diagnostics"):
                     markers_to_push = [] if sc.get("status") == "CLEAN" else list(sc.get("file_markers") or [])
                     ctx._run_gui(lambda _m=markers_to_push: ctx.ide.on_mcp_diagnostics(_m), wait=False)

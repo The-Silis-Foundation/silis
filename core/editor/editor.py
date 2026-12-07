@@ -464,7 +464,10 @@ class MonacoEditorWrapper(QWidget):
             parent = self.parent()
             while parent:
                 if hasattr(parent, 'ide') and hasattr(parent.ide, 'save_file'):
-                    parent.ide.save_file()
+                    try:
+                        parent.ide.save_file(commit_reason="user(monaco:undo)")
+                    except TypeError:
+                        parent.ide.save_file()
                     break
                 elif hasattr(parent, 'save_file'):
                     parent.save_file()
