@@ -38,6 +38,7 @@ class TestPass6CMDReportsAndOpen(unittest.TestCase):
                 f.write("$timescale 1ns $end\n$enddefinitions $end\n#0\n")
 
             ide_mock = MagicMock()
+            ide_mock.queue_timer = None
             ctx = SilisMCPContext(ide=None)
             ctx.ide = ide_mock
             ctx._run_gui = lambda fn, wait=False: fn()

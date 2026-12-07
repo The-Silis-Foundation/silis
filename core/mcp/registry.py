@@ -1033,8 +1033,13 @@ class SilisMCPContext:
                     self._run_gui(lambda: self.ide.load_and_show_schematic(), wait=False)
                 if hasattr(self.ide, "load_and_show_waveform"):
                     self._run_gui(lambda _v=_first_vcd: self.ide.load_and_show_waveform(_v), wait=False)
-                if rep_md_path and os.path.isfile(rep_md_path) and hasattr(self.ide, "open_file_in_editor"):
-                    self._run_gui(lambda _rp=rep_md_path: self.ide.open_file_in_editor(_rp), wait=False)
+                if rep_md_path and os.path.isfile(rep_md_path):
+                    q = getattr(self.ide, "queue", None)
+                    qt = getattr(self.ide, "queue_timer", None)
+                    if q is not None and qt is not None and qt.isActive():
+                        q.put(("OPEN_REPORT", rep_md_path))
+                    elif hasattr(self.ide, "open_file_in_editor"):
+                        self._run_gui(lambda _rp=rep_md_path: self.ide.open_file_in_editor(_rp), wait=False)
             gv = self._route_gui(0, "waveform", artifact_path=vcds[0] if vcds else None)
             return self._envelope("rtl_simulate", t0, {"simulation": res, "waveforms": vcds}, gui_view=gv)
 
@@ -1762,8 +1767,13 @@ class SilisMCPContext:
                                     f"- **Errors:** {_sc.get('error_count', 0)} | **Warnings:** {_sc.get('warning_count', 0)}\n"
                                     f"- **Netlist:** `{net_p if os.path.isfile(net_p) else 'pending'}`\n"
                                 )
-                        if self.ide is not None and os.path.isfile(synth_md) and hasattr(self.ide, "open_file_in_editor"):
-                            self._run_gui(lambda _sm=synth_md: self.ide.open_file_in_editor(_sm), wait=False)
+                        if self.ide is not None and os.path.isfile(synth_md):
+                            q = getattr(self.ide, "queue", None)
+                            qt = getattr(self.ide, "queue_timer", None)
+                            if q is not None and qt is not None and qt.isActive():
+                                q.put(("OPEN_REPORT", synth_md))
+                            elif hasattr(self.ide, "open_file_in_editor"):
+                                self._run_gui(lambda _sm=synth_md: self.ide.open_file_in_editor(_sm), wait=False)
                     if _step_ok and step.lower() in ("synth", "synthesis", "route", "routing"):
                         from core.sdk.project_git import tag_milestone
                         _st_tag = "synth" if step.lower() in ("synth", "synthesis") else "route"

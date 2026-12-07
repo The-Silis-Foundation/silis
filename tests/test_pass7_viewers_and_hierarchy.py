@@ -204,5 +204,90 @@ class TestPass7BackendLayerViewerAutoLoad(unittest.TestCase):
             self.assertIsNone(bw._pending_layer_def)
 
 
+class TestPass7UnifiedQueueAndSharedWebEngine(unittest.TestCase):
+    def test_queue_dispatch_load_waves_load_schematic_and_open_report(self):
+        import queue as _q
+        from silis import SilisIDE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = os.path.join(tmp, "build")
+            os.makedirs(bdir, exist_ok=True)
+            vcd_p = os.path.join(tmp, "sim.vcd")
+            with open(vcd_p, "w", encoding="utf-8") as f:
+                f.write("$timescale 1ns $end\n#0\n")
+            sjson = os.path.join(bdir, "structural_top.json")
+            with open(sjson, "w", encoding="utf-8") as f:
+                json.dump({"modules": {"top": {"attributes": {"top": "00000000000000000000000000000001"}}}}, f)
+            rpt_p = os.path.join(tmp, "verification_report.md")
+            with open(rpt_p, "w", encoding="utf-8") as f:
+                f.write("# Report\n")
+
+            qt = MagicMock()
+            qt.isActive.return_value = True
+            wave_w = MagicMock()
+            wave_w.current_vcd_path = None
+            schem_w = MagicMock()
+            schem_w.view._resolve_top_module_from_json.return_value = "top"
+            right_split = MagicMock()
+            right_split.sizes.return_value = [800, 0]
+            top_work_split = MagicMock()
+            top_work_split.sizes.return_value = [1000, 0]
+            tc = SimpleNamespace(
+                wave_view=wave_w,
+                schem_view=schem_w,
+                bottom_tabs=MagicMock(),
+                right_split=right_split,
+                top_work_split=top_work_split,
+                show_schematic=MagicMock(),
+            )
+            fake_ide = SimpleNamespace(
+                cwd=tmp,
+                project_config={"top_module": "top"},
+                queue=_q.Queue(),
+                queue_timer=qt,
+                tab_compile=tc,
+                tab_waves=wave_w,
+                tab_schem=schem_w,
+                act_view_waveform=MagicMock(),
+                act_view_schematic=MagicMock(),
+                switch_world=MagicMock(),
+                open_file_in_editor=MagicMock(),
+            )
+            fake_ide._discover_latest_waveform = lambda r: vcd_p
+            fake_ide._discover_latest_schematic = lambda r, m: sjson
+
+            # Enqueue via canonical loaders
+            SilisIDE.load_and_show_waveform(fake_ide, vcd_p)
+            SilisIDE.load_and_show_schematic(fake_ide, sjson)
+            fake_ide.queue.put(("OPEN_REPORT", rpt_p))
+
+            # Drain queue via process_queue
+            SilisIDE.process_queue(fake_ide)
+            wave_w.load_file.assert_called_once_with(os.path.abspath(vcd_p))
+            schem_w.load_from_path.assert_called_once_with(sjson, "top", "block")
+            fake_ide.open_file_in_editor.assert_called_once_with(rpt_p)
+
+    def test_shared_webengine_does_not_detach_same_owner_and_md_uses_own_view(self):
+        from core.gui_shared_webengine import SharedWebEngineManager
+        from core.editor.editor import MonacoMarkdownPreviewTab
+        import inspect
+
+        # Markdown preview does NOT use SharedWebEngineManager
+        src = inspect.getsource(MonacoMarkdownPreviewTab)
+        self.assertNotIn("SharedWebEngineManager", src)
+
+        # attach_to does not remove/re-add widget when parent == target_widget
+        mgr = SharedWebEngineManager()
+        target = MagicMock()
+        fake_view = MagicMock()
+        fake_view.parentWidget.return_value = target
+        fake_view.isVisible.return_value = True
+        with patch.object(mgr, "get_view", return_value=fake_view):
+            out = mgr.attach_to(target, "rohd_wave_viewer")
+        self.assertIs(out, fake_view)
+        target.layout.return_value.removeWidget.assert_not_called()
+        target.layout.return_value.addWidget.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

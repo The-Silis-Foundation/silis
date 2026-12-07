@@ -1842,9 +1842,16 @@ class SilisIDE(QMainWindow):
                     getattr(wave_w, "_loaded_wave_cache", None) == cache_key
                     and getattr(wave_w, "current_vcd_path", None) == os.path.abspath(vcd_path)
                 )
-                if not already_loaded and hasattr(wave_w, "load_file"):
-                    wave_w.load_file(vcd_path)
-                    wave_w._loaded_wave_cache = cache_key
+                if not already_loaded:
+                    q = getattr(self, "queue", None)
+                    qt = getattr(self, "queue_timer", None)
+                    if q is not None and qt is not None and qt.isActive():
+                        q.put(("LOAD_WAVES", os.path.abspath(vcd_path)))
+                        wave_w._loaded_wave_cache = cache_key
+                        return
+                    if hasattr(wave_w, "load_file"):
+                        wave_w.load_file(vcd_path)
+                        wave_w._loaded_wave_cache = cache_key
 
             if tc is not None:
                 if hasattr(self, "stack"):
@@ -1911,6 +1918,12 @@ class SilisIDE(QMainWindow):
 
             if not netlist_or_json_path or not os.path.isfile(netlist_or_json_path):
                 netlist_or_json_path = self._discover_latest_schematic(proj_root, top_m)
+
+            q = getattr(self, "queue", None)
+            qt = getattr(self, "queue_timer", None)
+            if q is not None and qt is not None and qt.isActive():
+                q.put(("LOAD_SCHEMATIC", netlist_or_json_path or top_m))
+                return
 
             # Auto-resolve top_m from Yosys JSON if missing or mismatched
             if netlist_or_json_path and os.path.isfile(netlist_or_json_path) and netlist_or_json_path.lower().endswith(".json"):
@@ -4363,6 +4376,41 @@ class SilisIDE(QMainWindow):
                 self.tab_waves.load_file(content)
                 if hasattr(self.tab_compile, 'bottom_tabs'):
                     self.tab_compile.bottom_tabs.setCurrentIndex(2) # Switch bottom tab to Waveform
+                if hasattr(self.tab_compile, 'right_split'):
+                    rs = self.tab_compile.right_split.sizes()
+                    if len(rs) == 2 and (rs[1] < 220 or sum(rs) <= 0):
+                        tot = max(sum(rs), 800)
+                        self.tab_compile.right_split.setSizes([max(200, int(tot * 0.70)), max(220, int(tot * 0.30))])
+                if hasattr(self, "act_view_waveform"):
+                    self.act_view_waveform.setChecked(True)
+
+            elif tag == "LOAD_SCHEMATIC":
+                if hasattr(self, "switch_world"):
+                    self.switch_world(0)
+                if content and isinstance(content, str) and os.path.isfile(content) and content.lower().endswith(".json"):
+                    tc = getattr(self, "tab_compile", None)
+                    schem_w = getattr(self, "tab_schem", None) or (getattr(tc, "schem_view", None) if tc else None)
+                    if tc is not None and hasattr(tc, "show_schematic"):
+                        tc.show_schematic(True)
+                    if tc is not None and hasattr(tc, "top_work_split"):
+                        tws = tc.top_work_split.sizes()
+                        if len(tws) == 2 and (tws[1] < 320 or sum(tws) <= 0):
+                            tot = max(sum(tws), 1000)
+                            tc.top_work_split.setSizes([max(300, int(tot * 0.65)), max(320, int(tot * 0.35))])
+                    top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
+                    if schem_w is not None:
+                        if hasattr(schem_w, "view") and hasattr(schem_w.view, "_resolve_top_module_from_json"):
+                            top_m = schem_w.view._resolve_top_module_from_json(content, top_m)
+                        if hasattr(schem_w, "load_from_path"):
+                            schem_w.load_from_path(content, top_m, "block")
+                        elif hasattr(schem_w, "load_json"):
+                            schem_w.load_json(content, top_m, "block")
+                elif content and isinstance(content, str) and hasattr(self, "show_module_schematic"):
+                    self.show_module_schematic(content)
+                elif hasattr(self, "generate_schematic"):
+                    self.generate_schematic()
+                if hasattr(self, "act_view_schematic"):
+                    self.act_view_schematic.setChecked(True)
 
             elif tag == "ASSERTION_MARKERS":
                 if hasattr(self.tab_waves, 'set_assertion_markers'):

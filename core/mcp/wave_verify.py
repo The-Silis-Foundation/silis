@@ -388,8 +388,13 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
                     ctx._run_gui(lambda: ctx.ide.load_and_show_schematic(), wait=False)
                 if hasattr(ctx.ide, "load_and_show_waveform"):
                     ctx._run_gui(lambda _v=_first_vcd: ctx.ide.load_and_show_waveform(_v), wait=False)
-                if rep_md_path and os.path.isfile(rep_md_path) and hasattr(ctx.ide, "open_file_in_editor"):
-                    ctx._run_gui(lambda _rp=rep_md_path: ctx.ide.open_file_in_editor(_rp), wait=False)
+                if rep_md_path and os.path.isfile(rep_md_path):
+                    q = getattr(ctx.ide, "queue", None)
+                    qt = getattr(ctx.ide, "queue_timer", None)
+                    if q is not None and qt is not None and qt.isActive():
+                        q.put(("OPEN_REPORT", rep_md_path))
+                    elif hasattr(ctx.ide, "open_file_in_editor"):
+                        ctx._run_gui(lambda _rp=rep_md_path: ctx.ide.open_file_in_editor(_rp), wait=False)
             gv = ctx._route_gui(0, "verif", artifact_path=vcds[0] if vcds else None)
             return {
                 "ok": True,
