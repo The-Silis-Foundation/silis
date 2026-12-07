@@ -460,6 +460,16 @@ class MonacoEditorWrapper(QWidget):
                     parent.notify_doc_changed(self)
                     break
                 parent = parent.parent()
+        elif title.startswith("SILIS_MCP_UNDO:"):
+            parent = self.parent()
+            while parent:
+                if hasattr(parent, 'ide') and hasattr(parent.ide, 'save_file'):
+                    parent.ide.save_file()
+                    break
+                elif hasattr(parent, 'save_file'):
+                    parent.save_file()
+                    break
+                parent = parent.parent()
         elif title.startswith("SILIS_ADD_WAVE_SIGNAL:"):
             sig = title.split(":", 1)[1].strip()
             parent = self.parent()
@@ -906,10 +916,10 @@ class VSCodeEditorTabs(QTabWidget):
         meta = dict(diff_meta or {})
         added = [int(x) for x in (meta.get("added_lines") or [])]
         modified = [int(x) for x in (meta.get("modified_lines") or [])]
-        tool_lbl = str(meta.get("tool") or "mcp")
+        deleted_blocks = list(meta.get("deleted_blocks") or [])
         a_cnt = int(meta.get("added_count", len(added)))
-        d_cnt = int(meta.get("removed_count", 0))
-        summary = str(meta.get("summary") or f"MCP · {tool_lbl} · +{a_cnt} / -{d_cnt}")
+        d_cnt = int(meta.get("deleted_count", meta.get("removed_count", 0)))
+        summary = str(meta.get("summary") or f"+{a_cnt} / -{d_cnt} lines")
 
         # Match existing tab by realpath
         matched_key = None
@@ -932,7 +942,7 @@ class VSCodeEditorTabs(QTabWidget):
         b64_txt = _b64.b64encode(str(new_text).encode("utf-8")).decode("ascii")
         js = (
             f"if (window.applyMcpEdit) {{ "
-            f"window.applyMcpEdit({json.dumps(b64_txt)}, {json.dumps(added)}, {json.dumps(modified)}, {json.dumps(summary)}); "
+            f"window.applyMcpEdit({json.dumps(b64_txt)}, {json.dumps(added)}, {json.dumps(modified)}, {json.dumps(summary)}, {json.dumps(deleted_blocks)}); "
             f"}}"
         )
         inner = getattr(ed_widget, "editor", None)
@@ -956,6 +966,15 @@ class VSCodeEditorTabs(QTabWidget):
             ed_widget.run_js(js)
         elif hasattr(ed_widget, "setPlainText"):
             ed_widget.setPlainText(new_text)
+
+    def set_diagnostics(self, path, markers):
+        """Push Verilator/Yosys inline diagnostics to an open Monaco tab."""
+        norm_path = os.path.realpath(path) if path else None
+        for k, ed_widget in list(self.files.items()):
+            if norm_path is None or os.path.realpath(k) == norm_path:
+                js = f"if (window.setSilisDiagnostics) {{ window.setSilisDiagnostics({json.dumps(list(markers or []))}); }}"
+                if hasattr(ed_widget, "run_js"):
+                    ed_widget.run_js(js)
 
     def goto_line(self, path, line, col=None):
         if path not in self.files:

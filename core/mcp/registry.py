@@ -1515,7 +1515,10 @@ class SilisMCPContext:
 
             def _route_for_step(step_name: str):
                 s = step_name.lower()
-                if s in ("synth", "synthesis", "compile_openram", "export_macro"):
+                if s in ("synth", "synthesis"):
+                    vcds = proj.get_vcd_files() if hasattr(proj, "get_vcd_files") else []
+                    return self._route_gui(0, "synth", artifact_path=vcds[0] if vcds else None)
+                if s in ("compile_openram", "export_macro"):
                     return self._route_gui(0, "log")
                 if s == "gds":
                     return self._route_gui(1, "gds3d", artifact_path=proj.get_gds())
@@ -1672,6 +1675,10 @@ class SilisMCPContext:
                 try:
                     _step_ok = extra.get("ok", True) is not False
                     record_flow_stage(proj, step, status="DONE" if _step_ok else "FAILED")
+                    if step.lower() in ("synth", "synthesis") and self.ide is not None and hasattr(self.ide, "on_mcp_diagnostics"):
+                        _sc = scan_stage_log(proj, "synth")
+                        _mk = [] if _sc.get("status") == "CLEAN" else list(_sc.get("file_markers") or [])
+                        self._run_gui(lambda _m=_mk: self.ide.on_mcp_diagnostics(_m), wait=False)
                 except Exception:
                     pass
                 gv = _route_for_step(step)

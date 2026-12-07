@@ -154,6 +154,7 @@ def _compute_diff_meta(old_text: str, new_text: str, tool_name: str) -> Dict[str
     new_lines = (new_text or "").splitlines()
     added_lines: List[int] = []
     modified_lines: List[int] = []
+    deleted_blocks: List[Dict[str, Any]] = []
     added_count = 0
     removed_count = 0
     sm = difflib.SequenceMatcher(None, old_lines, new_lines)
@@ -163,17 +164,32 @@ def _compute_diff_meta(old_text: str, new_text: str, tool_name: str) -> Dict[str
             added_lines.extend(range(j1 + 1, j2 + 1))
         elif tag == "delete":
             removed_count += (i2 - i1)
+            if len(deleted_blocks) < 50:
+                deleted_blocks.append({
+                    "after_line": j1,
+                    "old_start_line": i1 + 1,
+                    "lines": old_lines[i1:i2][:40],
+                })
         elif tag == "replace":
             added_count += (j2 - j1)
             removed_count += (i2 - i1)
+            added_lines.extend(range(j1 + 1, j2 + 1))
             modified_lines.extend(range(j1 + 1, j2 + 1))
+            if len(deleted_blocks) < 50:
+                deleted_blocks.append({
+                    "after_line": j1,
+                    "old_start_line": i1 + 1,
+                    "lines": old_lines[i1:i2][:40],
+                })
     return {
         "tool": tool_name,
         "added_lines": added_lines[:250],
         "modified_lines": modified_lines[:250],
+        "deleted_blocks": deleted_blocks,
         "added_count": added_count,
+        "deleted_count": removed_count,
         "removed_count": removed_count,
-        "summary": f"MCP · {tool_name} · +{added_count} / -{removed_count}",
+        "summary": f"+{added_count} / -{removed_count} lines",
     }
 
 

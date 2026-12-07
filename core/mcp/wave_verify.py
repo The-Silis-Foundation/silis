@@ -213,6 +213,9 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
                 error_count=sc["error_count"],
                 warning_count=sc["warning_count"],
             )
+            if getattr(ctx, "ide", None) is not None and hasattr(ctx.ide, "on_mcp_diagnostics"):
+                markers_to_push = [] if sc.get("status") == "CLEAN" else list(sc.get("file_markers") or [])
+                ctx._run_gui(lambda _m=markers_to_push: ctx.ide.on_mcp_diagnostics(_m), wait=False)
         except Exception:
             pass
         gv = ctx._route_gui(0, "log")
@@ -254,10 +257,13 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
                     error_count=sc["error_count"],
                     warning_count=sc["warning_count"],
                 )
+                if getattr(ctx, "ide", None) is not None and hasattr(ctx.ide, "on_mcp_diagnostics"):
+                    markers_to_push = [] if sc.get("status") == "CLEAN" else list(sc.get("file_markers") or [])
+                    ctx._run_gui(lambda _m=markers_to_push: ctx.ide.on_mcp_diagnostics(_m), wait=False)
             except Exception:
                 pass
             vcds = proj.get_vcd_files()
-            gv = ctx._route_gui(0, "waveform", artifact_path=vcds[0] if vcds else None)
+            gv = ctx._route_gui(0, "verif", artifact_path=vcds[0] if vcds else None)
             return {
                 "ok": True,
                 "action": "simulate",

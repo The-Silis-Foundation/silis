@@ -295,15 +295,15 @@ class CompileTab(QWidget):
         
         self.right_split.addWidget(self.bottom_tabs)
         
-        self.split.setStretchFactor(0, 1); self.split.setStretchFactor(1, 4)
-        self.split.setSizes([1200, 8800])
-        self.right_split.setStretchFactor(0, 8); self.right_split.setStretchFactor(1, 2)
-        self.right_split.setSizes([8000, 2000])
+        self.split.setStretchFactor(0, 1); self.split.setStretchFactor(1, 5)
+        self.split.setSizes([1500, 8500])
+        self.right_split.setStretchFactor(0, 3); self.right_split.setStretchFactor(1, 1)
+        self.right_split.setSizes([7400, 2600])
 
     def show_schematic(self, show=True):
         if show:
             self.schem_container.show()
-            self.top_work_split.setSizes([5000, 5000])
+            self.top_work_split.setSizes([5500, 4500])
         else:
             self.schem_container.hide()
 
@@ -1101,7 +1101,9 @@ class SilisIDE(QMainWindow):
         self.set_theme(thm_name)
         
         # Restore layout geometry and splitter states if available
+        self._layout_restored_ok = False
         self.restore_layout_state()
+        QTimer.singleShot(0, self._ensure_balanced_frontend_splitters)
         
         # Shortcut: Ctrl+I to Find Instance
         shortcut_find_inst = QShortcut(QKeySequence("Ctrl+I"), self)
@@ -1562,6 +1564,27 @@ class SilisIDE(QMainWindow):
             self.lbl_proj.setText(os.path.basename(abs_path))
         self.schedule_workspace_scan()
 
+    def on_mcp_diagnostics(self, file_markers):
+        """Stores Verilator/Yosys file_markers and pushes squiggly/ghost hints to open Monaco tabs."""
+        by_file = {}
+        for m in (file_markers or []):
+            if not isinstance(m, dict):
+                continue
+            fpath = m.get("file") or ""
+            if not fpath:
+                continue
+            abs_p = os.path.realpath(os.path.join(self.cwd, fpath) if (self.cwd and not os.path.isabs(fpath)) else fpath)
+            by_file.setdefault(abs_p, []).append(m)
+        self._mcp_diagnostics_by_file = by_file
+        if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "editor") and hasattr(self.tab_compile.editor, "set_diagnostics"):
+            ed = self.tab_compile.editor
+            if not by_file:
+                ed.set_diagnostics(None, [])
+            else:
+                for k in list(getattr(ed, "files", {}).keys()):
+                    rp = os.path.realpath(k)
+                    ed.set_diagnostics(k, by_file.get(rp, []))
+
     def route_agent_context(self, world, subview="", artifact_path=None, heatmap=None, search_instance=None, layer_visibility=None):
         """
         Switches SilisIDE between Frontend (world=0) and Backend (world=1) views cleanly
@@ -1573,11 +1596,34 @@ class SilisIDE(QMainWindow):
             self.stack.setCurrentIndex(0)
             self.btn_front.setChecked(True)
             self.btn_back.setChecked(False)
-            if sub in ("terminal", "term") and hasattr(self.tab_compile, "bottom_tabs"):
+            if sub in ("verif", "sim", "synth"):
+                top_m = (getattr(self, "project_config", None) or {}).get("top_module")
+                if top_m and hasattr(self, "show_module_schematic"):
+                    self.show_module_schematic(top_m)
+                if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "bottom_tabs"):
+                    self.tab_compile.bottom_tabs.setCurrentIndex(2)
+                    if hasattr(self.tab_compile, "right_split"):
+                        rs = self.tab_compile.right_split.sizes()
+                        if len(rs) == 2 and (rs[1] < 120 or sum(rs) <= 0):
+                            self.tab_compile.right_split.setSizes([7400, 2600])
+                vcd_p = art if (art and os.path.isfile(art) and art.lower().endswith((".vcd", ".fst"))) else None
+                if not vcd_p and getattr(self, "cwd", None):
+                    import glob as _glob
+                    cands = sorted(
+                        _glob.glob(os.path.join(self.cwd, "results", "*.vcd"))
+                        + _glob.glob(os.path.join(self.cwd, "*.vcd")),
+                        key=os.path.getmtime,
+                        reverse=True,
+                    )
+                    if cands:
+                        vcd_p = cands[0]
+                if vcd_p and hasattr(self, "tab_waves") and hasattr(self.tab_waves, "load_file"):
+                    self.tab_waves.load_file(vcd_p)
+            elif sub in ("terminal", "term") and hasattr(self.tab_compile, "bottom_tabs"):
                 self.tab_compile.bottom_tabs.setCurrentIndex(0)
-            elif sub in ("log", "logs", "synth", "lint") and hasattr(self.tab_compile, "bottom_tabs"):
+            elif sub in ("log", "logs", "lint") and hasattr(self.tab_compile, "bottom_tabs"):
                 self.tab_compile.bottom_tabs.setCurrentIndex(1)
-            elif sub in ("waveform", "waves", "sim", "vcd", "fst"):
+            elif sub in ("waveform", "waves", "vcd", "fst"):
                 if hasattr(self.tab_compile, "bottom_tabs"):
                     self.tab_compile.bottom_tabs.setCurrentIndex(2)
                 if art and os.path.isfile(art) and hasattr(self, "tab_waves") and hasattr(self.tab_waves, "load_file"):
@@ -1627,10 +1673,16 @@ class SilisIDE(QMainWindow):
                         bw.viz_tabs.setCurrentIndex(0)
                     use_peeker = bool(heatmap) or sub in ("heatmap", "fast_layout", "peeker", "instance", "instances")
                     target_idx = 0 if (use_peeker or not hasattr(bw, "layer_panel")) else 1
-                    if hasattr(bw, "viz_stack"):
-                        bw.viz_stack.setCurrentIndex(target_idx)
-                    if hasattr(bw, "sidebar_stack") and bw.sidebar_stack.count() > target_idx:
-                        bw.sidebar_stack.setCurrentIndex(target_idx)
+                    if hasattr(self, "set_viewer_mode"):
+                        self.set_viewer_mode("layer" if target_idx == 1 else "instance")
+                    else:
+                        if hasattr(bw, "viz_stack"):
+                            bw.viz_stack.setCurrentIndex(target_idx)
+                        if hasattr(bw, "sidebar_stack") and bw.sidebar_stack.count() > target_idx:
+                            bw.sidebar_stack.setCurrentIndex(target_idx)
+                        if hasattr(self, "act_vm_instance") and hasattr(self, "act_vm_layer"):
+                            self.act_vm_instance.setChecked(target_idx == 0)
+                            self.act_vm_layer.setChecked(target_idx == 1)
                     if (not art or art.lower().endswith(".gds")) and self.cwd:
                         top_m = (self.project_config or {}).get("top_module", "design")
                         for cand_def in (
@@ -3074,6 +3126,10 @@ class SilisIDE(QMainWindow):
         if os.path.exists(path):
             self.tab_compile.editor.open_file(path, line, col)
             self.current_file = path; self.lbl_proj.setText(os.path.basename(path))
+            by_file = getattr(self, "_mcp_diagnostics_by_file", None) or {}
+            rp = os.path.realpath(path)
+            if rp in by_file and hasattr(self.tab_compile.editor, "set_diagnostics"):
+                self.tab_compile.editor.set_diagnostics(path, by_file[rp])
 
     def _trigger_find_instance(self):
         if hasattr(self, 'tab_compile') and hasattr(self.tab_compile, 'explorer_panel'):
@@ -3463,11 +3519,52 @@ class SilisIDE(QMainWindow):
         except Exception:
             pass
 
+    @staticmethod
+    def compute_default_frontend_splitters(win_w: int, win_h: int):
+        w = max(800, int(win_w or 1366))
+        h = max(540, int(win_h or 768))
+        exp_w = max(170, min(240, int(round(w * 0.15))))
+        bot_h = max(150, min(260, int(round(h * 0.26))))
+        return {
+            "main_split": [exp_w, max(400, w - exp_w)],
+            "right_split": [max(300, h - bot_h), bot_h],
+            "top_work_split": [int(round(w * 0.55)), int(round(w * 0.45))],
+        }
+
+    def apply_default_frontend_splitters(self):
+        if not hasattr(self, "tab_compile"):
+            return
+        tc = self.tab_compile
+        dims = self.compute_default_frontend_splitters(self.width(), self.height())
+        if hasattr(tc, "split") and tc.split.count() == 2:
+            tc.split.setSizes(dims["main_split"])
+        if hasattr(tc, "right_split") and tc.right_split.count() == 2:
+            tc.right_split.setSizes(dims["right_split"])
+
+    def _ensure_balanced_frontend_splitters(self):
+        if not getattr(self, "_layout_restored_ok", False):
+            self.apply_default_frontend_splitters()
+            return
+        if not hasattr(self, "tab_compile"):
+            return
+        tc = self.tab_compile
+        if hasattr(tc, "split") and tc.split.count() == 2:
+            ms = tc.split.sizes()
+            if sum(ms) > 0 and (ms[0] / float(sum(ms))) > 0.28:
+                dims = self.compute_default_frontend_splitters(self.width(), self.height())
+                tc.split.setSizes(dims["main_split"])
+        if hasattr(tc, "right_split") and tc.right_split.count() == 2:
+            rs = tc.right_split.sizes()
+            if sum(rs) > 0 and (rs[1] / float(sum(rs))) > 0.40:
+                dims = self.compute_default_frontend_splitters(self.width(), self.height())
+                tc.right_split.setSizes(dims["right_split"])
+
     def restore_layout_state(self):
         """Restores window geometry and splitter state with bounds validation."""
         try:
             wl = USER_SETTINGS.get("window_layout")
             if not wl or not isinstance(wl, dict):
+                self._layout_restored_ok = False
                 return
             geom_b64 = wl.get("geometry")
             if geom_b64:
@@ -3477,22 +3574,26 @@ class SilisIDE(QMainWindow):
                 self.restoreState(QByteArray.fromBase64(state_b64.encode("utf-8")))
 
             splitters = wl.get("splitters", {})
+            restored_any = False
             if hasattr(self, 'tab_compile') and isinstance(splitters, dict):
                 tc = self.tab_compile
                 if 'main_split' in splitters and hasattr(tc, 'split'):
                     sizes = splitters['main_split']
                     if sizes and sum(sizes) > 0 and len(sizes) == tc.split.count():
                         tc.split.setSizes(sizes)
+                        restored_any = True
                 if 'right_split' in splitters and hasattr(tc, 'right_split'):
                     sizes = splitters['right_split']
                     if sizes and sum(sizes) > 0 and len(sizes) == tc.right_split.count():
                         tc.right_split.setSizes(sizes)
+                        restored_any = True
                 if 'top_work_split' in splitters and hasattr(tc, 'top_work_split'):
                     sizes = splitters['top_work_split']
                     if sizes and sum(sizes) > 0 and len(sizes) == tc.top_work_split.count():
                         tc.top_work_split.setSizes(sizes)
+            self._layout_restored_ok = restored_any
         except Exception:
-            pass
+            self._layout_restored_ok = False
 
 
     def set_viewer_mode(self, mode: str):
