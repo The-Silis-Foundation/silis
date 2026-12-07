@@ -195,12 +195,21 @@ def _compute_io_perimeter_budget(proj: Any, pipe: Any, pdk: Optional[str]) -> Di
 
 def _build_full_flow_config(proj: Any, pipe: Any) -> Dict[str, Any]:
     from core.sdk.flow_schema import FullFlowConfig
+    if hasattr(pipe, "_hydrate_fps_from_disk"):
+        pipe._hydrate_fps_from_disk()
     spec = getattr(pipe, "_spec_fps", {}) or {}
     flow_spec = getattr(pipe, "_spec_flow", {}) or {}
     pdk = getattr(proj, "pdk", None)
     doms = _auto_hydrate_upf(proj, pipe)
 
     fp_raw = dict(spec.get("floorplan") or {})
+    if fp_raw.get("target_util") is None and hasattr(proj, "get_floorplan"):
+        try:
+            fp_obj = proj.get_floorplan()
+            if getattr(fp_obj, "target_utilization", None) is not None:
+                fp_raw["target_util"] = float(fp_obj.target_utilization)
+        except Exception:
+            pass
     if "macros" in fp_raw and isinstance(fp_raw["macros"], list):
         fp_raw["macros"] = [dict(m) for m in fp_raw["macros"]]
     io_raw = dict(spec.get("iopins") or {})
@@ -557,6 +566,8 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
         except Exception:
             pass
         gv = ctx._route_gui(1, "layout", artifact_path=preview_def)
+        if getattr(ctx, "ide", None) is not None and hasattr(ctx.ide, "refresh_layout_viewers"):
+            ctx._run_gui(lambda _d=preview_def: ctx.ide.refresh_layout_viewers(def_path=_d), wait=False)
         return {
             "dry_run": False,
             "spec_path": os.path.relpath(spec_path, os.path.realpath(proj.root_dir)),

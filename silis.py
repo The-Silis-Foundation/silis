@@ -915,6 +915,7 @@ class SynthesisConfirmDialog(QDialog):
 
 class SilisIDE(QMainWindow):
     _mcp_route_signal = pyqtSignal(object)
+    _mcp_refresh_viewers_signal = pyqtSignal(object)
 
     def _resolve_pdk_config(self, pdk_name):
         """Resolves a PDK ID or alias to a config dict via SSA without crawl_volare()."""
@@ -1152,6 +1153,7 @@ class SilisIDE(QMainWindow):
         self._route_gui_timer.timeout.connect(self._flush_route_agent_context)
         self._pending_route_args = None
         self._mcp_route_signal.connect(self._on_mcp_route_signal, Qt.ConnectionType.QueuedConnection)
+        self._mcp_refresh_viewers_signal.connect(self._on_mcp_refresh_viewers_signal, Qt.ConnectionType.QueuedConnection)
         
         self.log_system(f"Silis Initialized. CWD: {self.cwd}")
         self.check_dependencies()
@@ -1562,6 +1564,114 @@ class SilisIDE(QMainWindow):
             self._route_gui_timer.start()
         else:
             self.route_agent_context(**kwargs)
+
+    def _on_mcp_refresh_viewers_signal(self, payload):
+        if isinstance(payload, tuple) and len(payload) == 2:
+            self.refresh_layout_viewers(def_path=payload[0], gds_path=payload[1])
+        else:
+            self.refresh_layout_viewers()
+
+    def refresh_layout_viewers(self, def_path=None, gds_path=None):
+        """Thread-safe refresh of both Instance Viewer (fast_peeker) and Layer Viewer (layer_panel)."""
+        try:
+            app = QApplication.instance()
+            if app is not None and QThread.currentThread() != self.thread():
+                self._mcp_refresh_viewers_signal.emit((def_path, gds_path))
+                return
+        except Exception:
+            pass
+
+        bw = getattr(self, "backend_widget", None)
+        if bw is None:
+            return
+
+        proj_root = getattr(self, "cwd", None)
+        if not proj_root and hasattr(self, "get_proj_root") and hasattr(self, "get_context"):
+            try:
+                proj_root = self.get_proj_root(self.get_context()[0] or "design")
+            except Exception:
+                proj_root = None
+
+        results_dir = os.path.join(proj_root, "results") if proj_root else None
+        top_m = (getattr(self, "project_config", None) or {}).get("top_module", "design")
+
+        # Resolve newest DEF if not explicitly provided or missing
+        if (not def_path or not os.path.isfile(def_path)) and results_dir and os.path.isdir(results_dir):
+            priority_names = (
+                "routed.def", f"{top_m}_routed.def",
+                "filled.def", f"{top_m}_filled.def",
+                "cts.def", f"{top_m}_cts.def",
+                "placed.def", f"{top_m}_placed.def",
+                "floorplan.def", f"{top_m}_floorplan.def",
+                "temp.def",
+            )
+            for fn in priority_names:
+                cand = os.path.join(results_dir, fn)
+                if os.path.isfile(cand):
+                    def_path = cand
+                    break
+            if not def_path or not os.path.isfile(def_path):
+                defs = [
+                    os.path.join(results_dir, fn)
+                    for fn in os.listdir(results_dir)
+                    if fn.endswith(".def") and not fn.startswith(".") and os.path.isfile(os.path.join(results_dir, fn))
+                ]
+                if defs:
+                    defs.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+                    def_path = defs[0]
+                elif os.path.isfile(os.path.join(results_dir, ".fps_preview.def")):
+                    def_path = os.path.join(results_dir, ".fps_preview.def")
+
+        # Resolve newest GDS if not explicitly provided or missing
+        if (not gds_path or not os.path.isfile(gds_path)) and results_dir and os.path.isdir(results_dir):
+            gds_cands = [
+                os.path.join(results_dir, fn)
+                for fn in os.listdir(results_dir)
+                if fn.endswith(".gds") and os.path.isfile(os.path.join(results_dir, fn))
+            ]
+            if gds_cands:
+                gds_cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+                gds_path = gds_cands[0]
+
+        if def_path and os.path.isfile(def_path):
+            bw._active_def_path = def_path
+            try:
+                st = os.stat(def_path)
+                cache_key = (os.path.realpath(def_path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                cache_key = (os.path.realpath(def_path), None, None)
+
+            if hasattr(bw, "fast_peeker") and bw.fast_peeker is not None:
+                if getattr(bw, "_fast_peeker_cache", None) != cache_key:
+                    bw.fast_peeker.load_def_file(def_path)
+                    bw._fast_peeker_cache = cache_key
+
+            if hasattr(bw, "layer_panel") and bw.layer_panel is not None:
+                lp = bw.layer_panel
+                if getattr(bw, "_layer_panel_cache", None) != cache_key:
+                    if hasattr(lp, "isVisible") and lp.isVisible():
+                        if hasattr(lp, "load_def_async"):
+                            lp.load_def_async(def_path)
+                        elif hasattr(lp, "load_layout_from_opendb"):
+                            lp.load_layout_from_opendb(def_path)
+                        bw._layer_panel_cache = cache_key
+                        bw._pending_layer_def = None
+                    else:
+                        bw._pending_layer_def = (def_path, cache_key)
+
+        if gds_path and os.path.isfile(gds_path) and hasattr(bw, "gds3d_port") and bw.gds3d_port is not None:
+            try:
+                g_st = os.stat(gds_path)
+                g_key = (os.path.realpath(gds_path), g_st.st_mtime_ns, g_st.st_size)
+            except OSError:
+                g_key = (os.path.realpath(gds_path), None, None)
+            if getattr(bw, "_gds3d_cache", None) != g_key:
+                bw._gds3d_cache = g_key
+                if hasattr(bw.gds3d_port, "isVisible") and bw.gds3d_port.isVisible():
+                    bw.gds3d_port.load_gds(gds_path, fallback_def=def_path)
+                    bw._pending_gds3d = None
+                else:
+                    bw._pending_gds3d = (gds_path, def_path, g_key)
 
     def _handle_verif_success(self, vcd_path=None):
         """Main-thread handler: show both schematic and waveform viewer on simulation success."""

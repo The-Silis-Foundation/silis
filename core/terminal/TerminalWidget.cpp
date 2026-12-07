@@ -325,6 +325,24 @@ void TerminalWidget::resizeEvent(QResizeEvent*) {
 }
 
 // ── Keyboard ──────────────────────────────────────────────────────────────────
+bool TerminalWidget::event(QEvent* e) {
+    if (e->type() == QEvent::ShortcutOverride) {
+        auto* ke = static_cast<QKeyEvent*>(e);
+        bool ctrl  = ke->modifiers() & Qt::ControlModifier;
+        bool shift = ke->modifiers() & Qt::ShiftModifier;
+        bool alt   = ke->modifiers() & Qt::AltModifier;
+        int key = ke->key();
+        if ((ctrl && shift && !alt && (key == Qt::Key_C || key == Qt::Key_V)) ||
+            (shift && !ctrl && !alt && key == Qt::Key_Insert) ||
+            (ctrl && !shift && !alt && key == Qt::Key_V) ||
+            (ctrl && !shift && !alt && key == Qt::Key_C && hasSelection())) {
+            e->accept();
+            return true;
+        }
+    }
+    return QWidget::event(e);
+}
+
 void TerminalWidget::keyPressEvent(QKeyEvent* e) {
     // Scroll back to bottom on any keypress
     if (scroll_offset_ > 0) { scroll_offset_ = 0; full_dirty_ = true; update(); }
@@ -337,18 +355,26 @@ void TerminalWidget::keyPressEvent(QKeyEvent* e) {
     int key = e->key();
 
     if (ctrl && !shift && !alt && key == Qt::Key_C && hasSelection()) {
-        QApplication::clipboard()->setText(getSelectedText());
+        QString txt = getSelectedText();
+        QApplication::clipboard()->setText(txt, QClipboard::Clipboard);
+        if (QApplication::clipboard()->supportsSelection())
+            QApplication::clipboard()->setText(txt, QClipboard::Selection);
         clearSelection();
         return;
     }
     if (ctrl && shift && !alt && key == Qt::Key_C) {
         if (hasSelection()) {
-            QApplication::clipboard()->setText(getSelectedText());
+            QString txt = getSelectedText();
+            QApplication::clipboard()->setText(txt, QClipboard::Clipboard);
+            if (QApplication::clipboard()->supportsSelection())
+                QApplication::clipboard()->setText(txt, QClipboard::Selection);
             clearSelection();
         }
         return;
     }
-    if ((ctrl && shift && !alt && key == Qt::Key_V) || (shift && !ctrl && !alt && key == Qt::Key_Insert)) {
+    if ((ctrl && shift && !alt && key == Qt::Key_V) ||
+        (ctrl && !shift && !alt && key == Qt::Key_V) ||
+        (shift && !ctrl && !alt && key == Qt::Key_Insert)) {
         pasteFromClipboard(QClipboard::Clipboard);
         return;
     }

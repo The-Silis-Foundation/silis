@@ -536,6 +536,51 @@ class Pipeline:
 
         # Layout database stash stack for quick undo
         self._stash_stack = []
+        self._hydrate_fps_from_disk()
+
+    def _hydrate_fps_from_disk(self) -> None:
+        """Hydrates _spec_fps and _spec_flow from floorplan/fps_spec.json and .silis_fp_session.json."""
+        import json as _json
+        root = getattr(self.project, "root_dir", None)
+        if not root or not os.path.isdir(root):
+            return
+        if not hasattr(self, "_spec_fps") or self._spec_fps is None:
+            self._spec_fps = {}
+        spec_path = os.path.join(root, "floorplan", "fps_spec.json")
+        if os.path.isfile(spec_path):
+            try:
+                with open(spec_path, "r", encoding="utf-8") as f:
+                    saved = _json.load(f) or {}
+                if isinstance(saved, dict):
+                    if isinstance(saved.get("floorplan"), dict):
+                        fp_mem = self._spec_fps.setdefault("floorplan", {})
+                        for k, v in saved["floorplan"].items():
+                            if k not in fp_mem or fp_mem[k] is None:
+                                fp_mem[k] = v
+                    if isinstance(saved.get("io"), dict) and "iopins" not in self._spec_fps:
+                        self._spec_fps["iopins"] = dict(saved["io"])
+                    if isinstance(saved.get("pdn"), dict) and "pdn" not in self._spec_fps:
+                        self._spec_fps["pdn"] = dict(saved["pdn"])
+                    if isinstance(saved.get("stages"), dict):
+                        for st_k, st_v in saved["stages"].items():
+                            if isinstance(st_v, dict) and st_k not in self._spec_flow:
+                                self._spec_flow[st_k] = dict(st_v)
+            except Exception:
+                pass
+        sess_path = os.path.join(root, ".silis_fp_session.json")
+        if os.path.isfile(sess_path):
+            try:
+                with open(sess_path, "r", encoding="utf-8") as f:
+                    sess = _json.load(f) or {}
+                if isinstance(sess, dict):
+                    fp_mem = self._spec_fps.setdefault("floorplan", {})
+                    tu = sess.get("target_utilization") if sess.get("target_utilization") is not None else sess.get("target_util")
+                    if fp_mem.get("target_util") is None and tu is not None:
+                        fp_mem["target_util"] = float(tu)
+                    if not fp_mem.get("die_area") and sess.get("die_width") and sess.get("die_height"):
+                        fp_mem["die_area"] = [0.0, 0.0, float(sess["die_width"]), float(sess["die_height"])]
+            except Exception:
+                pass
 
     def process_events(self, iterations: int = 10, delay_ms: int = 5) -> None:
         """Pumps Qt event loop so QProcess, QThread, and timer events are processed."""

@@ -885,7 +885,7 @@ class BackendWidget(QWidget):
 
     @staticmethod
     def _resolve_magic_bin():
-        """Resolves bundled silis/third-party/bin/magic first, then system PATH."""
+        """Resolves bundled silis/third-party/bin/magic first, then system PATH and common OSS CAD paths."""
         silis_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         bundled_bin_dir = os.path.join(silis_dir, "third-party", "bin")
         bundled_magic = os.path.join(bundled_bin_dir, "magic")
@@ -894,36 +894,94 @@ class BackendWidget(QWidget):
             env["PATH"] = bundled_bin_dir + os.pathsep + env.get("PATH", "")
         if os.path.isfile(bundled_magic) and os.access(bundled_magic, os.X_OK):
             return bundled_magic, env
-        return shutil.which("magic"), env
+        found = shutil.which("magic")
+        if found:
+            return found, env
+        for cand in ("/opt/oss-cad-suite/bin/magic", "/usr/local/bin/magic", "/usr/bin/magic"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand, env
+        return None, env
 
     # === [NEW] MAGIC GUI LAUNCHER ===
     def launch_magic_gui(self):
-        """Launches Magic VLSI in GUI mode with the correct Tech file."""
+        """Launches Magic VLSI in GUI mode with the newest GDS, DEF fallback, or empty PDK tech."""
         magic_bin, magic_env = self._resolve_magic_bin()
         if not magic_bin:
-            self.term_log.append("[ERR] Magic not found.")
-            return
-
-        if not self.active_pdk: 
-            self.term_log.append("[ERR] No PDK Active.")
+            self.append_output("[ERR] Magic binary not found in bundled tools, PATH, or OSS CAD Suite.")
             return
 
         proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
-        gds_path = os.path.join(proj_root, "results", "design.gds")
-        
-        if not os.path.exists(gds_path): 
-             self.term_log.append("[ERR] GDS not found. Run 'GDS' step first.")
-             return
+        results_dir = os.path.join(proj_root, "results")
+        os.makedirs(results_dir, exist_ok=True)
 
-        pdk_tech = self.active_pdk.get('tech', '')
-        if not os.path.exists(pdk_tech):
-             self.term_log.append("[ERR] Magic Tech file not found in PDK config.")
-             return
+        pdk_tech = (self.active_pdk.get("tech", "") if self.active_pdk else "") or ""
+        magicrc = (self.active_pdk.get("magicrc", "") if self.active_pdk else "") or ""
+        if (not pdk_tech or not os.path.isfile(pdk_tech)) or (not magicrc or not os.path.isfile(magicrc)):
+            try:
+                _, ssa_paths = self._get_active_pdk_ssa_paths()
+                if not pdk_tech:
+                    pdk_tech = ssa_paths.get("magic_tech", "") or ""
+                if not magicrc:
+                    magicrc = ssa_paths.get("magicrc", "") or ""
+            except Exception:
+                pass
 
-        self.term_log.append(f"[SYS] Launching Magic GUI for {os.path.basename(gds_path)}...")
-        # -d XR uses the X11 Cairo renderer (faster/better looking than default)
-        # -T loads the tech file
-        subprocess.Popen([magic_bin, "-d", "XR", "-T", pdk_tech, gds_path], cwd=proj_root, env=magic_env)
+        # Locate newest GDS
+        gds_path = None
+        top_m = self.ide.get_context()[1] or "design"
+        for fn in ("design.gds", f"{top_m}_final.gds", f"{top_m}.gds"):
+            cand = os.path.join(results_dir, fn)
+            if os.path.isfile(cand):
+                gds_path = cand
+                break
+        if not gds_path and os.path.isdir(results_dir):
+            gds_cands = [
+                os.path.join(results_dir, fn)
+                for fn in os.listdir(results_dir)
+                if fn.endswith(".gds") and os.path.isfile(os.path.join(results_dir, fn))
+            ]
+            if gds_cands:
+                gds_cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+                gds_path = gds_cands[0]
+
+        cmd = [magic_bin, "-d", "XR"]
+        if magicrc and os.path.isfile(magicrc):
+            cmd.extend(["-rcfile", magicrc])
+        if pdk_tech and os.path.isfile(pdk_tech):
+            cmd.extend(["-T", pdk_tech])
+
+        if gds_path and os.path.isfile(gds_path):
+            self.append_output(f"[SYS] Launching Magic GUI for {os.path.basename(gds_path)}...")
+            cmd.append(gds_path)
+            subprocess.Popen(cmd, cwd=proj_root, env=magic_env)
+            return
+
+        # Fall back to newest DEF if no GDS exists yet
+        def_path = None
+        for fn in ("routed.def", "cts.def", "placed.def", "floorplan.def", "temp.def"):
+            cand = os.path.join(results_dir, fn)
+            if os.path.isfile(cand):
+                def_path = cand
+                break
+        if not def_path and os.path.isdir(results_dir):
+            defs = [
+                os.path.join(results_dir, fn)
+                for fn in os.listdir(results_dir)
+                if fn.endswith(".def") and not fn.startswith(".") and os.path.isfile(os.path.join(results_dir, fn))
+            ]
+            if defs:
+                defs.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+                def_path = defs[0]
+
+        if def_path and os.path.isfile(def_path):
+            magic_tcl = os.path.join(results_dir, "_magic_gui_launch.tcl")
+            with open(magic_tcl, "w", encoding="utf-8") as mf:
+                mf.write(f'def read "{def_path.replace(chr(92), "/")}"\n')
+            self.append_output(f"[INFO] No GDS found; launching Magic GUI with DEF fallback ({os.path.basename(def_path)}).")
+            cmd.append(magic_tcl)
+        else:
+            self.append_output("[INFO] No GDS or DEF found in results/; opening empty Magic GUI with PDK tech.")
+        subprocess.Popen(cmd, cwd=proj_root, env=magic_env)
 
     # === KEEP ALL EXISTING HELPERS BELOW ===
     # (ask_command, reset_backend, on_tab_changed, populate_gds_layers, on_layer_toggle, 
@@ -1049,6 +1107,7 @@ class BackendWidget(QWidget):
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self.read_stdout)
+        self.proc.readyReadStandardError.connect(self.read_stdout)
 
         penv = QProcessEnvironment.systemEnvironment()
         tcllib = os.environ.get("TCLLIBPATH", "")
@@ -1069,6 +1128,14 @@ class BackendWidget(QWidget):
             self.sidebar_stack.setVisible(index == 0)
         if index == 0:
             self.force_refresh_view()
+        elif hasattr(self, 'gds3d_port') and hasattr(self, 'viz_tabs') and self.viz_tabs.widget(index) is self.gds3d_port:
+            pending_gds = getattr(self, "_pending_gds3d", None)
+            if pending_gds:
+                g_path, d_path, g_key = pending_gds
+                self._pending_gds3d = None
+                self._gds3d_cache = g_key
+                if os.path.isfile(g_path):
+                    self.gds3d_port.load_gds(g_path, fallback_def=d_path)
 
     def run_flow_step(self, step_name, bypass_prompt=False):
         proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
@@ -2226,25 +2293,56 @@ foreach net [$blk getNets] {
             self.active_pdk = dlg.selected_config; self.term_log.append(f"[SYS] Target PDK: {self.active_pdk['name']}"); return True
         return False
 
+    def _append_term_rich(self, text):
+        import html as _html
+        import re as _re
+        clean = _re.sub(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])', '', str(text or ""))
+        if not clean or not hasattr(self, "term_log") or self.term_log is None:
+            return
+        html_lines = []
+        for ln in clean.splitlines():
+            esc = _html.escape(ln)
+            low = ln.lstrip()
+            if low.startswith(("openroad>", "> ")):
+                html_lines.append(f'<span style="color:#4ec9b0;font-weight:bold;">{esc}</span>')
+            elif low.startswith(("[ERROR", "[ERR]", "Error:", "[SILIS ERR]")):
+                html_lines.append(f'<span style="color:#f48771;font-weight:bold;">{esc}</span>')
+            elif low.startswith(("[WARNING", "[WARN]")):
+                html_lines.append(f'<span style="color:#cca700;">{esc}</span>')
+            elif low.startswith(("[SUCCESS]", "SILIS_")):
+                html_lines.append(f'<span style="color:#89d185;font-weight:bold;">{esc}</span>')
+            elif low.startswith(("[INFO", "[SYS]")):
+                html_lines.append(f'<span style="color:#9cdcfe;">{esc}</span>')
+            else:
+                html_lines.append(esc)
+        if hasattr(self.term_log, "appendHtml"):
+            self.term_log.appendHtml("<br>".join(html_lines))
+        else:
+            self.term_log.append(clean)
+        sb = self.term_log.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
     def append_output(self, text):
         if hasattr(self, 'term_log'):
             app = QApplication.instance()
             if app is not None and QThread.currentThread() != app.thread():
                 QMetaObject.invokeMethod(self.term_log, "append", Qt.ConnectionType.QueuedConnection, Q_ARG(str, str(text)))
                 return
-            self.term_log.append(str(text))
-            self.term_log.verticalScrollBar().setValue(self.term_log.verticalScrollBar().maximum())
+            self._append_term_rich(str(text))
 
     def read_stdout(self):
         data = self.proc.readAllStandardOutput().data().decode("utf-8", errors="replace")
-        self.term_log.append(data.strip())
-        self.term_log.verticalScrollBar().setValue(self.term_log.verticalScrollBar().maximum())
+        if data.strip():
+            self._append_term_rich(data.strip())
         if "STA-0164" in data:
-            self.term_log.append("[DIAGNOSTIC] Netlist syntax error STA-0164 detected. Please re-run Synthesis from the toolbar to auto-map behavioral latches with Sky130 cells.")
+            self._append_term_rich("[DIAGNOSTIC] Netlist syntax error STA-0164 detected. Please re-run Synthesis from the toolbar to auto-map behavioral latches with Sky130 cells.")
         if self.pending_init and ("OpenROAD" in data or "openroad>" in data): self.send_command_internal(self.pending_init); self.pending_init = None
         if self.cmd_active and "openroad>" in data: 
             self.cmd_active = False
             self.force_refresh_view()
+            if hasattr(self.ide, "refresh_layout_viewers"):
+                self.ide.refresh_layout_viewers()
             self.stop_spinner()
 
     def _on_term_log_context_menu(self, pos):
@@ -2334,9 +2432,33 @@ foreach net [$blk getNets] {
             if (ev.modifiers() & Qt.KeyboardModifier.ControlModifier) and (ev.modifiers() & Qt.KeyboardModifier.ShiftModifier) and ev.key() == Qt.Key.Key_C:
                 self.term_log.copy()
                 return True
+        if obj is getattr(self, "term_in", None) and ev.type() == QEvent.Type.ShortcutOverride:
+            key = ev.key()
+            mods = ev.modifiers()
+            if key == Qt.Key.Key_Tab:
+                ev.accept()
+                return True
+            if (mods & Qt.KeyboardModifier.ControlModifier) and key in (Qt.Key.Key_V, Qt.Key.Key_L, Qt.Key.Key_C):
+                ev.accept()
+                return True
         if obj is getattr(self, "term_in", None) and ev.type() == QEvent.Type.KeyPress:
             key = ev.key()
             mods = ev.modifiers()
+            if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_L:
+                self.term_log.clear()
+                return True
+            if (mods & Qt.KeyboardModifier.ControlModifier) and not (mods & Qt.KeyboardModifier.ShiftModifier) and key == Qt.Key.Key_C:
+                if not self.term_in.hasSelectedText():
+                    if self.proc and self.proc.state() == QProcess.ProcessState.Running:
+                        try:
+                            import signal as _signal
+                            pid = int(self.proc.processId())
+                            if pid > 0:
+                                os.kill(pid, _signal.SIGINT)
+                                self._append_term_rich("[SYS] Sent SIGINT to OpenROAD.")
+                        except Exception:
+                            pass
+                    return True
             if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_V:
                 clip = QApplication.clipboard().text() or ""
                 if "\n" in clip or "\r" in clip:
@@ -2388,8 +2510,7 @@ foreach net [$blk getNets] {
         self.send_command_internal(cmd)
         
     def send_command_internal(self, cmd):
-        self.term_log.append(f"> {cmd}")
-        self.term_log.verticalScrollBar().setValue(self.term_log.verticalScrollBar().maximum())
+        self._append_term_rich(f"openroad> {cmd}")
         # Preemptive Command Flight Recorder: record session commands
         if not getattr(self, "_replaying_journal", False):
             if not hasattr(self, "cmd_journal"):
@@ -2408,11 +2529,16 @@ foreach net [$blk getNets] {
                     self.peeker.set_die_area(x1, y1, x2, y2)
                     self.fast_peeker.set_die_area(x1, y1, x2, y2)
                 except: pass
+        if not self.proc or self.proc.state() != QProcess.ProcessState.Running:
+            self.reset_backend()
+            if self.proc and hasattr(self.proc, "waitForStarted"):
+                self.proc.waitForStarted(1500)
         if self.proc and self.proc.state() == QProcess.ProcessState.Running: 
             self.cmd_active = True
             self.start_spinner()
             self.proc.write(f"{cmd}\n".encode())
-        else: self.term_log.append(f"[ERR] Backend not running. Click Reset.")
+        else:
+            self._append_term_rich("[ERR] OpenROAD backend failed to start.")
 
     def update_view(self):
         try:
@@ -2467,44 +2593,96 @@ foreach net [$blk getNets] {
         else: self.term_log.append(f"[ERR] Routed file not found at: {def_path}")
 
     def launch_native_gui(self):
-        if not self.active_pdk: return
+        or_bin = shutil.which("openroad")
+        if not or_bin:
+            for cand in ("/usr/local/bin/openroad", "/usr/bin/openroad", "/opt/openroad/bin/openroad"):
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    or_bin = cand
+                    break
+        if not or_bin:
+            self.append_output("[ERR] OpenROAD binary not found in PATH.")
+            return
+
         proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
-        def_path = os.path.join(proj_root, "results", "temp.def")
-        if not os.path.exists(def_path): return
-        view_tcl = os.path.join(proj_root, "view.tcl")
-        
-        tcl_content = f'read_lef "{self.active_pdk["tlef"]}"\nread_lef "{self.active_pdk["lef"]}"\n'
-        # Sky130 IO LEFs for full-chip pad ring viewing
-        pdk_dir = os.path.dirname(self.active_pdk["lef"])
-        # Walk up to libs.ref directory (handles both libs.ref/sky130_fd_sc_hd/lef and direct setups)
-        libs_ref = os.path.abspath(os.path.join(pdk_dir, "..", ".."))
-        io_dir = os.path.join(libs_ref, "pdk_io", "lef")
-        if not os.path.isdir(io_dir):
-            io_dir = os.path.abspath(os.path.join(pdk_dir, "..", "pdk_io", "lef"))
-        if os.path.isdir(io_dir):
-            for ef_io in ["pdk_io.lef", "pdk_io.lef"]:
-                io_lef_path = os.path.join(io_dir, ef_io)
-                if os.path.isfile(io_lef_path):
-                    tcl_content += f'read_lef "{io_lef_path}"\n'
+        results_dir = os.path.join(proj_root, "results")
+        os.makedirs(results_dir, exist_ok=True)
+        view_tcl = os.path.join(results_dir, "_openroad_gui_launch.tcl")
 
-        for lef in self._get_macro_files("lef"):
-            tcl_content += f'read_lef "{lef}"\n'
+        odb_path = None
+        for fn in ("routed.odb", "filled.odb", "cts.odb", "placed.odb", "floorplan.odb", "checkpoint.odb"):
+            cand = os.path.join(results_dir, fn)
+            if os.path.isfile(cand):
+                odb_path = cand
+                break
+        if not odb_path and os.path.isdir(results_dir):
+            odbs = [
+                os.path.join(results_dir, fn)
+                for fn in os.listdir(results_dir)
+                if fn.endswith(".odb") and os.path.isfile(os.path.join(results_dir, fn))
+            ]
+            if odbs:
+                odbs.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+                odb_path = odbs[0]
 
-        # Ensure IO sites are declared so DEF rows don't cause ODB-0155
-        _pad_cfg_v = SSAForge.get_padring_config(self._get_active_pdk_ssa_paths()[0])
-        if _pad_cfg_v:
-            tcl_content += 'set _db [::ord::get_db]\n'
-            tcl_content += 'set _has_site 0\n'
-            tcl_content += f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_pad_cfg_v["site_name"]}"] != "NULL"}} {{ set _has_site 1; break }} }}\n'
-            tcl_content += f'if {{!$_has_site}} {{ make_fake_io_site -name {_pad_cfg_v["site_name"]} -width {float(_pad_cfg_v["site_w"]):g} -height {float(_pad_cfg_v["site_h"]):g} }}\n'
-            tcl_content += 'set _has_csite 0\n'
-            tcl_content += f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_pad_cfg_v["corner_site_name"]}"] != "NULL"}} {{ set _has_csite 1; break }} }}\n'
-            tcl_content += f'if {{!$_has_csite}} {{ make_fake_io_site -name {_pad_cfg_v["corner_site_name"]} -width {float(_pad_cfg_v["corner_w"]):g} -height {float(_pad_cfg_v["corner_h"]):g} }}\n'
-                    
-        tcl_content += f'read_def -continue_on_errors "{def_path}"\n'
-        
-        with open(view_tcl, 'w') as f: f.write(tcl_content)
-        subprocess.Popen(["openroad", "-gui", view_tcl], cwd=proj_root)
+        def_path = None
+        if not odb_path:
+            for fn in ("routed.def", "filled.def", "cts.def", "placed.def", "floorplan.def", "temp.def"):
+                cand = os.path.join(results_dir, fn)
+                if os.path.isfile(cand):
+                    def_path = cand
+                    break
+            if not def_path and os.path.isdir(results_dir):
+                defs = [
+                    os.path.join(results_dir, fn)
+                    for fn in os.listdir(results_dir)
+                    if fn.endswith(".def") and not fn.startswith(".") and os.path.isfile(os.path.join(results_dir, fn))
+                ]
+                if defs:
+                    defs.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+                    def_path = defs[0]
+
+        tcl_content = ""
+        if self.active_pdk:
+            if self.active_pdk.get("tlef"):
+                tcl_content += f'read_lef "{self.active_pdk["tlef"]}"\n'
+            if self.active_pdk.get("lef"):
+                tcl_content += f'read_lef "{self.active_pdk["lef"]}"\n'
+                pdk_dir = os.path.dirname(self.active_pdk["lef"])
+                libs_ref = os.path.abspath(os.path.join(pdk_dir, "..", ".."))
+                io_dir = os.path.join(libs_ref, "pdk_io", "lef")
+                if not os.path.isdir(io_dir):
+                    io_dir = os.path.abspath(os.path.join(pdk_dir, "..", "pdk_io", "lef"))
+                if os.path.isdir(io_dir):
+                    io_lef_path = os.path.join(io_dir, "pdk_io.lef")
+                    if os.path.isfile(io_lef_path):
+                        tcl_content += f'read_lef "{io_lef_path}"\n'
+            for lef in self._get_macro_files("lef"):
+                tcl_content += f'read_lef "{lef}"\n'
+            try:
+                _pad_cfg_v = SSAForge.get_padring_config(self._get_active_pdk_ssa_paths()[0])
+                if _pad_cfg_v:
+                    tcl_content += 'set _db [::ord::get_db]\n'
+                    tcl_content += 'set _has_site 0\n'
+                    tcl_content += f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_pad_cfg_v["site_name"]}"] != "NULL"}} {{ set _has_site 1; break }} }}\n'
+                    tcl_content += f'if {{!$_has_site}} {{ make_fake_io_site -name {_pad_cfg_v["site_name"]} -width {float(_pad_cfg_v["site_w"]):g} -height {float(_pad_cfg_v["site_h"]):g} }}\n'
+                    tcl_content += 'set _has_csite 0\n'
+                    tcl_content += f'foreach _lib [$_db getLibs] {{ if {{[$_lib findSite "{_pad_cfg_v["corner_site_name"]}"] != "NULL"}} {{ set _has_csite 1; break }} }}\n'
+                    tcl_content += f'if {{!$_has_csite}} {{ make_fake_io_site -name {_pad_cfg_v["corner_site_name"]} -width {float(_pad_cfg_v["corner_w"]):g} -height {float(_pad_cfg_v["corner_h"]):g} }}\n'
+            except Exception:
+                pass
+
+        if odb_path:
+            tcl_content += f'read_db "{odb_path.replace(chr(92), "/")}"\n'
+            self.append_output(f"[SYS] Launching OpenROAD GUI with DB {os.path.basename(odb_path)}...")
+        elif def_path:
+            tcl_content += f'read_def -continue_on_errors "{def_path.replace(chr(92), "/")}"\n'
+            self.append_output(f"[SYS] Launching OpenROAD GUI with DEF {os.path.basename(def_path)}...")
+        else:
+            self.append_output("[INFO] No .odb or .def layout artifact found in results/; opening empty OpenROAD GUI.")
+
+        with open(view_tcl, "w", encoding="utf-8") as f:
+            f.write(tcl_content)
+        subprocess.Popen([or_bin, "-gui", view_tcl], cwd=proj_root)
     
     def force_refresh_view(self):
         if self.viz_tabs.currentIndex() != 0:
@@ -2593,14 +2771,25 @@ foreach net [$blk getNets] {
         if hasattr(self, 'viz_stack'):
             self.viz_stack.setCurrentIndex(idx)
         if idx == 1:
-            # Layer-wise view: load OpenDB layout on demand if not already loaded, then emphasize physical wires
-            proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
-            temp_def = os.path.join(proj_root, "results", "temp.def")
-            def_path = getattr(self, "_active_def_path", None)
-            if not def_path or not os.path.exists(def_path):
-                def_path = temp_def
-            if os.path.exists(def_path) and hasattr(self, 'layer_panel'):
-                self.layer_panel.load_layout_from_opendb(def_path)
+            # Layer-wise view: flush any deferred pending DEF or load active DEF, then emphasize physical wires
+            pending = getattr(self, "_pending_layer_def", None)
+            if pending and hasattr(self, 'layer_panel'):
+                p_def, p_key = pending
+                self._pending_layer_def = None
+                if os.path.exists(p_def) and getattr(self, "_layer_panel_cache", None) != p_key:
+                    if hasattr(self.layer_panel, "load_def_async"):
+                        self.layer_panel.load_def_async(p_def)
+                    else:
+                        self.layer_panel.load_layout_from_opendb(p_def)
+                    self._layer_panel_cache = p_key
+            else:
+                proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
+                temp_def = os.path.join(proj_root, "results", "temp.def")
+                def_path = getattr(self, "_active_def_path", None)
+                if not def_path or not os.path.exists(def_path):
+                    def_path = temp_def
+                if os.path.exists(def_path) and hasattr(self, 'layer_panel'):
+                    self.layer_panel.load_layout_from_opendb(def_path)
             self.update_layer_view()
         else:
             # Instance-wise view: restore standard cell & macro view

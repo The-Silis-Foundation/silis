@@ -353,16 +353,16 @@ class HeadlessASICRunner:
             self._capture_output_chunk(data)
 
             marker = getattr(self, "_current_step_marker", None)
-            if marker and marker in data:
+            acc_txt = "".join(getattr(self, "_step_raw_log", []) or []) if getattr(self, "_step_raw_log", None) is not None else data
+            if marker and (marker in data or marker in acc_txt):
                 self._marker_seen = True
+                if not getattr(self, "_step_errors", None):
+                    self._had_error = False
                 self.backend.cmd_active = False
             elif re.search(r'(?:^|\n)openroad>\s*$', data):
                 # Prompt received at the end of output chunk (only after real output following command echo).
                 cmd_start = getattr(self, "_cmd_start_time", 0)
                 if marker and not getattr(self, "_marker_seen", False) and (time.time() - cmd_start > 0.5):
-                    new_txt = ""
-                    if hasattr(self.backend.term_log, "toPlainText"):
-                        new_txt = self.backend.term_log.toPlainText()[getattr(self, "_term_len_at_start", 0):]
                     if "source " not in data.splitlines()[-1]:
                         self._had_error = True
                         self.backend.cmd_active = False
@@ -466,15 +466,29 @@ if {[info commands gds] eq ""} {
         time.sleep(0.05)
         while self.backend.cmd_active and (time.time() - t0 < timeout_sec):
             self.app.processEvents()
-            if self.backend.proc.waitForReadyRead(100):
+            if self.backend.proc.waitForReadyRead(25):
                 t0 = time.time()  # Reset timeout watchdog whenever OpenROAD outputs progress
             else:
                 # If idle and prompt returned or error encountered
-                if getattr(self, "_current_step_marker", None) and not getattr(self, "_marker_seen", False):
+                cur_marker = getattr(self, "_current_step_marker", None)
+                acc_txt = "".join(getattr(self, "_step_raw_log", []) or []) if getattr(self, "_step_raw_log", None) is not None else ""
+                if cur_marker and cur_marker in acc_txt:
+                    self._marker_seen = True
+                    if not getattr(self, "_step_errors", None):
+                        self._had_error = False
+                    self.backend.cmd_active = False
+                    break
+                if cur_marker and not getattr(self, "_marker_seen", False):
                     cmd_start = getattr(self, "_cmd_start_time", 0)
                     if time.time() - cmd_start > 1.0:
                         full_txt = self.backend.term_log.toPlainText() if hasattr(self.backend.term_log, "toPlainText") else str(self.backend.term_log)
                         delta_txt = full_txt[getattr(self, "_term_len_at_start", 0):]
+                        if cur_marker in delta_txt:
+                            self._marker_seen = True
+                            if not getattr(self, "_step_errors", None):
+                                self._had_error = False
+                            self.backend.cmd_active = False
+                            break
                         if self._had_error or re.search(r'(?:^|\n)openroad>\s*$', delta_txt.lstrip() if delta_txt else ""):
                             if delta_txt.strip() and "source " not in delta_txt.strip().splitlines()[-1]:
                                 self._had_error = True
@@ -1220,6 +1234,9 @@ close $fp
             self._wait_for_backend()
         has_err = getattr(self, "_had_error", False)
         marker_ok = getattr(self, "_marker_seen", False)
+        step_errs = list(getattr(self, "_step_errors", []) or [])
+        if marker_ok and not step_errs:
+            has_err = False
         self._current_step_marker = None
         self._marker_seen = False
         self.backend.cmd_active = False

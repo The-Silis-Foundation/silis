@@ -1696,6 +1696,11 @@ class SilisMCPContext:
                 except Exception:
                     pass
                 gv = _route_for_step(step)
+                if self.ide is not None and hasattr(self.ide, "refresh_layout_viewers") and step.lower() in (
+                    "floorplan", "fps", "fp", "init", "tapcells", "pdn", "iopins", "io_pins", "pins",
+                    "place", "cts", "clock", "route", "routing", "fill", "decap", "gds", "stream",
+                ):
+                    self._run_gui(lambda: self.ide.refresh_layout_viewers(), wait=False)
             if self.ide is not None:
                 self._run_gui(lambda: setattr(self.ide, "_mcp_job_active", False), wait=False)
             gv = _route_for_step(steps[-1])

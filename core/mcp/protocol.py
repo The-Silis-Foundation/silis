@@ -514,7 +514,7 @@ class SilisMCPServer:
                     self.wfile.flush()
                     while True:
                         try:
-                            evt = session.events.get(timeout=15.0)
+                            evt = session.events.get(timeout=8.0)
                         except queue.Empty:
                             self.wfile.write(b": keepalive\n\n")
                             self.wfile.flush()

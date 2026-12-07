@@ -49,43 +49,47 @@ class TestPass5FpsAndFlowAsync(unittest.TestCase):
         from core.mcp.fps_tool import handle_fps
         from core.sdk.pipeline import Pipeline
 
-        with tempfile.TemporaryDirectory() as tmp:
-            proj = _make_real_project(tmp)
-            pipe = Pipeline(proj)
-            pipe.spec_floorplan(die_area=(0.0, 0.0, 200.0, 200.0), target_util=0.55)
-            self.assertAlmostEqual(pipe._spec_fps["floorplan"]["target_util"], 0.55)
+        orig_cwd = os.getcwd()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                proj = _make_real_project(tmp)
+                pipe = Pipeline(proj)
+                pipe.spec_floorplan(die_area=(0.0, 0.0, 200.0, 200.0), target_util=0.55)
+                self.assertAlmostEqual(pipe._spec_fps["floorplan"]["target_util"], 0.55)
 
-            res = handle_fps(
-                MagicMock(),
-                proj,
-                pipe,
-                {
-                    "action": "declare",
-                    "section": "floorplan",
-                    "spec": {
-                        "die_area": [0.0, 0.0, 300.0, 300.0],
-                        "core_margin": 10.0,
-                        "target_util": 0.45,
+                res = handle_fps(
+                    MagicMock(),
+                    proj,
+                    pipe,
+                    {
+                        "action": "declare",
+                        "section": "floorplan",
+                        "spec": {
+                            "die_area": [0.0, 0.0, 300.0, 300.0],
+                            "core_margin": 10.0,
+                            "target_util": 0.45,
+                        },
                     },
-                },
-            )
-            self.assertIn("config", res)
-            fps_spec_path = os.path.join(tmp, "floorplan", "fps_spec.json")
-            sess_path = os.path.join(tmp, ".silis_fp_session.json")
-            tcl_path = os.path.join(tmp, "run_floorplan.tcl")
-            self.assertTrue(os.path.isfile(fps_spec_path))
-            self.assertTrue(os.path.isfile(sess_path))
-            self.assertTrue(os.path.isfile(tcl_path))
-            with open(fps_spec_path, "r", encoding="utf-8") as f:
-                spec_data = json.load(f)
-            self.assertAlmostEqual(spec_data["floorplan"]["target_util"], 0.45)
+                )
+                self.assertIn("config", res)
+                fps_spec_path = os.path.join(tmp, "floorplan", "fps_spec.json")
+                sess_path = os.path.join(tmp, ".silis_fp_session.json")
+                tcl_path = os.path.join(tmp, "run_floorplan.tcl")
+                self.assertTrue(os.path.isfile(fps_spec_path))
+                self.assertTrue(os.path.isfile(sess_path))
+                self.assertTrue(os.path.isfile(tcl_path))
+                with open(fps_spec_path, "r", encoding="utf-8") as f:
+                    spec_data = json.load(f)
+                self.assertAlmostEqual(spec_data["floorplan"]["target_util"], 0.45)
 
-            # Remove run_floorplan.tcl and verify dry_run=True does not write it
-            os.remove(tcl_path)
-            dry_res = handle_fps(MagicMock(), proj, pipe, {"action": "emit_tcl", "dry_run": True})
-            self.assertTrue(dry_res.get("dry_run"))
-            self.assertIn("initialize_floorplan", dry_res.get("tcl", ""))
-            self.assertFalse(os.path.exists(tcl_path))
+                # Remove run_floorplan.tcl and verify dry_run=True does not write it
+                os.remove(tcl_path)
+                dry_res = handle_fps(MagicMock(), proj, pipe, {"action": "emit_tcl", "dry_run": True})
+                self.assertTrue(dry_res.get("dry_run"))
+                self.assertIn("initialize_floorplan", dry_res.get("tcl", ""))
+                self.assertFalse(os.path.exists(tcl_path))
+        finally:
+            os.chdir(orig_cwd)
 
     def test_flow_run_async_mode_returns_running_and_poll_hint(self):
         from core.mcp.registry import SilisMCPContext
@@ -237,12 +241,12 @@ class TestPass5ThreadSafeQtMarshaling(unittest.TestCase):
     def test_backendflow_append_output_marshals_off_gui_thread(self):
         os.environ["SILIS_HEADLESS_TEST"] = "1"
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from PyQt6.QtWidgets import QApplication, QWidget
-        from PyQt6.QtCore import QMetaObject
+        from PyQt6.QtWidgets import QApplication
+        from PyQt6.QtCore import QMetaObject, QObject
         from core.backendflow.flow.backendflow import BackendWidget
 
         _app = QApplication.instance() or QApplication([])
-        fake_w = QWidget()
+        fake_w = QObject()
         fake_w.term_log = MagicMock()
 
         # Calling from a worker thread should marshal via QMetaObject.invokeMethod
@@ -251,8 +255,6 @@ class TestPass5ThreadSafeQtMarshaling(unittest.TestCase):
             t.start()
             t.join(timeout=3.0)
             self.assertTrue(mock_inv.called)
-        fake_w.deleteLater()
-        _app.processEvents()
 
 
 if __name__ == "__main__":
