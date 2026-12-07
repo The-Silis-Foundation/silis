@@ -390,7 +390,7 @@ class SilisMCPServer:
                     return None, (413, "Payload Too Large")
                 return (self.rfile.read(length) if length > 0 else b""), None
 
-            def _send_json(self, code: int, body: Any, headers: Optional[Dict[str, str]] = None) -> None:
+            def _send_json(self, code: int, body: Any, headers: Optional[Dict[str, str]] = None, send_body: bool = True) -> None:
                 raw = json.dumps(body, default=str).encode("utf-8") if body is not None else b""
                 try:
                     self.send_response(code)
@@ -403,12 +403,12 @@ class SilisMCPServer:
                         for k, v in headers.items():
                             self.send_header(k, v)
                     self.end_headers()
-                    if raw:
+                    if raw and send_body:
                         self.wfile.write(raw)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     return
 
-            def _send_html(self, code: int, html_body: str) -> None:
+            def _send_html(self, code: int, html_body: str, send_body: bool = True) -> None:
                 raw = html_body.encode("utf-8")
                 try:
                     self.send_response(code)
@@ -416,7 +416,8 @@ class SilisMCPServer:
                     self.send_header("Content-Length", str(len(raw)))
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
-                    self.wfile.write(raw)
+                    if raw and send_body:
+                        self.wfile.write(raw)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     return
 
@@ -424,19 +425,26 @@ class SilisMCPServer:
                 if not self._check_security(require_auth=False):
                     return
                 self.send_response(204)
-                self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+                self.send_header("Allow", "GET, HEAD, POST, DELETE, OPTIONS")
                 self._cors_headers()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
+            def do_HEAD(self) -> None:
+                self._handle_get_or_head(send_body=False)
+
             def do_GET(self) -> None:
+                self._handle_get_or_head(send_body=True)
+
+            def _handle_get_or_head(self, send_body: bool = True) -> None:
+                method_lbl = "GET" if send_body else "HEAD"
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
                 if (path == "/.well-known/oauth-protected-resource" or path.startswith("/.well-known/oauth-protected-resource/")) and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
-                    print(f"[REMOTE-MCP] GET {path} -> 200", file=sys.stderr, flush=True)
-                    self._send_json(200, mcp_srv.oauth_provider.protected_resource_metadata())
+                    print(f"[REMOTE-MCP] {method_lbl} {path} -> 200", file=sys.stderr, flush=True)
+                    self._send_json(200, mcp_srv.oauth_provider.protected_resource_metadata(), send_body=send_body)
                     return
                 if (
                     path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration")
@@ -445,8 +453,8 @@ class SilisMCPServer:
                 ) and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
-                    print(f"[REMOTE-MCP] GET {path} -> 200", file=sys.stderr, flush=True)
-                    self._send_json(200, mcp_srv.oauth_provider.authorization_server_metadata())
+                    print(f"[REMOTE-MCP] {method_lbl} {path} -> 200", file=sys.stderr, flush=True)
+                    self._send_json(200, mcp_srv.oauth_provider.authorization_server_metadata(), send_body=send_body)
                     return
                 if path == "/oauth/authorize" and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
@@ -457,20 +465,29 @@ class SilisMCPServer:
                         try:
                             validate_ai_redirect_uri(redir, extra_hosts=mcp_srv.oauth_provider.allowed_ai_hosts)
                         except Exception as exc:
-                            print(f"[REMOTE-MCP] GET /oauth/authorize -> 400: {exc}", file=sys.stderr, flush=True)
-                            self._send_html(400, mcp_srv.oauth_provider.render_authorize_page(q, str(exc)))
+                            print(f"[REMOTE-MCP] {method_lbl} /oauth/authorize -> 400: {exc}", file=sys.stderr, flush=True)
+                            self._send_html(400, mcp_srv.oauth_provider.render_authorize_page(q, str(exc)), send_body=send_body)
                             return
-                    print(f"[REMOTE-MCP] GET /oauth/authorize -> 200", file=sys.stderr, flush=True)
-                    self._send_html(200, mcp_srv.oauth_provider.render_authorize_page(q))
+                    print(f"[REMOTE-MCP] {method_lbl} /oauth/authorize -> 200", file=sys.stderr, flush=True)
+                    self._send_html(200, mcp_srv.oauth_provider.render_authorize_page(q), send_body=send_body)
                     return
 
                 if not self._check_security():
                     return
                 if path == "/health":
-                    self._send_json(200, {"status": "ok", "server": mcp_srv.server_name, "port": mcp_srv.port})
+                    print(f"[REMOTE-MCP] {method_lbl} /health -> 200", file=sys.stderr, flush=True)
+                    self._send_json(200, {"status": "ok", "server": mcp_srv.server_name, "port": mcp_srv.port}, send_body=send_body)
                     return
                 if not (path == mcp_srv.mcp_path or path.startswith(mcp_srv.mcp_path + "/")):
-                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
+                    print(f"[REMOTE-MCP] {method_lbl} {path} -> 404", file=sys.stderr, flush=True)
+                    self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}}, send_body=send_body)
+                    return
+                if not send_body:
+                    print(f"[REMOTE-MCP] HEAD {path} -> 200", file=sys.stderr, flush=True)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
                     return
 
                 sid = self.headers.get("Mcp-Session-Id")

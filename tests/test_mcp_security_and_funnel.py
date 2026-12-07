@@ -1293,6 +1293,50 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_13_head_discovery_and_cloudflare_tunnel(self) -> None:
+        from mcp.tunnel import CloudflareTunnel
+
+        with tempfile.TemporaryDirectory(prefix="silis_head_cf_") as td:
+            ctx = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx)
+            oauth = LocalOAuth2Provider(
+                issuer="http://127.0.0.1:0",
+                state_path=os.path.join(td, "oauth_state.json"),
+            )
+            srv = SilisMCPServer(ctx, port=0, remote_mode=True, oauth_provider=oauth)
+            port = srv.start()
+            issuer = f"http://127.0.0.1:{port}"
+            oauth.issuer = issuer
+            oauth.expected_resource = f"{issuer}{oauth.mcp_path}"
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                for p in (
+                    "/.well-known/oauth-protected-resource",
+                    "/.well-known/oauth-authorization-server",
+                    "/.well-known/openid-configuration",
+                ):
+                    c.request("HEAD", p)
+                    r = c.getresponse()
+                    self.assertEqual(r.status, 200, p)
+                    self.assertEqual(r.read(), b"")
+                c.close()
+            finally:
+                srv.stop()
+
+        # CloudflareTunnel URL extraction (mocked Popen)
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = io.StringIO(
+            "2026-12-07T00:00:00Z INF +--------------------------------------------------------------------------------------------+\n"
+            "2026-12-07T00:00:00Z INF |  https://silis-test-tunnel.trycloudflare.com                                               |\n"
+        )
+        fake_proc.poll.return_value = None
+        with mock.patch("mcp.tunnel.shutil.which", return_value="/usr/local/bin/cloudflared"), \
+             mock.patch("mcp.tunnel.subprocess.Popen", return_value=fake_proc):
+            cf = CloudflareTunnel(8765, timeout_s=5.0)
+            url = cf.start()
+            self.assertEqual(url, "https://silis-test-tunnel.trycloudflare.com")
+            cf.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

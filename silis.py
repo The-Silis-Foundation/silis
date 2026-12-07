@@ -4022,7 +4022,12 @@ if __name__ == "__main__":
             mcp_enabled = True
             argv_copy.pop(idx)
         elif arg == "--tunnel":
-            mcp_tunnel = True
+            mcp_tunnel = "auto"
+            argv_copy.pop(idx)
+            if idx < len(argv_copy) and argv_copy[idx].lower() in ("auto", "tailscale", "cloudflare"):
+                mcp_tunnel = argv_copy.pop(idx).lower()
+        elif arg.startswith("--tunnel="):
+            mcp_tunnel = arg.split("=", 1)[1].strip().lower() or "auto"
             argv_copy.pop(idx)
         elif arg == "--no-auth":
             mcp_no_auth = True
@@ -4163,31 +4168,60 @@ if __name__ == "__main__":
         print(f"[SILIS-MCP] {msg}")
         window.log_system(msg, "SYS")
         if remote_mode:
+            import shutil as _shutil
             import urllib.parse as _up
-            from core.mcp.tunnel import TailscaleFunnel
+            from core.mcp.tunnel import TailscaleFunnel, CloudflareTunnel
             from core.mcp.oauth import LocalOAuth2Provider
-            if mcp_tunnel:
-                mcp_tunnel_obj = TailscaleFunnel(mcp_server.port, headless=mcp_headless)
-                pub_url = mcp_tunnel_obj.prepare()
+            oauth_prov = None
+            if mcp_tunnel == "cloudflare":
+                mcp_tunnel_obj = CloudflareTunnel(mcp_server.port)
+                pub_url = mcp_tunnel_obj.start()
                 app.aboutToQuit.connect(mcp_tunnel_obj.stop)
+            elif mcp_tunnel:
+                try:
+                    mcp_tunnel_obj = TailscaleFunnel(mcp_server.port, headless=mcp_headless)
+                    pub_url = mcp_tunnel_obj.prepare()
+                    app.aboutToQuit.connect(mcp_tunnel_obj.stop)
+                    pub_host = _up.urlparse(pub_url).hostname or ""
+                    mcp_server.remote_mode = True
+                    mcp_server.enable_tunnel_host(pub_host, extra_allowed_hosts=mcp_allow_ai_hosts)
+                    oauth_prov = LocalOAuth2Provider(issuer=pub_url, allowed_ai_hosts=mcp_allow_ai_hosts)
+                    if mcp_reroll:
+                        oauth_prov.reroll_mcp_endpoint()
+                    mcp_server.oauth_provider = oauth_prov
+                    mcp_server.mcp_path = oauth_prov.mcp_path
+                    pub_url = mcp_tunnel_obj.start()
+                except Exception as ts_exc:
+                    if mcp_tunnel_obj is not None:
+                        mcp_tunnel_obj.stop()
+                    if mcp_tunnel == "auto" and _shutil.which("cloudflared"):
+                        print(f"[SILIS-MCP] Tailscale Funnel unavailable ({ts_exc}); falling back to Cloudflare Quick Tunnel...", file=sys.stderr, flush=True)
+                        mcp_tunnel_obj = CloudflareTunnel(mcp_server.port)
+                        pub_url = mcp_tunnel_obj.start()
+                        app.aboutToQuit.connect(mcp_tunnel_obj.stop)
+                        oauth_prov = None
+                    else:
+                        raise
             else:
                 pub_url = str(mcp_public_url).rstrip("/")
-            pub_host = _up.urlparse(pub_url).hostname or ""
-            mcp_server.remote_mode = True
-            mcp_server.enable_tunnel_host(pub_host, extra_allowed_hosts=mcp_allow_ai_hosts)
-            oauth_prov = LocalOAuth2Provider(issuer=pub_url, allowed_ai_hosts=mcp_allow_ai_hosts)
-            if mcp_reroll:
-                oauth_prov.reroll_mcp_endpoint()
-            mcp_server.oauth_provider = oauth_prov
-            mcp_server.mcp_path = oauth_prov.mcp_path
-            if mcp_tunnel_obj is not None:
-                pub_url = mcp_tunnel_obj.start()
+
+            if oauth_prov is None:
+                pub_host = _up.urlparse(pub_url).hostname or ""
+                mcp_server.remote_mode = True
+                mcp_server.enable_tunnel_host(pub_host, extra_allowed_hosts=mcp_allow_ai_hosts)
+                oauth_prov = LocalOAuth2Provider(issuer=pub_url, allowed_ai_hosts=mcp_allow_ai_hosts)
+                if mcp_reroll:
+                    oauth_prov.reroll_mcp_endpoint()
+                mcp_server.oauth_provider = oauth_prov
+                mcp_server.mcp_path = oauth_prov.mcp_path
+
             print(f"Remote MCP URL : {pub_url}{oauth_prov.mcp_path}")
             print(f"Pairing Code   : {oauth_prov.pin_display} (expires in 10 min, single-use, 5-attempt lockout)")
             window.log_system(f"Remote MCP URL : {pub_url}{oauth_prov.mcp_path} | Pairing Code : {oauth_prov.pin_display}", "SYS")
             if mcp_tunnel and sys.stdin and sys.stdin.isatty():
                 import threading as _th
-                def _mcp_reroll_prompt_loop(_srv=mcp_server, _pub=pub_url, _win=window, _ctx=mcp_ctx):
+                def _mcp_reroll_prompt_loop(_srv=mcp_server, _pub=pub_url, _win=window, _ctx=mcp_ctx, _tun=mcp_tunnel_obj):
+                    cur_pub = _pub
                     while True:
                         try:
                             ans = input("Can't connect? Re-roll MCP server address & reset pairing? [y/N]: ").strip().lower()
@@ -4197,7 +4231,17 @@ if __name__ == "__main__":
                             break
                         if ans in ("y", "yes"):
                             rr = _srv.reroll_mcp_endpoint()
-                            new_url = f"{_pub}{rr['mcp_path']}"
+                            if isinstance(_tun, CloudflareTunnel):
+                                _tun.stop()
+                                cur_pub = _tun.start()
+                                new_h = _up.urlparse(cur_pub).hostname or ""
+                                _srv.enable_tunnel_host(new_h, extra_allowed_hosts=mcp_allow_ai_hosts)
+                                if _srv.oauth_provider is not None:
+                                    with _srv.oauth_provider._lock:
+                                        _srv.oauth_provider.issuer = cur_pub.rstrip("/")
+                                        _srv.oauth_provider.expected_resource = f"{_srv.oauth_provider.issuer}{rr['mcp_path']}"
+                                        _srv.oauth_provider._save_state_locked()
+                            new_url = f"{cur_pub}{rr['mcp_path']}"
                             print(f"Remote MCP URL : {new_url}", flush=True)
                             print(f"Pairing Code   : {rr['pin_display']} (expires in 10 min, single-use, 5-attempt lockout)", flush=True)
                             try:

@@ -370,15 +370,10 @@ class TailscaleFunnel:
                     tail = "\n".join(err_lines[-10:])
                     self.stop()
                     raise RuntimeError(f"Tailscale Funnel process exited with code {self.proc.returncode}.\n{tail}")
-                try:
-                    req = urllib.request.Request(probe_url, method="GET")
-                    with urllib.request.urlopen(req, timeout=3.0) as resp:
-                        if resp.status == 200:
-                            ready = True
-                            loader.stop(final_msg=f"Tailscale Funnel ready at {pub_url}", ok=True)
-                            break
-                except Exception:
-                    pass
+                if _probe_public_dns_edge(pub_url, timeout_s=3.0):
+                    ready = True
+                    loader.stop(final_msg=f"Tailscale Funnel ready at {pub_url}", ok=True)
+                    break
                 time.sleep(0.5)
 
         if not ready:
@@ -411,3 +406,169 @@ class TailscaleFunnel:
                 subprocess.run([ts_bin, "funnel", "--https=443", "off"], capture_output=True, timeout=10)
             except Exception:
                 pass
+
+
+_CLOUDFLARE_URL_RX = re.compile(r"(https://[a-zA-Z0-9-]+\.trycloudflare\.com)")
+
+
+def _resolve_public_dns_ip(host: str, timeout_s: float = 2.0) -> Optional[str]:
+    """Resolves an A record via public DNS (8.8.8.8 / 1.1.1.1) to bypass local MagicDNS."""
+    import socket as _sock
+    import struct as _struct
+    if not host:
+        return None
+    qname = b"".join(bytes([len(lbl)]) + lbl.encode("ascii") for lbl in host.strip(".").split(".") if lbl) + b"\x00"
+    pkt = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x01\x00\x01"
+    for dns_ip in ("8.8.8.8", "1.1.1.1"):
+        try:
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM) as s:
+                s.settimeout(timeout_s)
+                s.sendto(pkt, (dns_ip, 53))
+                resp, _ = s.recvfrom(512)
+            if len(resp) < 12:
+                continue
+            ancount = _struct.unpack("!H", resp[6:8])[0]
+            if ancount == 0:
+                continue
+            # Skip header (12) + question (qname + 4)
+            pos = 12 + len(qname) + 4
+            for _ in range(ancount):
+                if pos >= len(resp):
+                    break
+                if (resp[pos] & 0xC0) == 0xC0:
+                    pos += 2
+                else:
+                    while pos < len(resp) and resp[pos] != 0:
+                        pos += resp[pos] + 1
+                    pos += 1
+                if pos + 10 > len(resp):
+                    break
+                rtype, _rclass, _ttl, rdlen = _struct.unpack("!HHIH", resp[pos : pos + 10])
+                pos += 10
+                if rtype == 1 and rdlen == 4 and pos + 4 <= len(resp):
+                    return ".".join(str(b) for b in resp[pos : pos + 4])
+                pos += rdlen
+        except Exception:
+            continue
+    return None
+
+
+def _probe_public_dns_edge(pub_url: str, timeout_s: float = 3.0) -> bool:
+    """Verifies public edge reachability via 8.8.8.8/1.1.1 DNS + TLS HEAD probe."""
+    import socket as _sock
+    import ssl as _ssl
+    parsed = urllib.parse.urlparse(pub_url)
+    host = parsed.hostname or ""
+    if not host:
+        return False
+    edge_ip = _resolve_public_dns_ip(host, timeout_s=min(2.0, timeout_s))
+    if edge_ip:
+        try:
+            ctx = _ssl.create_default_context()
+            with _sock.create_connection((edge_ip, 443), timeout=timeout_s) as raw_sock:
+                with ctx.wrap_socket(raw_sock, server_hostname=host) as ssock:
+                    req = f"HEAD /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                    ssock.sendall(req.encode("ascii"))
+                    status_line = ssock.recv(256).decode("ascii", errors="ignore")
+                    return "200" in status_line.split("\r\n", 1)[0]
+        except Exception:
+            return False
+    # Fallback when UDP 53 to 8.8.8.8/1.1.1 is blocked
+    try:
+        req = urllib.request.Request(f"{pub_url.rstrip('/')}/.well-known/oauth-protected-resource", method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+class CloudflareTunnel:
+    """Manages `cloudflared tunnel --url http://127.0.0.1:<port> --no-autoupdate`."""
+
+    def __init__(self, local_port: int, timeout_s: float = 30.0):
+        self.local_port = int(local_port)
+        self.timeout_s = float(timeout_s)
+        self.cf_bin: Optional[str] = None
+        self.public_url: Optional[str] = None
+        self.proc: Optional[subprocess.Popen] = None
+        self._lock = threading.Lock()
+        self._stop_ev = threading.Event()
+        self._stopped = False
+
+    def prepare(self) -> str:
+        cf_bin = shutil.which("cloudflared")
+        if not cf_bin:
+            raise RuntimeError("cloudflared CLI ('cloudflared') is not installed.")
+        self.cf_bin = cf_bin
+        return ""
+
+    def start(self) -> str:
+        if not self.cf_bin:
+            self.prepare()
+        assert self.cf_bin is not None
+        self._stopped = False
+        self._stop_ev.clear()
+        self.public_url = None
+        cmd = [self.cf_bin, "tunnel", "--url", f"http://127.0.0.1:{self.local_port}", "--no-autoupdate"]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+        atexit.register(self.stop)
+        err_lines: list = []
+
+        def _reader():
+            assert self.proc is not None and self.proc.stdout is not None
+            for line in self.proc.stdout:
+                if self._stop_ev.is_set():
+                    break
+                sline = line.rstrip()
+                if sline:
+                    err_lines.append(sline)
+                    if len(err_lines) > 40:
+                        del err_lines[0]
+                    m = _CLOUDFLARE_URL_RX.search(sline)
+                    if m and not self.public_url:
+                        self.public_url = m.group(1).rstrip("/")
+
+        th = threading.Thread(target=_reader, name="silis_cloudflared_reader", daemon=True)
+        th.start()
+
+        deadline = time.time() + self.timeout_s
+        with SilisAsciiLoader("Waiting for Cloudflare Quick Tunnel...", stream=sys.stderr) as loader:
+            while time.time() < deadline:
+                if self.public_url:
+                    loader.stop(final_msg=f"Cloudflare Quick Tunnel ready at {self.public_url}", ok=True)
+                    return self.public_url
+                if self.proc.poll() is not None:
+                    loader.stop(final_msg="Cloudflare Quick Tunnel exited unexpectedly.", ok=False)
+                    tail = "\n".join(err_lines[-10:])
+                    self.stop()
+                    raise RuntimeError(f"cloudflared exited with code {self.proc.returncode}.\n{tail}")
+                time.sleep(0.25)
+
+        self.stop()
+        tail = "\n".join(err_lines[-10:])
+        raise RuntimeError(f"Timed out waiting for Cloudflare Quick Tunnel after {self.timeout_s}s.\n{tail}")
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self._stop_ev.set()
+            proc = self.proc
+            self.proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
