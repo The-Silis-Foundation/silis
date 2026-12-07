@@ -498,6 +498,10 @@ class CloudflareTunnel:
     def prepare(self) -> str:
         cf_bin = shutil.which("cloudflared")
         if not cf_bin:
+            cand = os.path.expanduser("~/.local/bin/cloudflared")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                cf_bin = cand
+        if not cf_bin:
             raise RuntimeError("cloudflared CLI ('cloudflared') is not installed.")
         self.cf_bin = cf_bin
         return ""

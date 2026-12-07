@@ -4194,14 +4194,24 @@ if __name__ == "__main__":
                 except Exception as ts_exc:
                     if mcp_tunnel_obj is not None:
                         mcp_tunnel_obj.stop()
-                    if mcp_tunnel == "auto" and _shutil.which("cloudflared"):
+                    _cf_avail = bool(_shutil.which("cloudflared") or os.path.isfile(os.path.expanduser("~/.local/bin/cloudflared")))
+                    if mcp_tunnel == "auto" and _cf_avail:
                         print(f"[SILIS-MCP] Tailscale Funnel unavailable ({ts_exc}); falling back to Cloudflare Quick Tunnel...", file=sys.stderr, flush=True)
                         mcp_tunnel_obj = CloudflareTunnel(mcp_server.port)
                         pub_url = mcp_tunnel_obj.start()
                         app.aboutToQuit.connect(mcp_tunnel_obj.stop)
                         oauth_prov = None
                     else:
-                        raise
+                        print(f"\n[SILIS-MCP ERROR] Tailscale Funnel failed: {ts_exc}", file=sys.stderr)
+                        if not _cf_avail:
+                            print(
+                                "[SILIS-MCP] Neither Tailscale Funnel nor 'cloudflared' is ready.\n"
+                                "  • Start Tailscale:  sudo tailscale up --operator=$USER\n"
+                                "  • Or install cloudflared to ~/.local/bin/cloudflared for automatic zero-sudo fallback.",
+                                file=sys.stderr,
+                            )
+                        mcp_server.stop()
+                        sys.exit(1)
             else:
                 pub_url = str(mcp_public_url).rstrip("/")
 
