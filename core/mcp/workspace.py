@@ -31,9 +31,13 @@ def _strip_subdir_prefix(raw_path: str, prefix: str) -> str:
     if os.path.isabs(s) or not prefix:
         return s
     norm_s = s.replace("\\", "/")
+    while norm_s.startswith("./"):
+        norm_s = norm_s[2:]
     norm_p = prefix.strip("/").replace("\\", "/")
     while norm_p and norm_s.startswith(norm_p + "/"):
         norm_s = norm_s[len(norm_p) + 1:]
+        while norm_s.startswith("./"):
+            norm_s = norm_s[2:]
     return norm_s
 
 
@@ -664,6 +668,89 @@ def handle_write_pin_config(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]
 
 def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     action = args["action"]
+
+    if action == "tree":
+        files = _collect_workspace_files(
+            proj.root_dir,
+            subdir=args.get("subdir") or "",
+            glob_pat=args.get("glob"),
+            max_depth=max(1, min(8, int(args.get("max_depth", 4)))),
+            include_artifacts=bool(args.get("include_artifacts", False)),
+        )
+        root_real = os.path.realpath(proj.root_dir)
+        rtl_set = {os.path.realpath(p) for p in (getattr(proj, "rtl_files", []) or []) if p}
+        tb_set = {os.path.realpath(p) for p in (getattr(proj, "tb_files", []) or []) if p}
+        macro_names = set(getattr(proj, "macros", []) or [])
+        tree_entries: List[str] = []
+        for rel, absp in files:
+            rp = os.path.realpath(absp)
+            tags = []
+            if rp in rtl_set:
+                tags.append("RTL")
+            if rp in tb_set:
+                tags.append("TB")
+            stem = os.path.splitext(os.path.basename(rel))[0]
+            if stem in macro_names or stem.endswith("_stub"):
+                tags.append("MACRO_STUB")
+            tag_str = "".join(f"[{t}]" for t in tags)
+            tree_entries.append(f"{tag_str} {rel}".strip())
+        return {"ok": True, "action": "tree", "entries": tree_entries, "count": len(tree_entries)}
+
+    if action == "write":
+        raw_p = str(args["path"]).replace("\\", "/")
+        for _pfx in ("rtl", "tb", "constraints", "constr", "macros"):
+            if raw_p.startswith(f"{_pfx}/{_pfx}/"):
+                raw_p = f"{_pfx}/" + _strip_subdir_prefix(raw_p, _pfx)
+        target = jail_path(proj.root_dir, raw_p)
+        content = args["content"]
+        if getattr(ctx, "remote_mode", False):
+            low_p = str(target).lower()
+            if low_p.endswith((".tcl", ".sdc", ".upf")):
+                from .security import validate_remote_tcl
+                validate_remote_tcl(content, source=raw_p)
+            elif low_p.endswith((".v", ".sv", ".vh", ".svh")):
+                from .security import validate_remote_hdl
+                validate_remote_hdl(content, filename=raw_p)
+        prev_txt = _read_prev_text_safe(target)
+        wmeta = atomic_write_text(proj.root_dir, target, content, overwrite=bool(args.get("overwrite", True)))
+        rel_written = wmeta["rel_path"].replace("\\", "/")
+        if bool(args.get("register", True)) and rel_written.lower().endswith((".v", ".sv", ".vh", ".svh")):
+            if rel_written.startswith("rtl/") or rel_written.startswith("source/"):
+                proj.add_rtl(target)
+            elif rel_written.startswith("tb/"):
+                proj.add_tb(target)
+        _notify_ide_file_edit(ctx, target, content, _compute_diff_meta(prev_txt, content, "workspace.write"))
+        return {"ok": True, "action": "write", "file": wmeta}
+
+    if action == "move":
+        src_p = jail_path(proj.root_dir, args["src"])
+        dst_p = jail_path(proj.root_dir, args["dst"])
+        if not os.path.isfile(src_p):
+            raise FileNotFoundError(f"Source file not found: {args['src']}")
+        if os.path.abspath(src_p) == os.path.abspath(proj.proj_file):
+            raise ValueError("Path jail violation: moving silis.silisproj is forbidden.")
+        os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+        os.replace(src_p, dst_p)
+        norm_s = os.path.abspath(src_p)
+        norm_d = os.path.abspath(dst_p)
+        changed = False
+        for attr in ("rtl_files", "tb_files", "sdc_files"):
+            lst = getattr(proj, attr, None)
+            if isinstance(lst, list):
+                new_lst = [norm_d if os.path.abspath(p) == norm_s else p for p in lst]
+                if new_lst != lst:
+                    setattr(proj, attr, new_lst)
+                    changed = True
+        if changed:
+            proj.save()
+        _refresh_ide_workspace(ctx)
+        root_real = os.path.realpath(proj.root_dir)
+        return {
+            "ok": True,
+            "action": "move",
+            "src": os.path.relpath(src_p, root_real),
+            "dst": os.path.relpath(dst_p, root_real),
+        }
 
     if action == "list":
         files = _collect_workspace_files(

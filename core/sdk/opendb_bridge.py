@@ -59,6 +59,7 @@ class OpenDBBridge:
     """
     _INSPECT_CACHE: Dict[Tuple[str, Optional[int], str], Dict[str, Any]] = {}
     _FAIL_CACHE: Dict[Tuple[str, Optional[int], str], Tuple[float, Dict[str, Any]]] = {}
+    _GEOM_CACHE: Dict[Tuple[str, Optional[int], str], Dict[str, Any]] = {}
 
     def __init__(self, pipeline_or_project):
         self.pipe = pipeline_or_project
@@ -517,6 +518,13 @@ print("___SILIS_OPENDB_JSON_END___")
         resolved_pdk = pdk_name or cls._detect_pdk_from_def(def_path)
         if not resolved_pdk:
             return {}
+        try:
+            _mtime_ns = os.stat(def_path).st_mtime_ns
+        except OSError:
+            _mtime_ns = None
+        _gkey = (os.path.realpath(def_path), _mtime_ns, str(resolved_pdk))
+        if _gkey in cls._GEOM_CACHE:
+            return cls._GEOM_CACHE[_gkey]
 
         pdk_paths = SSAForge.get_pdk_paths(resolved_pdk, pdk_base=pdk_root)
         tlef = pdk_paths.get("tech_lef") or ""
@@ -736,7 +744,12 @@ print("___SILIS_LAYOUT_JSON_END___")
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if "___SILIS_LAYOUT_JSON_START___" in p.stdout:
                 j_str = p.stdout.split("___SILIS_LAYOUT_JSON_START___")[1].split("___SILIS_LAYOUT_JSON_END___")[0].strip()
-                return json.loads(j_str)
+                parsed_geom = json.loads(j_str)
+                if _gkey is not None:
+                    while len(cls._GEOM_CACHE) >= 4:
+                        cls._GEOM_CACHE.pop(next(iter(cls._GEOM_CACHE)))
+                    cls._GEOM_CACHE[_gkey] = parsed_geom
+                return parsed_geom
             if p.returncode != 0 or p.stderr:
                 sys.stderr.write(f"[OpenDBBridge WARN] extract_layout_geometry({def_path}) rc={p.returncode}: {(p.stderr or '').strip()[-300:]}\n")
         except Exception as e:

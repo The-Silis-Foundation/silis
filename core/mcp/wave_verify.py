@@ -197,6 +197,24 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
             include_dirs=[proj.rtl_dir, proj.tb_dir],
             cwd=proj.root_dir,
         )
+        try:
+            rdir = getattr(proj, "reports_dir", None) or os.path.join(proj.root_dir, "reports")
+            os.makedirs(rdir, exist_ok=True)
+            lint_log = os.path.join(rdir, "lint.log")
+            with open(lint_log, "w", encoding="utf-8") as lf:
+                lf.write(res.get("raw") or "\n".join(res.get("errors", []) + res.get("warnings", [])) + "\n")
+            from .flow_state import record_flow_stage
+            from core.sdk.log_scanner import scan_stage_log
+            sc = scan_stage_log(proj, "lint")
+            record_flow_stage(
+                proj, "lint",
+                status="PASS" if res.get("ok") else "FAIL",
+                summary=f"{sc['error_count']} errors, {sc['warning_count']} warnings",
+                error_count=sc["error_count"],
+                warning_count=sc["warning_count"],
+            )
+        except Exception:
+            pass
         gv = ctx._route_gui(0, "log")
         return {"ok": res["ok"], "action": "lint", "lint": res, "gui_view": gv}
 
@@ -216,6 +234,28 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
             sim_res = ctx._run_qt_backend(
                 lambda: pipe.simulate(trace_format=trace_fmt, coverage=cov, timeout_sec=timeout_sec)
             )
+            try:
+                rdir = getattr(proj, "reports_dir", None) or os.path.join(proj.root_dir, "reports")
+                os.makedirs(rdir, exist_ok=True)
+                sim_log = os.path.join(rdir, "sim.log")
+                with open(sim_log, "w", encoding="utf-8") as sf:
+                    if isinstance(sim_res, dict):
+                        sf.write(str(sim_res.get("stdout") or "") + "\n" + str(sim_res.get("stderr") or ""))
+                    else:
+                        sf.write(str(sim_res or ""))
+                from .flow_state import record_flow_stage
+                from core.sdk.log_scanner import scan_stage_log
+                sc = scan_stage_log(proj, "sim")
+                sim_ok = bool(sim_res.get("ok", True)) if isinstance(sim_res, dict) else bool(sim_res)
+                record_flow_stage(
+                    proj, "sim",
+                    status="PASS" if sim_ok else "FAIL",
+                    summary=f"{sc['error_count']} errors, {sc['warning_count']} warnings",
+                    error_count=sc["error_count"],
+                    warning_count=sc["warning_count"],
+                )
+            except Exception:
+                pass
             vcds = proj.get_vcd_files()
             gv = ctx._route_gui(0, "waveform", artifact_path=vcds[0] if vcds else None)
             return {
@@ -229,10 +269,98 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
         return ctx._submit_qt_job("rtl_verify_sim", _run, wait_seconds=wait_s)
 
     # Waveform inspection actions
-    vcd_path = _resolve_wave_path(proj, args.get("wave_path"))
+    vcd_path = _resolve_wave_path(proj, args.get("vcd_path") or args.get("wave_path"))
     tracker = _load_tracker(vcd_path)
     t_min, t_max = _all_times_ps(tracker)
     radix = args.get("radix", "hex")
+
+    if action == "probe_waves":
+        all_full: List[str] = []
+        seen_f = set()
+        for aliases in tracker.var_aliases.values():
+            for full, _short, _w in aliases:
+                if full not in seen_f:
+                    seen_f.add(full)
+                    all_full.append(full)
+
+        req_sigs = args.get("signals") or []
+        if isinstance(req_sigs, str):
+            req_sigs = [req_sigs]
+        matched: List[str] = []
+        if req_sigs:
+            for pat in req_sigs:
+                p_low = str(pat).lower()
+                for full in all_full:
+                    if (full == pat or p_low in full.lower()) and full not in matched:
+                        matched.append(full)
+        else:
+            # Prefer top-level / clock / reset / state / halted signals up to 12
+            prio_kw = ("clk", "rst", "halted", "state", "valid", "ready", "err", "done")
+            for full in all_full:
+                if any(k in full.lower() for k in prio_kw) or full.count(".") <= 1:
+                    matched.append(full)
+                    if len(matched) >= 12:
+                        break
+            if not matched:
+                matched = all_full[:12]
+
+        trig_time: Optional[int] = None
+        trig_expr = (args.get("trigger") or "").strip()
+        if trig_expr:
+            m_tr = re.match(r"^\s*([A-Za-z0-9_.\[\]]+)\s*==\s*(.+?)\s*$", trig_expr)
+            if m_tr:
+                tsig_pat, tval_raw = m_tr.group(1), m_tr.group(2)
+                tsig_key = next(
+                    (f for f in all_full if f == tsig_pat or tsig_pat.lower() in f.lower()),
+                    None,
+                )
+                if tsig_key:
+                    for tick, rv in tracker.name_history.get(tsig_key, []):
+                        if _val_matches(rv, tval_raw):
+                            trig_time = int(round(tick * tracker.timescale_mult))
+                            break
+
+        if trig_time is not None and (args.get("window_before") is not None or args.get("window_after") is not None):
+            wb = _parse_time_ps(args.get("window_before", 0), tracker.timescale_mult)
+            wa = _parse_time_ps(args.get("window_after", 0), tracker.timescale_mult)
+            w_start = max(t_min, trig_time - wb)
+            w_end = min(t_max, trig_time + wa)
+        else:
+            w_start = _parse_time_ps(args["t_start"], tracker.timescale_mult) if args.get("t_start") is not None else t_min
+            w_end = _parse_time_ps(args["t_end"], tracker.timescale_mult) if args.get("t_end") is not None else t_max
+
+        max_events = max(1, min(500, int(args.get("max_events", 60))))
+        events_by_t: Dict[int, Dict[str, str]] = {}
+        for sig in matched:
+            w = tracker.name_widths.get(sig, 1)
+            prev_fmt = None
+            for tick, rv in tracker.name_history.get(sig, []):
+                tps = int(round(tick * tracker.timescale_mult))
+                fmt_v = _format_val(rv, w, radix=radix)
+                if tps < w_start:
+                    prev_fmt = fmt_v
+                    continue
+                if tps > w_end:
+                    break
+                if fmt_v != prev_fmt:
+                    events_by_t.setdefault(tps, {})[sig] = fmt_v
+                    prev_fmt = fmt_v
+
+        transitions = [
+            {"t": t, "changes": events_by_t[t]}
+            for t in sorted(events_by_t.keys())[:max_events]
+        ]
+        return {
+            "ok": True,
+            "action": "probe_waves",
+            "vcd_path": os.path.relpath(vcd_path, os.path.realpath(proj.root_dir)) if os.path.commonpath([os.path.realpath(proj.root_dir), os.path.realpath(vcd_path)]) == os.path.realpath(proj.root_dir) else vcd_path,
+            "timescale_ps": tracker.timescale_mult,
+            "duration": max(0, t_max - t_min),
+            "matched_signals": matched,
+            "trigger_time": trig_time,
+            "transitions": transitions,
+            "available_signal_count": len(all_full),
+        }
 
     if action == "wave_signals":
         scope = (args.get("scope") or "").strip()

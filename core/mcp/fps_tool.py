@@ -373,32 +373,44 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
             fp_spec.validate(pdk)
             fp = proj.get_floorplan()
             from core.sdk.floorplan import Margins, Halo, Orientation
-            if fp_d.get("die_area") and len(fp_d["die_area"]) == 4:
-                da = fp_d["die_area"]
-                dw, dh = float(da[2]) - float(da[0]), float(da[3]) - float(da[1])
-                cm = fp_d.get("core_margin", 20.0)
-                margins = Margins(*cm) if isinstance(cm, (list, tuple)) and len(cm) == 4 else Margins(float(cm), float(cm), float(cm), float(cm))
-                fp.set_die_dimensions(dw, dh, margins=margins)
-            elif fp_d.get("die_width") and fp_d.get("die_height"):
-                cm = fp_d.get("core_margin", fp_d.get("margins", 20.0))
-                margins = Margins(*cm) if isinstance(cm, (list, tuple)) and len(cm) == 4 else Margins(float(cm), float(cm), float(cm), float(cm))
-                fp.set_die_dimensions(float(fp_d["die_width"]), float(fp_d["die_height"]), margins=margins)
+            import copy as _copy
+            _saved_macros = _copy.deepcopy(fp.macros)
+            _saved_die = (fp.die_width, fp.die_height, _copy.deepcopy(fp.margins))
+            try:
+                if fp_d.get("die_area") and len(fp_d["die_area"]) == 4:
+                    da = fp_d["die_area"]
+                    dw, dh = float(da[2]) - float(da[0]), float(da[3]) - float(da[1])
+                    cm = fp_d.get("core_margin", 20.0)
+                    margins = Margins(*cm) if isinstance(cm, (list, tuple)) and len(cm) == 4 else Margins(float(cm), float(cm), float(cm), float(cm))
+                    fp.set_die_dimensions(dw, dh, margins=margins)
+                elif fp_d.get("die_width") and fp_d.get("die_height"):
+                    cm = fp_d.get("core_margin", fp_d.get("margins", 20.0))
+                    margins = Margins(*cm) if isinstance(cm, (list, tuple)) and len(cm) == 4 else Margins(float(cm), float(cm), float(cm), float(cm))
+                    fp.set_die_dimensions(float(fp_d["die_width"]), float(fp_d["die_height"]), margins=margins)
 
-            for m in fp_d.get("macros") or []:
-                m_name = m.get("name") or m.get("inst")
-                m_cell = m.get("master") or m.get("cell")
-                pos = m.get("pos") or m.get("loc") or [m.get("x", 0.0), m.get("y", 0.0)]
-                orient = Orientation(m.get("orient", "R0"))
-                h_raw = m.get("halo", 5.0)
-                halo = Halo(h_raw, h_raw, h_raw, h_raw) if isinstance(h_raw, (int, float)) else Halo(*h_raw)
-                inst = fp.get_macro(m_name)
-                if inst:
-                    inst.set_orientation(orient)
-                    inst.set_halo(halo.left, halo.bottom, halo.right, halo.top)
-                    inst.move_to(float(pos[0]), float(pos[1]))
-                else:
-                    fp.add_macro(m_name, m_cell, float(pos[0]), float(pos[1]), orientation=orient, halo=halo)
-            fp.verify_legal_placement()
+                for m in fp_d.get("macros") or []:
+                    m_name = m.get("name") or m.get("inst")
+                    m_cell = m.get("master") or m.get("cell")
+                    pos = m.get("pos") or m.get("loc") or [m.get("x", 0.0), m.get("y", 0.0)]
+                    orient = Orientation(m.get("orient", "R0"))
+                    h_raw = m.get("halo", 5.0)
+                    halo = Halo(h_raw, h_raw, h_raw, h_raw) if isinstance(h_raw, (int, float)) else Halo(*h_raw)
+                    inst = fp.get_macro(m_name)
+                    if inst:
+                        inst.set_orientation(orient)
+                        inst.set_halo(halo.left, halo.bottom, halo.right, halo.top)
+                        inst.move_to(float(pos[0]), float(pos[1]))
+                    else:
+                        fp.add_macro(m_name, m_cell, float(pos[0]), float(pos[1]), orientation=orient, halo=halo)
+                fp.verify_legal_placement()
+            except Exception:
+                fp.macros = _saved_macros
+                fp.die_width, fp.die_height, fp.margins = _saved_die
+                raise
+
+            _target_util = fp_d.get("target_util") if fp_d.get("target_util") is not None else fp_d.get("placement_density")
+            if _target_util is not None:
+                fp.target_utilization = float(_target_util)
             pipe.spec_floorplan(
                 die_area=[0.0, 0.0, fp.die_width, fp.die_height],
                 core_margin=(fp.margins.left, fp.margins.right, fp.margins.bottom, fp.margins.top),
@@ -410,6 +422,7 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
                 site=fp_spec.site,
                 macro_halo=(fp_spec.macro_halo, fp_spec.macro_halo),
                 macro_channel=(fp_spec.macro_channel, fp_spec.macro_channel),
+                target_util=float(_target_util) if _target_util is not None else getattr(fp_spec, "target_util", None),
             )
 
         if "io" in sections:

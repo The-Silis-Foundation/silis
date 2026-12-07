@@ -216,14 +216,13 @@ class SilisMCPServer:
                         "version": self.server_version,
                     },
                     "instructions": (
-                        "Silis Live EDA MCP Server (Declarative FPS + Signoff). Canonical flow: "
-                        "(1) project_manage(action='create') -> sources_manage(action='add') for RTL/TB/SDC "
-                        "-> sdc_configure -> flow_run(['synth']) & wait via job_control until DONE. "
-                        "(2) inspect_hierarchy_and_netlist + enquire_core_budget. "
-                        "(3) floorplan_patch(dry_run=True -> False) -> io_configure -> power_intent -> pdn_configure -> floorplan_patch(action='inspect') "
-                        "(matching floorplanner.py & SDK Declarative FPS order; SSAForge aliases: tap1, tap2, sw1, ls_lh, ls_hl). "
-                        "(4) Execute flow_run(['fps','place','cts','route','fill','gds']), polling job_control(action='status') until DONE. "
-                        "(5) Verify via run_drc_verify + inspect_qor('signoff_gate') + get_gui_snapshot. "
+                        "Silis Live EDA MCP Server (10 Canonical Tools). Canonical flow: "
+                        "(1) project(action='create'|'open') -> rtl(action='define_rtl'|'define_tb') + constraints(action='define_sdc'|'write_upf') "
+                        "-> rtl(action='lint'|'simulate'|'probe_waves') -> flow(action='run', steps=['synth']) & wait via flow(action='status'|'wait'). "
+                        "(2) debug(action='scan_log', stage='synth') + debug(action='arch_audit') + eda(action='enquire_core_budget'). "
+                        "Note: generated OpenRAM macro stubs are ALREADY created & registered in rtl/ — instantiate directly without duplicating. "
+                        "(3) fps(action='auto_plan'|'declare', ...) -> flow(action='run', steps=['fps','place','cts','route','fill','gds']), checking debug(action='scan_log') between stages. "
+                        "(4) Verify via flow(action='drc_verify') + debug(action='def_verify_all') + debug(action='qor', kind='signoff_summary') + gui(action='snapshot'). "
                         + ("Use execute_sdk_python (returns `stdout` and `result`) for any extra SDK call." if os.environ.get("SILIS_MCP_ALLOW_EXEC", "0") == "1" else "")
                     ),
                 }

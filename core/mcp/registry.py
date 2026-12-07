@@ -21,7 +21,9 @@ except Exception:
     QApplication = None
 
 from .jobs import MCPJobManager, decode_eda_error
-from .flow_state import compute_flow_state
+from .flow_state import compute_flow_state, record_flow_stage, record_debug_audit
+from core.sdk.log_scanner import scan_stage_log
+from core.sdk.exceptions import SilisEDAError
 from .workspace import (
     handle_define_rtl,
     handle_define_tb,
@@ -229,6 +231,7 @@ class SilisMCPContext:
         self._pipeline = None
         self._bind_error: Optional[str] = None
         self._last_gui_sync_timeout: bool = False
+        self._def_cache: Dict[Tuple[str, int, str], Any] = {}
 
         self.jobs = MCPJobManager(progress_cb=self._on_job_progress)
 
@@ -531,7 +534,7 @@ class SilisMCPContext:
             return _text_content(res)
         except Exception as exc:
             err_msg = str(exc)
-            is_expected = isinstance(exc, (PermissionError, ValueError, FileNotFoundError)) or (
+            is_expected = isinstance(exc, (PermissionError, ValueError, FileNotFoundError, SilisEDAError)) or (
                 isinstance(exc, RuntimeError) and "No active Silis project" in err_msg
             )
             if not is_expected:
@@ -667,21 +670,21 @@ class SilisMCPContext:
             proj = arguments.get("project_name", "<project>")
             text = (
                 f"Design '{proj}' cleanly via Silis MCP (Declarative FPS Workflow):\n"
-                "1. sources_manage(action='add') + sdc_configure + rtl_lint + rtl_simulate.\n"
-                "2. flow_run(['synth']) (or rtl_synth) and poll job_control(action='status') until DONE -> inspect_hierarchy_and_netlist + enquire_core_budget.\n"
-                "3. power_intent(domains=[...]) + floorplan_patch(dry_run=True -> False, regions=[...], blockages=[...]).\n"
-                "4. io_configure(mode='chip') + pdn_configure(enable_ring=True, enable_trunks=True, tapcells=True) stage dual-layer PDN rings, trunks, tapcells, and pads in FloorplanSpec.\n"
-                "5. Execute the unified FPS + PnR flow: flow_run(['fps','place','cts','route','fill','gds']), polling job_control until status=='DONE'.\n"
-                "6. Verify signoff cleanly: run_drc_verify + inspect_qor('signoff_gate') + get_gui_snapshot."
+                "1. rtl(action='define_rtl' | 'define_tb') + constraints(action='define_sdc') + rtl(action='lint' | 'simulate').\n"
+                "2. flow(action='run', steps=['synth']) and poll flow(action='status') until DONE -> debug(action='arch_audit') + debug(action='netlist') + fps(action='budget').\n"
+                "3. constraints(action='write_upf') + fps(action='auto_plan', apply=True) or fps(action='declare', dry_run=True -> False).\n"
+                "4. Stage I/O and dual-layer PDN rings, trunks, tapcells, and pads in fps(action='declare').\n"
+                "5. Execute the unified FPS + PnR flow: flow(action='run', steps=['fps','place','cts','route','fill','gds']), polling flow(action='status') until status=='DONE'.\n"
+                "6. Verify signoff cleanly: debug(action='scan_log', stage='all') + flow(action='drc_verify') + debug(action='qor', kind='signoff_gate') + gui(action='snapshot')."
             )
         elif name == "silis_fix_drc_or_timing":
             focus = arguments.get("focus", "drc/timing")
             text = (
                 f"Diagnose and repair {focus} violations:\n"
-                "1. checkpoint(action='save', tag='pre_fix').\n"
-                "2. Run inspect_qor('timing_paths' | 'drc_markers' | 'ir_drop' | 'routing_layers') and decode_eda_error on any failing code.\n"
-                "3. Capture visual context with get_gui_snapshot(heatmap='congestion' or 'ir_drop').\n"
-                "4. Apply minimal surgical fix via floorplan_patch / pdn_configure / sdc_configure or rollback via checkpoint(action='restore')."
+                "1. project(action='checkpoint_save', tag='pre_fix').\n"
+                "2. Run debug(action='scan_log', stage='all'), debug(action='qor', kind='timing_paths' | 'drc_markers' | 'ir_drop' | 'routing_layers'), and debug(action='decode_error').\n"
+                "3. Capture visual context with gui(action='snapshot', heatmap='congestion' or 'ir_drop').\n"
+                "4. Apply minimal surgical fix via fps(action='declare') / constraints(action='define_sdc') or rollback via project(action='checkpoint_restore')."
             )
         else:
             raise KeyError(f"Unknown prompt '{name}'")
@@ -690,6 +693,38 @@ class SilisMCPContext:
     # --------------------------------------------------------------------------
     # Tool Handlers
     # --------------------------------------------------------------------------
+    @staticmethod
+    def _project_hygiene_meta(proj: Any) -> Dict[str, Any]:
+        root_r = os.path.realpath(getattr(proj, "root_dir", "") or "")
+        def _rel_list(paths: Any) -> List[str]:
+            out: List[str] = []
+            for p in paths or []:
+                s = str(p)
+                if root_r and os.path.isabs(s):
+                    try:
+                        if os.path.commonpath([root_r, os.path.realpath(s)]) == root_r:
+                            s = os.path.relpath(s, root_r)
+                    except Exception:
+                        pass
+                out.append(s)
+            return out
+        gen_macros = proj.get_generated_macros_info() if hasattr(proj, "get_generated_macros_info") else []
+        return {
+            "layout_map": {
+                "rtl": "rtl/",
+                "tb": "tb/",
+                "constraints": "constr/",
+                "power": "power/",
+                "io": "io/",
+                "macros": "macros/",
+                "results": "results/",
+                "reports": "reports/",
+            },
+            "registered_rtl": _rel_list(getattr(proj, "rtl_files", [])),
+            "registered_tb": _rel_list(getattr(proj, "tb_files", [])),
+            "generated_macros": gen_macros,
+        }
+
     def _t_project_manage(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
         action = args.get("action", "summary")
@@ -775,7 +810,7 @@ class SilisMCPContext:
                 with self._lock:
                     self._bind_project(proj.root_dir)
                 self._sync_ide_project(proj.root_dir, proj.pdk)
-                return self._envelope("project_create", t0, {"project": proj.to_dict()})
+                return self._envelope("project_create", t0, {"project": proj.to_dict(), **self._project_hygiene_meta(proj)})
             finally:
                 if _cur_root and _cur_lock:
                     self.jobs.release_project_lock(_cur_root, _cur_lock)
@@ -798,7 +833,7 @@ class SilisMCPContext:
                 cand_dir_real = os.path.realpath(cand_s) if os.path.exists(cand_s) else None
                 cur_root_real = os.path.realpath(self._project.root_dir)
                 if (cand_dir_real and cand_dir_real == cur_root_real) or cand_s == getattr(self._project, "name", None):
-                    return self._envelope("project_load", t0, {"project": self._project.to_dict()})
+                    return self._envelope("project_load", t0, {"project": self._project.to_dict(), **self._project_hygiene_meta(self._project)})
             if self._project is not None:
                 _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
                 self.jobs.acquire_project_lock(self._project.root_dir, _cur_lock, "project_manage_load")
@@ -806,10 +841,10 @@ class SilisMCPContext:
             with self._lock:
                 proj, _ = self._bind_project(path_or_name)
             self._sync_ide_project(proj.root_dir, proj.pdk)
-            return self._envelope("project_load", t0, {"project": proj.to_dict()})
+            return self._envelope("project_load", t0, {"project": proj.to_dict(), **self._project_hygiene_meta(proj)})
         if action == "summary":
             proj, _ = self._require_project()
-            return self._envelope("project_summary", t0, {"project": proj.to_dict(), "summary": proj.summary()})
+            return self._envelope("project_summary", t0, {"project": proj.to_dict(), "summary": proj.summary(), **self._project_hygiene_meta(proj)})
         raise ValueError(f"Unsupported project_manage action '{action}'")
 
     def _t_sources_manage(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -956,8 +991,8 @@ class SilisMCPContext:
         proj, pipe = self._require_project()
         if not getattr(proj, "rtl_files", None):
             raise ValueError(
-                "No RTL files registered on project. Call sources_manage(action='add', kind='rtl', "
-                "filename='<name>.v', content=...) or paths=[...] before running synthesis (rtl_synth or flow_run(steps=['synth']))."
+                "No RTL files registered on project. Call rtl(action='define_rtl', filename='<name>.v', content=...) "
+                "or rtl(action='import_local', kind='rtl', paths=[...]) before running synthesis (flow(action='run', steps=['synth']))."
             )
         wait_s = float(args.get("wait_seconds", 30.0))
 
@@ -1157,8 +1192,8 @@ class SilisMCPContext:
             "stage": "floorplan_preview",
             "simulation": sim_res,
             "preview_def_path": preview_def,
-            "next_step": "Preview only (.fps_preview.def). Configure I/O and PDN (io_configure, pdn_configure) if not yet set, then call flow_run(steps=['fps', 'place']) (or ['fps'] then ['place']) to generate placed results/temp.def.",
-            "next_action": "Configure io_configure + pdn_configure, then call flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']).",
+            "next_step": "Preview only (.fps_preview.def). Configure I/O and PDN via fps(action='declare') if not yet set, then call flow(action='run', steps=['fps', 'place']) to generate placed results/temp.def.",
+            "next_action": "Configure fps(action='declare'), then call flow(action='run', steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']).",
         }, gui_view=gv)
 
     def _t_io_configure(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1205,7 +1240,7 @@ class SilisMCPContext:
                 return {"ok": False, "tool": "io_configure", "error_code": "PDK_CONFIG_ERROR", "pdk": _pdk_n, "error": str(e)}
             return self._envelope("io_configure", t0, {
                 "staged": True, "mode": mode,
-                "next_action": "Staged in FloorplanSpec (_spec_fps). Call pdn_configure then flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']) to synthesize pad ring and PDN.",
+                "next_action": "Staged in FloorplanSpec (_spec_fps). Call fps(action='declare') for PDN if needed, then flow(action='run', steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']) to synthesize pad ring and PDN.",
             })
         finally:
             self.jobs.release_project_lock(proj.root_dir, _lock_owner)
@@ -1404,7 +1439,7 @@ class SilisMCPContext:
             return self._envelope("pdn_configure", t0, {
                 "staged": True,
                 "enable_ring": bool(args.get("enable_ring", True)),
-                "next_action": "Staged in FloorplanSpec (_spec_fps) with power rings & tapcells. Call flow_run(steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']) to synthesize cleanly.",
+                "next_action": "Staged in FloorplanSpec (_spec_fps) with power rings & tapcells. Call flow(action='run', steps=['fps', 'place', 'cts', 'route', 'fill', 'gds']) to synthesize cleanly.",
             })
         finally:
             self.jobs.release_project_lock(proj.root_dir, _lock_owner)
@@ -1449,8 +1484,8 @@ class SilisMCPContext:
             raise ValueError("steps must be a non-empty list of flow stage names")
         if any(str(s).lower() in ("synth", "synthesis") for s in steps) and not getattr(proj, "rtl_files", None):
             raise ValueError(
-                "No RTL files registered on project. Call sources_manage(action='add', kind='rtl', "
-                "filename='<name>.v', content=...) or paths=[...] before running flow_run(steps=['synth'])."
+                "No RTL files registered on project. Call rtl(action='define_rtl', filename='<name>.v', content=...) "
+                "or rtl(action='import_local', kind='rtl', paths=[...]) before running flow(action='run', steps=['synth'])."
             )
         if any(str(s).lower() in ("fps", "floorplan") for s in steps):
             from .fps_tool import discover_netlist_macros
@@ -1565,7 +1600,14 @@ class SilisMCPContext:
                                         out_ram[k_art] = os.path.relpath(str(v_art), root_r)
                                 except Exception:
                                     pass
+                        out_ram["already_registered_in_rtl"] = True
+                        out_ram["usage_hint"] = (
+                            "Macro Verilog stub and LEF/LIB are already registered on the project; "
+                            "instantiate the module directly in RTL without calling rtl(action='import_local') or workspace(action='write')."
+                        )
                         extra["openram"] = out_ram
+                        if hasattr(proj, "get_generated_macros_info"):
+                            extra["generated_macros"] = proj.get_generated_macros_info()
                     elif step.lower() == "fps":
                         self._run_qt_backend(lambda: pipe.run_fps())
                     elif step.lower() in ("sta", "pat"):
@@ -1627,6 +1669,11 @@ class SilisMCPContext:
                     lp, tail = _harvest_stage_log(proj, step)
                     if lp or tail:
                         prog(((idx + 1) / n) * 100.0, f"Finished step '{step}'", log_path=lp, raw_lines=tail)
+                try:
+                    _step_ok = extra.get("ok", True) is not False
+                    record_flow_stage(proj, step, status="DONE" if _step_ok else "FAILED")
+                except Exception:
+                    pass
                 gv = _route_for_step(step)
             if self.ide is not None:
                 self._run_gui(lambda: setattr(self.ide, "_mcp_job_active", False), wait=False)
@@ -1792,7 +1839,7 @@ class SilisMCPContext:
         if not allow_unplaced and (not def_p or not os.path.isfile(def_p)):
             return self._envelope("run_drc_verify", t0, {
                 "is_clean": False, "violations": 1,
-                "summary": "UNPLACED_OR_INCOMPLETE_DESIGN: No committed DEF found. Run flow_run(['fps', 'place']) before signoff DRC.",
+                "summary": "UNPLACED_OR_INCOMPLETE_DESIGN: No committed DEF found. Run flow(action='run', steps=['fps', 'place']) before signoff DRC.",
             })
         rpt = fp.check_drc(def_path=def_p, allow_unplaced=allow_unplaced)
         return self._envelope("run_drc_verify", t0, {"is_clean": rpt.is_clean, "violations": rpt.violations_count, "summary": rpt.summary()})
@@ -2085,7 +2132,19 @@ class SilisMCPContext:
         max_items = max(1, min(200, int(args.get("max_items", 25))))
         halo_um = float(args.get("halo_um", 10.0))
         chan_um = float(args.get("channel_tracks_um", 15.0))
-        insp = DefInspector(def_p, pdk_name=getattr(proj, "pdk", None))
+        _pdk_str = str(getattr(proj, "pdk", None) or "")
+        _def_real = os.path.realpath(def_p)
+        try:
+            _def_mtime = os.stat(_def_real).st_mtime_ns
+        except OSError:
+            _def_mtime = 0
+        _dkey = (_def_real, _def_mtime, _pdk_str)
+        insp = self._def_cache.get(_dkey)
+        if insp is None:
+            insp = DefInspector(def_p, pdk_name=getattr(proj, "pdk", None))
+            while len(self._def_cache) >= 4:
+                self._def_cache.pop(next(iter(self._def_cache)))
+            self._def_cache[_dkey] = insp
 
         def _cap_lists(obj: Any) -> Any:
             if isinstance(obj, list):
@@ -2127,6 +2186,11 @@ class SilisMCPContext:
         else:
             raise ValueError(f"Unsupported def_inspect action '{action}'.")
 
+        try:
+            _audit_val = out.get(action) if isinstance(out.get(action), dict) else out
+            record_debug_audit(proj, f"def_{action}", _audit_val, def_path=def_p)
+        except Exception:
+            pass
         return self._envelope(f"def_inspect_{action}", t0, {"def_path": def_p, "max_items": max_items, **out})
 
     # --------------------------------------------------------------------------
@@ -2188,7 +2252,7 @@ class SilisMCPContext:
         t0 = time.time()
         act = args["action"]
         proj, _ = self._require_project()
-        if act in ("patch", "delete"):
+        if act in ("write", "patch", "delete", "move"):
             import uuid as _uuid
             _lock_owner = f"sync_ws_{_uuid.uuid4().hex[:8]}"
             self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_{act}")
@@ -2203,7 +2267,15 @@ class SilisMCPContext:
     def _c_rtl(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
         act = args["action"]
-        proj, _ = self._require_project()
+        proj, pipe = self._require_project()
+        if act in ("lint", "simulate", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"):
+            res = handle_rtl_verify(self, proj, pipe, args)
+            if act == "simulate":
+                return self._canonical_envelope("rtl", act, t0, data={"job": res})
+            gv = res.pop("gui_view", None)
+            ok_flag = bool(res.get("ok", True))
+            err_obj = None if ok_flag else {"code": f"RTL_{act.upper()}_FAILED", "message": f"rtl({act}) failed.", "hint": "Inspect data.results or data.lint for details."}
+            return self._canonical_envelope("rtl", act, t0, data=self._strip_legacy_meta(res), gui_view=gv, ok=ok_flag, error=err_obj)
         if act == "import_local":
             if self.remote_mode:
                 raise PermissionError("rtl(action='import_local') is disabled in remote MCP mode; use define_rtl or define_tb instead.")
@@ -2385,6 +2457,22 @@ class SilisMCPContext:
         if act == "decode_error":
             res = self._t_decode_eda_error({"code_or_log_line": args["code_or_log_line"]})
             return self._canonical_envelope("debug", act, t0, data=res)
+        if act == "scan_log":
+            proj, _ = self._require_project()
+            res = scan_stage_log(proj, str(args.get("stage") or "all"), max_items=int(args.get("max_items", 25)))
+            try:
+                record_debug_audit(proj, "scan_log", res)
+            except Exception:
+                pass
+            return self._canonical_envelope("debug", act, t0, data=res)
+        if act == "arch_audit":
+            proj, pipe = self._require_project()
+            res = pipe.intro.arch_audit()
+            try:
+                record_debug_audit(proj, "arch_audit", res)
+            except Exception:
+                pass
+            return self._canonical_envelope("debug", act, t0, data=res)
         if act.startswith("def_"):
             sub_act = act[4:]  # summary|check|pdn|placement|trace_electrons|verify_all|map|components
             di_args = {k: v for k, v in args.items() if k != "action"}
@@ -2457,9 +2545,12 @@ class SilisMCPContext:
                 "macros": {"type": "array", "items": {"type": "string"}},
                 "tag": {"type": "string"},
             }, ["action"]), self._c_project),
-            "workspace": ("Jailed shell-free workspace file & AST operations: list, read, patch, search, stat, delete, read_ast, read_symbol.", _obj({
-                "action": {"type": "string", "enum": ["list", "read", "patch", "search", "stat", "delete", "read_ast", "read_symbol"]},
+            "workspace": ("Jailed shell-free workspace file & AST operations: tree, list, read, write, patch, move, search, stat, delete, read_ast, read_symbol.", _obj({
+                "action": {"type": "string", "enum": ["tree", "list", "read", "write", "patch", "move", "search", "stat", "delete", "read_ast", "read_symbol"]},
                 "path": {"type": "string"}, "subdir": {"type": "string"}, "glob": {"type": "string"},
+                "content": {"type": "string"}, "overwrite": {"type": "boolean"}, "encoding": {"type": "string"},
+                "src": {"type": "string"}, "dst": {"type": "string"},
+                "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"},
                 "max_depth": {"type": "integer"}, "include_artifacts": {"type": "boolean"},
                 "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
                 "max_lines": {"type": "integer"}, "with_line_numbers": {"type": "boolean"},
@@ -2474,8 +2565,8 @@ class SilisMCPContext:
                 "symbol": {"type": "string"},
                 "kind": {"type": "string", "enum": ["any", "module", "function", "task", "always", "instance", "typedef", "param", "package", "interface"]},
             }, ["action"]), self._c_workspace),
-            "rtl": ("Author RTL or testbench sources under rtl/ or tb/ with inline Verilator lint, or import local sources/macros.", _obj({
-                "action": {"type": "string", "enum": ["define_rtl", "define_tb", "import_local"]},
+            "rtl": ("Author RTL/TB sources, run Verilator lint/simulation, or probe VCD/FST waveforms (define_rtl, define_tb, import_local, lint, simulate, probe_waves).", _obj({
+                "action": {"type": "string", "enum": ["define_rtl", "define_tb", "import_local", "lint", "simulate", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
                 "filename": {"type": "string"}, "content": {"type": "string"},
                 "subdir": {"type": "string"},
                 "language": {"type": "string", "enum": ["auto", "verilog", "sv", "vhdl"]},
@@ -2488,6 +2579,17 @@ class SilisMCPContext:
                 "kind": {"type": "string", "enum": ["rtl", "tb", "sdc", "upf", "io_config", "macro"]},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "macro_name": {"type": "string"}, "lef": {"type": "string"}, "lib": {"type": "string"}, "gds": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}}, "strict": {"type": "boolean"},
+                "top_tb": {"type": "string"}, "plusargs": {"type": "array", "items": {"type": "string"}},
+                "timeout_sec": {"type": "number"}, "wait_seconds": {"type": "number"},
+                "trace": {"type": "boolean"}, "coverage": {"type": "boolean"},
+                "vcd_path": {"type": "string"}, "wave_path": {"type": "string"},
+                "signals": {"type": "array", "items": {"type": "string"}},
+                "trigger": {"type": "string"}, "window_before": {"type": "integer"}, "window_after": {"type": "integer"},
+                "t_start": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "t_end": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                "max_events": {"type": "integer"}, "radix": {"type": "string", "enum": ["hex", "bin", "dec", "signed"]},
+                "checks": {"type": "array", "items": {"type": "object"}},
             }, ["action"]), self._c_rtl),
             "constraints": (
                 "Author & validate design constraints: define_sdc (IEEE 1497 SDC), write_upf (IEEE 1801 UPF), or write_pin_config "
@@ -2517,8 +2619,11 @@ class SilisMCPContext:
                     "validate_directives": {"type": "boolean"}, "validate_against_ports": {"type": "boolean"}, "stage_into_io": {"type": "boolean"},
                 }, ["action"]), self._c_constraints,
             ),
-            "rtl_verify": ("Unified Verilator lint, simulation, and VCD/FST waveform debugger (wave_signals, wave_sample, wave_find, wave_window, wave_assert).", _obj({
-                "action": {"type": "string", "enum": ["lint", "simulate", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
+            "rtl_verify": ("Unified Verilator lint, simulation, and VCD/FST waveform debugger (probe_waves, wave_signals, wave_sample, wave_find, wave_window, wave_assert).", _obj({
+                "action": {"type": "string", "enum": ["lint", "simulate", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
+                "vcd_path": {"type": "string"}, "trigger": {"type": "string"},
+                "window_before": {"type": "integer"}, "window_after": {"type": "integer"},
+                "max_events": {"type": "integer"},
                 "files": {"type": "array", "items": {"type": "string"}}, "strict": {"type": "boolean"},
                 "defines": {"type": "object"}, "top_tb": {"type": "string"},
                 "plusargs": {"type": "array", "items": {"type": "string"}},
@@ -2587,8 +2692,9 @@ class SilisMCPContext:
                 "num_rw_ports": {"type": "integer", "description": "OpenRAM read/write ports (default 1)."},
                 "num_r_ports": {"type": "integer"}, "num_w_ports": {"type": "integer"},
             }, ["action"]), self._c_flow),
-            "debug": ("Inspect QoR, netlist hierarchy, EDA error codes, and DefInspector physical DEF checks.", _obj({
+            "debug": ("Inspect QoR, netlist hierarchy, universal stage log scans, architecture/area audits, EDA error codes, and DefInspector physical DEF checks.", _obj({
                 "action": {"type": "string", "enum": [
+                    "scan_log", "arch_audit",
                     "qor", "netlist", "decode_error",
                     "def_summary", "def_check", "def_pdn", "def_placement",
                     "def_trace_electrons", "def_verify_all", "def_map", "def_components",
@@ -2600,7 +2706,7 @@ class SilisMCPContext:
                 "top_n": {"type": "integer"}, "threshold": {"type": "number"}, "net": {"type": "string"},
                 "depth": {"type": "integer"}, "top_module": {"type": "string"},
                 "code_or_log_line": {"type": "string"},
-                "stage": {"type": "string", "enum": ["auto", "preview", "floorplan", "placed", "cts", "routed", "filled"]},
+                "stage": {"type": "string", "enum": ["all", "auto", "preview", "lint", "sim", "synth", "fps", "floorplan", "place", "placed", "cts", "route", "routed", "fill", "filled", "drc", "lvs", "antenna", "sta", "gds"]},
                 "def_path": {"type": "string"}, "upf_path": {"type": "string"},
                 "halo_um": {"type": "number"}, "channel_tracks_um": {"type": "number"},
                 "pattern": {"type": "string"}, "macros_only": {"type": "boolean"},
@@ -2819,7 +2925,7 @@ class SilisMCPContext:
             }, ["action"]), self._t_workspace_file),
             "def_inspect": ("Deep physical DEF inspection via DefInspector (summary, check, pdn, placement, trace_electrons, verify_all, map, components).", _obj({
                 "action": {"type": "string", "enum": ["summary", "check", "pdn", "placement", "trace_electrons", "verify_all", "map", "components"]},
-                "stage": {"type": "string", "enum": ["auto", "preview", "floorplan", "placed", "cts", "routed", "filled"]},
+                "stage": {"type": "string", "enum": ["all", "auto", "preview", "lint", "sim", "synth", "fps", "floorplan", "place", "placed", "cts", "route", "routed", "fill", "filled", "drc", "lvs", "antenna", "sta", "gds"]},
                 "def_path": {"type": "string"}, "upf_path": {"type": "string"},
                 "halo_um": {"type": "number"}, "channel_tracks_um": {"type": "number"},
                 "pattern": {"type": "string"}, "macros_only": {"type": "boolean"},

@@ -889,6 +889,106 @@ except Exception:
         ready = all(v["status"] == "PASS" for v in gates.values())
         return {"tapeout_ready": ready, "netlist_stale": netlist_stale, "gates": gates}
 
+    def arch_audit(self) -> Dict[str, Any]:
+        """Inspects reports/area.rpt JSON, synthesized netlist, and synthesis.log for architectural risks."""
+        import math
+        rdir = getattr(self.project, "reports_dir", None) or os.path.join(self.project.root_dir, "reports")
+        area_rpt = os.path.join(rdir, "area.rpt")
+        syn_log = os.path.join(rdir, "synthesis.log")
+        nl_path = self.project.get_netlist() if hasattr(self.project, "get_netlist") else None
+
+        top_modules: List[Dict[str, Any]] = []
+        inferred_latches: List[Dict[str, Any]] = []
+        blackboxes: List[str] = []
+        total_area = 0.0
+        seq_cells = 0
+        comb_cells = 0
+        macro_count = 0
+
+        if os.path.isfile(area_rpt):
+            try:
+                with open(area_rpt, "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read()
+                m_json = re.search(r"\{.*\}", raw, re.DOTALL)
+                if m_json:
+                    stat_data = json.loads(m_json.group(0))
+                    mods = stat_data.get("modules") or {}
+                    for mname, minfo in mods.items():
+                        clean_m = mname.lstrip("\\")
+                        cells = int(minfo.get("num_cells", 0) or 0)
+                        area_v = float(minfo.get("area", 0.0) or 0.0)
+                        c_by_type = minfo.get("num_cells_by_type") or {}
+                        for ctype, cnt in c_by_type.items():
+                            clow = ctype.lower()
+                            if "dlatch" in clow or "dlxtp" in clow or "dlrtp" in clow:
+                                inferred_latches.append({"module": clean_m, "cell_type": ctype, "count": int(cnt)})
+                        top_modules.append({"module": clean_m, "num_cells": cells, "area_um2": round(area_v, 3)})
+                    top_modules.sort(key=lambda x: (x["area_um2"], x["num_cells"]), reverse=True)
+                    design_info = stat_data.get("design") or {}
+                    if design_info:
+                        total_area = float(design_info.get("area", 0.0) or 0.0)
+                    elif top_modules:
+                        total_area = sum(m["area_um2"] for m in top_modules)
+            except Exception:
+                pass
+
+        if os.path.isfile(syn_log):
+            try:
+                with open(syn_log, "r", encoding="utf-8", errors="ignore") as f:
+                    for ln in f:
+                        if "latch" in ln.lower() and "warning" in ln.lower():
+                            inferred_latches.append({"warning": ln.strip()[:200]})
+                        m_bb = re.search(r"Module\s+[`\\']?([A-Za-z0-9_]+)'?\s+.*not\s+part\s+of\s+the\s+design", ln, re.IGNORECASE)
+                        if m_bb and m_bb.group(1) not in blackboxes:
+                            blackboxes.append(m_bb.group(1))
+            except Exception:
+                pass
+
+        # Netlist scan: seq/comb/macro counts + top-10 high-fanout nets
+        net_fanouts: Dict[str, int] = {}
+        matched_macros: List[str] = []
+        macro_set = set(getattr(self.project, "macros", []) or [])
+        if nl_path and os.path.isfile(nl_path):
+            hier = self.inspect_hierarchy_and_netlist(depth=2)
+            seq_cells = int(hier.get("sequential_cells", 0))
+            comb_cells = int(hier.get("combinational_cells", 0))
+            matched_macros = sorted({m["master"] for m in hier.get("macro_instances", [])})
+            macro_count = len(hier.get("macro_instances", []))
+            try:
+                with open(nl_path, "r", encoding="utf-8", errors="ignore") as nf:
+                    nl_txt = nf.read()
+                for pm in re.finditer(r"\.[A-Za-z0-9_]+\(\s*([A-Za-z0-9_\\\[\]]+)\s*\)", nl_txt):
+                    n_tok = pm.group(1).lstrip("\\")
+                    if n_tok and not n_tok.startswith("1'"):
+                        net_fanouts[n_tok] = net_fanouts.get(n_tok, 0) + 1
+            except Exception:
+                pass
+
+        high_fanout = [
+            {"net": n, "fanout": c}
+            for n, c in sorted(net_fanouts.items(), key=lambda kv: kv[1], reverse=True)[:10]
+        ]
+
+        # Estimate compact core/die dimensions at 65% utilization
+        est_core_area = round(total_area / 0.65, 2) if total_area > 0 else 0.0
+        rec_core_side = round(math.sqrt(est_core_area), 1) if est_core_area > 0 else 0.0
+        rec_die_side = round(rec_core_side + 40.0, 1) if rec_core_side > 0 else 0.0
+
+        return {
+            "top_modules_by_area": top_modules[:15],
+            "sequential_cells": seq_cells,
+            "combinational_cells": comb_cells,
+            "macro_count": macro_count,
+            "matched_macros": matched_macros or sorted(macro_set),
+            "inferred_latches": inferred_latches[:25],
+            "blackboxes": blackboxes,
+            "high_fanout_nets": high_fanout,
+            "stdcell_area_um2": round(total_area, 3),
+            "estimated_core_area_um2_at_65pct": est_core_area,
+            "recommended_compact_core_um": [rec_core_side, rec_core_side] if rec_core_side > 0 else None,
+            "recommended_compact_die_um": [0.0, 0.0, rec_die_side, rec_die_side] if rec_die_side > 0 else None,
+        }
+
 
 # Canonical and agentic aliases
 AgenticIntrospectionEngine = PhysicalDesignIntrospector

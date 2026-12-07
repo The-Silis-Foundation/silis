@@ -3,7 +3,7 @@ silis/core/sdk/exceptions.py
 Structured EDA Domain Exceptions for the Silis Platform.
 '''
 import sys
-from typing import Tuple, Union, Optional, List, Dict
+from typing import Any, Tuple, Union, Optional, List, Dict
 
 if __name__ == "sdk.exceptions":
     sys.modules.setdefault("silis.core.sdk.exceptions", sys.modules[__name__])
@@ -18,7 +18,23 @@ class DRCViolationError(SilisEDAError):
         if not message and violation_count:
             message = f"DRC check failed with {violation_count} violations ({report_path})"
         super().__init__(message or "DRC violation")
-class PlacementContainmentError(DRCViolationError): pass
+class PlacementContainmentError(DRCViolationError):
+    def __init__(
+        self,
+        instance_name: str = "",
+        inst_bbox: Any = None,
+        container_bbox: Any = None,
+        container_name: str = "core",
+    ):
+        self.instance_name = instance_name
+        self.inst_bbox = inst_bbox
+        self.container_bbox = container_bbox
+        self.container_name = container_name
+        msg = (
+            f"PlacementContainmentError: '{instance_name}' bbox={inst_bbox} "
+            f"exceeds {container_name} boundary {container_bbox}"
+        )
+        super().__init__(message=msg, violation_count=1)
 class LVSViolationError(SilisEDAError):
     def __init__(self, message: str = "", mismatch_count: int = 0, report_path: str = ""):
         self.mismatch_count = mismatch_count

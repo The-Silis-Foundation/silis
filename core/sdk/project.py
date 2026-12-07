@@ -991,33 +991,74 @@ class Project:
                 shutil.copy2(gds, dest_gds)
         self.save()
 
-    def add_rtl(self, *paths: str) -> None:
-        """Adds RTL source files to the project."""
-        for p in paths:
+    @staticmethod
+    def _prune_and_dedup_paths(paths: List[str]) -> List[str]:
+        out: List[str] = []
+        seen = set()
+        for p in (paths or []):
+            if not p:
+                continue
             ap = os.path.abspath(p)
-            if ap not in self.rtl_files:
-                self.rtl_files.append(ap)
+            if ap not in seen and os.path.isfile(ap):
+                seen.add(ap)
+                out.append(ap)
+        return out
+
+    def add_rtl(self, *paths: str) -> None:
+        """Adds RTL source files to the project, deduplicating and pruning missing entries."""
+        self.rtl_files = self._prune_and_dedup_paths(list(self.rtl_files) + list(paths))
         self.save()
 
     def add_tb(self, *paths: str) -> None:
-        """Adds testbench files to the project."""
-        for p in paths:
-            ap = os.path.abspath(p)
-            if ap not in self.tb_files:
-                self.tb_files.append(ap)
+        """Adds testbench files to the project, deduplicating and pruning missing entries."""
+        self.tb_files = self._prune_and_dedup_paths(list(self.tb_files) + list(paths))
         self.save()
 
     def add_sdc(self, *paths: str) -> None:
-        """Adds SDC constraint files to the project."""
-        for p in paths:
-            ap = os.path.abspath(p)
-            if ap not in self.sdc_files:
-                self.sdc_files.append(ap)
+        """Adds SDC constraint files to the project, deduplicating and pruning missing entries."""
+        self.sdc_files = self._prune_and_dedup_paths(list(self.sdc_files) + list(paths))
         self.save()
+
+    def get_generated_macros_info(self) -> List[Dict[str, Any]]:
+        """Returns metadata for all registered/generated hard macros and their Verilog stubs."""
+        root_real = os.path.realpath(self.root_dir)
+        macros_dir = os.path.join(self.root_dir, "macros")
+        m_lefs, m_libs = self.get_macro_lefs_and_libs()
+        out: List[Dict[str, Any]] = []
+        for entry in (self.macros or []):
+            m = entry.get("name") if isinstance(entry, dict) else str(entry)
+            if not m:
+                continue
+            stub_v = None
+            for cand in (
+                os.path.join(self.rtl_dir, f"{m}_stub.v"),
+                os.path.join(self.rtl_dir, f"{m}.v"),
+                os.path.join(macros_dir, f"{m}.v"),
+            ):
+                if os.path.isfile(cand):
+                    stub_v = os.path.relpath(cand, root_real)
+                    break
+            lef_p = next((os.path.relpath(l, root_real) for l in m_lefs if os.path.basename(l).startswith(m) and os.path.commonpath([root_real, os.path.realpath(l)]) == root_real), None)
+            lib_p = next((os.path.relpath(l, root_real) for l in m_libs if os.path.basename(l).startswith(m) and os.path.commonpath([root_real, os.path.realpath(l)]) == root_real), None)
+            gds_c = os.path.join(macros_dir, f"{m}.gds")
+            gds_p = os.path.relpath(gds_c, root_real) if os.path.isfile(gds_c) else None
+            out.append({
+                "macro_name": m,
+                "stub_verilog": stub_v,
+                "lef": lef_p,
+                "lib": lib_p,
+                "gds": gds_p,
+                "ports": [],
+                "note": "Verilog behavioral/blackbox stub is ALREADY generated and registered — instantiate directly; do NOT hand-write a duplicate module.",
+            })
+        return out
 
     def save(self, path: Optional[str] = None) -> str:
         """Saves project configuration to .silisproj file."""
         target_file = path or self.proj_file
+        self.rtl_files = self._prune_and_dedup_paths(self.rtl_files)
+        self.tb_files = self._prune_and_dedup_paths(self.tb_files)
+        self.sdc_files = self._prune_and_dedup_paths(self.sdc_files)
         self.config["project_name"] = self.name
         self.config["top_module"] = self.top_module
         self.config["pdk"] = self.pdk
