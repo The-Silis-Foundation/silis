@@ -425,7 +425,7 @@ class LocalOAuth2Provider:
         if not resource:
             return
         r = resource.strip().rstrip("/")
-        if r not in (self.expected_resource, self.issuer):
+        if r not in (self.expected_resource, self.issuer, f"{self.issuer}/mcp"):
             raise ValueError(f"Invalid resource '{resource}'; expected '{self.expected_resource}'.")
 
     def render_authorize_page(self, params: Dict[str, str], error_msg: str = "") -> str:
@@ -706,7 +706,7 @@ responsibility for all security and operational risk.
                 self._validate_resource_param(resource)
             except ValueError as exc:
                 return 400, {"error": "invalid_target", "error_description": str(exc)}
-            if resource.strip().rstrip("/") != rec.get("resource"):
+            if resource.strip().rstrip("/") not in (rec.get("resource"), self.expected_resource, self.issuer, f"{self.issuer}/mcp"):
                 return 400, {"error": "invalid_target", "error_description": "resource mismatch with authorization request."}
 
         if auth_method == "none" or rec.get("code_challenge"):
@@ -746,20 +746,27 @@ responsibility for all security and operational risk.
                 self._save_state_locked()
         return 200, {"revoked": True}
 
-    def verify_bearer_token(self, auth_header: str) -> bool:
-        if not auth_header or not auth_header.startswith("Bearer "):
-            return False
+    def verify_bearer_token_reason(self, auth_header: str) -> Tuple[bool, str]:
+        if not auth_header or len(auth_header) < 7 or auth_header[:7].lower() != "bearer ":
+            return False, "missing_bearer"
         tok = auth_header[7:].strip()
+        if not tok:
+            return False, "empty_bearer"
         h_tok = _sha256_hex(tok)
         now = time.time()
         with self._lock:
             rec = self._tokens.get(h_tok)
             if rec is None:
-                return False
+                return False, "unknown_token"
             if float(rec.get("expires_at", 0.0)) < now:
                 self._tokens.pop(h_tok, None)
                 self._save_state_locked()
-                return False
-            if rec.get("aud", rec.get("resource")) not in (self.expected_resource, self.issuer):
-                return False
-            return True
+                return False, "expired_token"
+            aud = str(rec.get("aud", rec.get("resource")) or "").rstrip("/")
+            if aud not in (self.expected_resource, self.issuer, f"{self.issuer}/mcp"):
+                return False, "resource_mismatch"
+            return True, "ok"
+
+    def verify_bearer_token(self, auth_header: str) -> bool:
+        ok, _ = self.verify_bearer_token_reason(auth_header)
+        return ok

@@ -1293,10 +1293,10 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
             finally:
                 srv.stop()
 
-    def test_13_head_discovery_and_cloudflare_tunnel(self) -> None:
-        from mcp.tunnel import CloudflareTunnel
+    def test_13_head_discovery_and_health_preflight(self) -> None:
+        from mcp.tunnel import TailscaleFunnel
 
-        with tempfile.TemporaryDirectory(prefix="silis_head_cf_") as td:
+        with tempfile.TemporaryDirectory(prefix="silis_head_") as td:
             ctx = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
             self._ctxs.append(ctx)
             oauth = LocalOAuth2Provider(
@@ -1323,19 +1323,116 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
             finally:
                 srv.stop()
 
-        # CloudflareTunnel URL extraction (mocked Popen)
-        fake_proc = mock.MagicMock()
-        fake_proc.stdout = io.StringIO(
-            "2026-12-07T00:00:00Z INF +--------------------------------------------------------------------------------------------+\n"
-            "2026-12-07T00:00:00Z INF |  https://silis-test-tunnel.trycloudflare.com                                               |\n"
-        )
-        fake_proc.poll.return_value = None
-        with mock.patch("mcp.tunnel.shutil.which", return_value="/usr/local/bin/cloudflared"), \
-             mock.patch("mcp.tunnel.subprocess.Popen", return_value=fake_proc):
-            cf = CloudflareTunnel(8765, timeout_s=5.0)
-            url = cf.start()
-            self.assertEqual(url, "https://silis-test-tunnel.trycloudflare.com")
-            cf.stop()
+        # Tailscale Health Fortinet/x509 pre-flight check
+        def _fake_bad_health(cmd, **_kw):
+            m = mock.MagicMock()
+            m.returncode = 0
+            m.stdout = json.dumps({
+                "BackendState": "Stopped",
+                "Health": ["controlplane: x509: certificate signed by Fortinet_CA"],
+            })
+            m.stderr = ""
+            return m
+
+        with mock.patch("mcp.tunnel.shutil.which", return_value="/usr/bin/tailscale"), \
+             mock.patch("mcp.tunnel.subprocess.run", side_effect=_fake_bad_health):
+            tun = TailscaleFunnel(8765, headless=True)
+            with self.assertRaises(RuntimeError) as cm:
+                tun.prepare()
+            self.assertIn("Fortinet", str(cm.exception))
+
+    def test_14_reroll_end_to_end_oauth_and_tools_list(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="silis_reroll_e2e_") as td:
+            ctx = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx)
+            state_p = os.path.join(td, "oauth_state.json")
+            oauth = LocalOAuth2Provider(issuer="http://127.0.0.1:0", state_path=state_p)
+            rr = oauth.reroll_mcp_endpoint()
+            mcp_path = rr["mcp_path"]
+            self.assertRegex(mcp_path, r"^/mcp-[0-9a-f]{4}$")
+
+            srv = SilisMCPServer(ctx, port=0, remote_mode=True, oauth_provider=oauth)
+            port = srv.start()
+            issuer = f"http://127.0.0.1:{port}"
+            oauth.issuer = issuer
+            oauth.expected_resource = f"{issuer}{mcp_path}"
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                redir = "https://chatgpt.com/connector/oauth/cb999"
+                c.request(
+                    "POST",
+                    "/oauth/register",
+                    body=json.dumps({"client_name": "ChatGPT", "redirect_uris": [redir], "token_endpoint_auth_method": "none"}),
+                    headers={"Content-Type": "application/json"},
+                )
+                cid = json.loads(c.getresponse().read().decode("utf-8"))["client_id"]
+
+                verifier = secrets.token_urlsafe(32)
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+                q = urllib.parse.urlencode({
+                    "client_id": cid, "redirect_uri": redir, "response_type": "code",
+                    "code_challenge": challenge, "code_challenge_method": "S256",
+                    "resource": f"{issuer}/mcp", "state": "st_rr",
+                })
+                c.request("GET", f"/oauth/authorize?{q}")
+                html_txt = c.getresponse().read().decode("utf-8")
+                csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_txt).group(1)
+
+                c.request(
+                    "POST",
+                    "/oauth/authorize",
+                    body=urllib.parse.urlencode({
+                        "client_id": cid, "redirect_uri": redir, "response_type": "code",
+                        "code_challenge": challenge, "code_challenge_method": "S256",
+                        "resource": f"{issuer}/mcp", "state": "st_rr",
+                        "pin": oauth.pin_digits, "csrf_token": csrf, "accept_risk": "on",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_auth = c.getresponse()
+                self.assertEqual(r_auth.status, 302)
+                code = urllib.parse.parse_qs(urllib.parse.urlparse(r_auth.getheader("Location")).query)["code"][0]
+                r_auth.read()
+
+                c.request(
+                    "POST",
+                    "/oauth/token",
+                    body=urllib.parse.urlencode({
+                        "grant_type": "authorization_code", "code": code,
+                        "client_id": cid, "redirect_uri": redir,
+                        "code_verifier": verifier, "resource": f"{issuer}/mcp",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_tok = c.getresponse()
+                self.assertEqual(r_tok.status, 200)
+                tok = json.loads(r_tok.read().decode("utf-8"))["access_token"]
+
+                # initialize + tools/list on re-rolled /mcp-<4hex> path -> HTTP 200 + 10 tools
+                c.request(
+                    "POST",
+                    mcp_path,
+                    body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"},
+                )
+                r_init = c.getresponse()
+                self.assertEqual(r_init.status, 200)
+                sid = r_init.getheader("Mcp-Session-Id")
+                r_init.read()
+
+                c.request(
+                    "POST",
+                    mcp_path,
+                    body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}", "Mcp-Session-Id": sid},
+                )
+                r_tools = c.getresponse()
+                self.assertEqual(r_tools.status, 200)
+                tools_list = json.loads(r_tools.read().decode("utf-8"))["result"]["tools"]
+                self.assertGreaterEqual(len(tools_list), 10)
+                c.close()
+            finally:
+                srv.stop()
 
 
 if __name__ == "__main__":

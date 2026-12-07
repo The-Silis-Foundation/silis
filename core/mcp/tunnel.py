@@ -253,6 +253,12 @@ class TailscaleFunnel:
         user = _current_username()
 
         status = _query_tailscale_status(ts_bin)
+        for h_msg in (status.get("Health") or []):
+            h_low = str(h_msg).lower()
+            if any(k in h_low for k in ("x509", "fortinet", "certificate", "controlplane")):
+                raise RuntimeError(
+                    f"Tailscale health check blocked (possible corporate TLS/Fortinet inspection): {h_msg}"
+                )
         backend_state = str(status.get("BackendState") or "")
         is_root = hasattr(os, "geteuid") and os.geteuid() == 0
 
@@ -408,9 +414,6 @@ class TailscaleFunnel:
                 pass
 
 
-_CLOUDFLARE_URL_RX = re.compile(r"(https://[a-zA-Z0-9-]+\.trycloudflare\.com)")
-
-
 def _resolve_public_dns_ip(host: str, timeout_s: float = 2.0) -> Optional[str]:
     """Resolves an A record via public DNS (8.8.8.8 / 1.1.1.1) to bypass local MagicDNS."""
     import socket as _sock
@@ -480,99 +483,3 @@ def _probe_public_dns_edge(pub_url: str, timeout_s: float = 3.0) -> bool:
             return resp.status == 200
     except Exception:
         return False
-
-
-class CloudflareTunnel:
-    """Manages `cloudflared tunnel --url http://127.0.0.1:<port> --no-autoupdate`."""
-
-    def __init__(self, local_port: int, timeout_s: float = 30.0):
-        self.local_port = int(local_port)
-        self.timeout_s = float(timeout_s)
-        self.cf_bin: Optional[str] = None
-        self.public_url: Optional[str] = None
-        self.proc: Optional[subprocess.Popen] = None
-        self._lock = threading.Lock()
-        self._stop_ev = threading.Event()
-        self._stopped = False
-
-    def prepare(self) -> str:
-        cf_bin = shutil.which("cloudflared")
-        if not cf_bin:
-            cand = os.path.expanduser("~/.local/bin/cloudflared")
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                cf_bin = cand
-        if not cf_bin:
-            raise RuntimeError("cloudflared CLI ('cloudflared') is not installed.")
-        self.cf_bin = cf_bin
-        return ""
-
-    def start(self) -> str:
-        if not self.cf_bin:
-            self.prepare()
-        assert self.cf_bin is not None
-        self._stopped = False
-        self._stop_ev.clear()
-        self.public_url = None
-        cmd = [self.cf_bin, "tunnel", "--url", f"http://127.0.0.1:{self.local_port}", "--no-autoupdate"]
-        self.proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-        )
-        atexit.register(self.stop)
-        err_lines: list = []
-
-        def _reader():
-            assert self.proc is not None and self.proc.stdout is not None
-            for line in self.proc.stdout:
-                if self._stop_ev.is_set():
-                    break
-                sline = line.rstrip()
-                if sline:
-                    err_lines.append(sline)
-                    if len(err_lines) > 40:
-                        del err_lines[0]
-                    m = _CLOUDFLARE_URL_RX.search(sline)
-                    if m and not self.public_url:
-                        self.public_url = m.group(1).rstrip("/")
-
-        th = threading.Thread(target=_reader, name="silis_cloudflared_reader", daemon=True)
-        th.start()
-
-        deadline = time.time() + self.timeout_s
-        with SilisAsciiLoader("Waiting for Cloudflare Quick Tunnel...", stream=sys.stderr) as loader:
-            while time.time() < deadline:
-                if self.public_url:
-                    loader.stop(final_msg=f"Cloudflare Quick Tunnel ready at {self.public_url}", ok=True)
-                    return self.public_url
-                if self.proc.poll() is not None:
-                    loader.stop(final_msg="Cloudflare Quick Tunnel exited unexpectedly.", ok=False)
-                    tail = "\n".join(err_lines[-10:])
-                    self.stop()
-                    raise RuntimeError(f"cloudflared exited with code {self.proc.returncode}.\n{tail}")
-                time.sleep(0.25)
-
-        self.stop()
-        tail = "\n".join(err_lines[-10:])
-        raise RuntimeError(f"Timed out waiting for Cloudflare Quick Tunnel after {self.timeout_s}s.\n{tail}")
-
-    def stop(self) -> None:
-        with self._lock:
-            if self._stopped:
-                return
-            self._stopped = True
-            self._stop_ev.set()
-            proc = self.proc
-            self.proc = None
-        if proc is not None:
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass

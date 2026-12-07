@@ -328,9 +328,17 @@ class SilisMCPServer:
                 if require_auth and (mcp_srv.token or mcp_srv.oauth_provider):
                     auth = self.headers.get("Authorization", "")
                     ok_static = bool(mcp_srv.token and hmac.compare_digest(auth.encode("utf-8"), f"Bearer {mcp_srv.token}".encode("utf-8")))
-                    ok_oauth = bool(mcp_srv.oauth_provider and mcp_srv.oauth_provider.verify_bearer_token(auth))
+                    if mcp_srv.oauth_provider:
+                        if hasattr(mcp_srv.oauth_provider, "verify_bearer_token_reason"):
+                            ok_oauth, auth_reason = mcp_srv.oauth_provider.verify_bearer_token_reason(auth)
+                        else:
+                            ok_oauth = bool(mcp_srv.oauth_provider.verify_bearer_token(auth))
+                            auth_reason = "invalid_token" if not ok_oauth else "ok"
+                    else:
+                        ok_oauth = False
+                        auth_reason = "missing_oauth_provider"
                     if not (ok_static or ok_oauth):
-                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 401 (unauthorized)", file=sys.stderr, flush=True)
+                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 401 (unauthorized: {auth_reason})", file=sys.stderr, flush=True)
                         hdrs: Dict[str, str] = {}
                         if mcp_srv.oauth_provider:
                             hdrs["WWW-Authenticate"] = f'Bearer resource_metadata="{mcp_srv.oauth_provider.issuer}/.well-known/oauth-protected-resource{mcp_srv.mcp_path}"'
