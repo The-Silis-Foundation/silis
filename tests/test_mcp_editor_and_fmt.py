@@ -108,8 +108,8 @@ class TestMCPEditorAndFmt(unittest.TestCase):
     def test_03_diff_meta_monaco_apply_and_nonblocking_route(self) -> None:
         meta = _compute_diff_meta("a\nb\nc\n", "a\nb2\nc\nd\n", "define_rtl")
         self.assertEqual(meta["modified_lines"], [2])
-        self.assertEqual(meta["added_lines"], [4])
-        self.assertEqual(meta["summary"], "MCP · define_rtl · +2 / -1")
+        self.assertEqual(meta["added_lines"], [2, 4])
+        self.assertEqual(meta["summary"], "+2 / -1 lines")
 
         # Verify VSCodeEditorTabs.apply_mcp_file_edit opens new tab and reloads already-open tab in-place
         from PyQt6.QtWidgets import QApplication

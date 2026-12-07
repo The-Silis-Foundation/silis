@@ -8,6 +8,10 @@
 #include <QFontDatabase>
 #include <QInputMethodEvent>
 #include <QApplication>
+#include <QMouseEvent>
+#include <QContextMenuEvent>
+#include <QMenu>
+#include <QClipboard>
 
 #include <pty.h>       // forkpty
 #include <unistd.h>    // write, close
@@ -15,6 +19,7 @@
 #include <sys/wait.h>  // waitpid, WNOHANG
 #include <signal.h>    // kill, SIGHUP, SIGKILL
 #include <fcntl.h>
+#include <algorithm>
 
 #include "../schematicviewer/json.hpp"
 using json = nlohmann::json;
@@ -241,6 +246,15 @@ void TerminalWidget::paintEvent(QPaintEvent*) {
             QRect bg_rect(c * cell_w_, r * cell_h_, span * cell_w_, cell_h_);
             p.fillRect(bg_rect, bg);
 
+            if (hasSelection()) {
+                int abs_r = (int)scrollback_.size() + screen_row;
+                for (int i = 0; i < span; i++) {
+                    if (isCellSelected(abs_r, c + i)) {
+                        p.fillRect(QRect((c + i) * cell_w_, r * cell_h_, cell_w_, cell_h_), QColor(74, 156, 255, 100));
+                    }
+                }
+            }
+
             // Draw each character
             for (int i = 0; i < span; i++) {
                 const TermCell& tc = (c+i < (int)rowPtr->size()) ? (*rowPtr)[c+i] : empty_row[0];
@@ -322,6 +336,23 @@ void TerminalWidget::keyPressEvent(QKeyEvent* e) {
 
     int key = e->key();
 
+    if (ctrl && !shift && !alt && key == Qt::Key_C && hasSelection()) {
+        QApplication::clipboard()->setText(getSelectedText());
+        clearSelection();
+        return;
+    }
+    if (ctrl && shift && !alt && key == Qt::Key_C) {
+        if (hasSelection()) {
+            QApplication::clipboard()->setText(getSelectedText());
+            clearSelection();
+        }
+        return;
+    }
+    if ((ctrl && shift && !alt && key == Qt::Key_V) || (shift && !ctrl && !alt && key == Qt::Key_Insert)) {
+        pasteFromClipboard(QClipboard::Clipboard);
+        return;
+    }
+
     if (ctrl && !shift && !alt) {
         // Ctrl + letter → send control code
         if (key >= Qt::Key_At && key <= Qt::Key_Underscore) {
@@ -377,6 +408,177 @@ void TerminalWidget::wheelEvent(QWheelEvent* e) {
     else           scroll_offset_ = std::max(scroll_offset_-3, 0);
     full_dirty_ = true;
     update();
+}
+
+// ── Mouse Selection & Clipboard ──────────────────────────────────────────────
+std::pair<int, int> TerminalWidget::pixelToAbsCell(const QPoint& pos) const {
+    int vis_rows = std::max(1, height() / std::max(1, cell_h_));
+    int vis_cols = std::max(1, width() / std::max(1, cell_w_));
+    int r = std::clamp((int)(pos.y() / std::max(1, cell_h_)), 0, vis_rows - 1);
+    int c = std::clamp((int)(pos.x() / std::max(1, cell_w_)), 0, vis_cols - 1);
+    int screen_row = r - scroll_offset_;
+    int abs_r = std::max(0, (int)scrollback_.size() + screen_row);
+    return {abs_r, c};
+}
+
+bool TerminalWidget::hasSelection() const {
+    return sel_active_ && (sel_anchor_abs_ != sel_end_abs_ || sel_anchor_col_ != sel_end_col_);
+}
+
+bool TerminalWidget::isCellSelected(int abs_row, int col) const {
+    if (!hasSelection()) return false;
+    int r1 = sel_anchor_abs_, c1 = sel_anchor_col_;
+    int r2 = sel_end_abs_, c2 = sel_end_col_;
+    if (r1 > r2 || (r1 == r2 && c1 > c2)) { std::swap(r1, r2); std::swap(c1, c2); }
+    if (abs_row < r1 || abs_row > r2) return false;
+    if (r1 == r2) return col >= c1 && col <= c2;
+    if (abs_row == r1) return col >= c1;
+    if (abs_row == r2) return col <= c2;
+    return true;
+}
+
+const std::vector<TermCell>* TerminalWidget::rowAtAbsIndex(int abs_row) const {
+    if (abs_row < 0) return nullptr;
+    int sb = (int)scrollback_.size();
+    if (abs_row < sb) return &scrollback_[abs_row];
+    int sr = abs_row - sb;
+    const auto& scr = use_alt_ ? alt_screen_ : screen_;
+    if (sr >= 0 && sr < (int)scr.size()) return &scr[sr];
+    return nullptr;
+}
+
+QString TerminalWidget::getSelectedText() const {
+    if (!hasSelection()) return QString();
+    int r1 = sel_anchor_abs_, c1 = sel_anchor_col_;
+    int r2 = sel_end_abs_, c2 = sel_end_col_;
+    if (r1 > r2 || (r1 == r2 && c1 > c2)) { std::swap(r1, r2); std::swap(c1, c2); }
+    QStringList lines;
+    for (int r = r1; r <= r2; r++) {
+        const Row* rp = rowAtAbsIndex(r);
+        if (!rp) { lines.append(QString()); continue; }
+        int sc = (r == r1) ? c1 : 0;
+        int ec = (r == r2) ? std::min(c2, (int)rp->size() - 1) : (int)rp->size() - 1;
+        QString line;
+        for (int c = sc; c <= ec; c++) {
+            uint32_t ch = (*rp)[c].ch;
+            line.append(ch ? QChar(ch) : QChar(' '));
+        }
+        while (line.endsWith(' ')) line.chop(1);
+        lines.append(line);
+    }
+    return lines.join('\n');
+}
+
+QString TerminalWidget::getAllText() const {
+    QStringList lines;
+    int total = (int)scrollback_.size() + (int)(use_alt_ ? alt_screen_.size() : screen_.size());
+    for (int r = 0; r < total; r++) {
+        const Row* rp = rowAtAbsIndex(r);
+        if (!rp) continue;
+        QString line;
+        for (const auto& cell : *rp) {
+            line.append(cell.ch ? QChar(cell.ch) : QChar(' '));
+        }
+        while (line.endsWith(' ')) line.chop(1);
+        lines.append(line);
+    }
+    while (!lines.isEmpty() && lines.last().isEmpty()) lines.removeLast();
+    return lines.join('\n');
+}
+
+void TerminalWidget::clearSelection() {
+    if (sel_active_ || sel_dragging_) {
+        sel_active_ = false;
+        sel_dragging_ = false;
+        update();
+    }
+}
+
+void TerminalWidget::pasteFromClipboard(QClipboard::Mode mode) {
+    QClipboard* cb = QApplication::clipboard();
+    if (!cb) return;
+    QString txt = cb->text(mode);
+    if (txt.isEmpty() && mode == QClipboard::Selection) {
+        txt = cb->text(QClipboard::Clipboard);
+    }
+    if (txt.isEmpty()) return;
+    txt.replace("\r\n", "\n");
+    QByteArray raw = txt.toUtf8();
+    if (bracketed_paste_) {
+        writePty("\x1b[200~" + raw + "\x1b[201~");
+    } else {
+        raw.replace('\n', '\r');
+        writePty(raw);
+    }
+}
+
+void TerminalWidget::mousePressEvent(QMouseEvent* e) {
+    setFocus();
+    if (e->button() == Qt::LeftButton) {
+        auto [ar, ac] = pixelToAbsCell(e->pos());
+        sel_anchor_abs_ = sel_end_abs_ = ar;
+        sel_anchor_col_ = sel_end_col_ = ac;
+        sel_active_ = false;
+        sel_dragging_ = true;
+        update();
+    } else if (e->button() == Qt::MiddleButton) {
+        pasteFromClipboard(QClipboard::Selection);
+    }
+}
+
+void TerminalWidget::mouseMoveEvent(QMouseEvent* e) {
+    if (!sel_dragging_) return;
+    auto [ar, ac] = pixelToAbsCell(e->pos());
+    sel_end_abs_ = ar;
+    sel_end_col_ = ac;
+    sel_active_ = (sel_anchor_abs_ != sel_end_abs_ || sel_anchor_col_ != sel_end_col_);
+    update();
+}
+
+void TerminalWidget::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() == Qt::LeftButton) {
+        sel_dragging_ = false;
+    }
+}
+
+void TerminalWidget::mouseDoubleClickEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton) return;
+    auto [ar, ac] = pixelToAbsCell(e->pos());
+    const Row* rp = rowAtAbsIndex(ar);
+    if (!rp || ac >= (int)rp->size()) return;
+    int l = ac, r = ac;
+    auto isWord = [](uint32_t ch) { return ch != 0 && ch != ' '; };
+    while (l > 0 && isWord((*rp)[l - 1].ch)) l--;
+    while (r + 1 < (int)rp->size() && isWord((*rp)[r + 1].ch)) r++;
+    sel_anchor_abs_ = sel_end_abs_ = ar;
+    sel_anchor_col_ = l;
+    sel_end_col_ = r;
+    sel_active_ = true;
+    sel_dragging_ = false;
+    update();
+}
+
+void TerminalWidget::contextMenuEvent(QContextMenuEvent* e) {
+    QMenu menu(this);
+    QAction* actCopy = menu.addAction("Copy");
+    actCopy->setEnabled(hasSelection());
+    QAction* actPaste = menu.addAction("Paste");
+    QAction* actCopyAll = menu.addAction("Copy All");
+    menu.addSeparator();
+    QAction* actClear = menu.addAction("Clear");
+    QAction* chosen = menu.exec(e->globalPos());
+    if (!chosen) return;
+    if (chosen == actCopy) {
+        QApplication::clipboard()->setText(getSelectedText());
+        clearSelection();
+    } else if (chosen == actPaste) {
+        pasteFromClipboard(QClipboard::Clipboard);
+    } else if (chosen == actCopyAll) {
+        QApplication::clipboard()->setText(getAllText());
+    } else if (chosen == actClear) {
+        clearSelection();
+        writePty("\x0c");
+    }
 }
 
 void TerminalWidget::focusInEvent(QFocusEvent*)  { update(); }

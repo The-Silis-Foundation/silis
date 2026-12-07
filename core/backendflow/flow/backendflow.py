@@ -20,6 +20,10 @@ from editor.editor import ScintillaEditor
 from backendflow.floorplanner.floorplanner import InteractiveFloorplannerWidget
 from synthesisscripts.synthesisthread import ReportEngine
 from backendflow.signoff_flow import SignoffDiagnosticDialog, SignoffRunnerWorker
+try:
+    from backendflow.flow.tcl_completer import complete as tcl_complete, split_multiline_tcl, TclHistoryManager
+except ImportError:
+    from silis.core.backendflow.flow.tcl_completer import complete as tcl_complete, split_multiline_tcl, TclHistoryManager
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -208,8 +212,25 @@ class BackendWidget(QWidget):
         
         self.term_log = QTextEdit(); self.term_log.setReadOnly(True)
         self.term_log.setStyleSheet("font-family: Consolas; border: none;")
-        self.term_in = QLineEdit(); self.term_in.setPlaceholderText("Enter TCL command...")
+        self.term_log.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        self.term_log.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.term_log.customContextMenuRequested.connect(self._on_term_log_context_menu)
+        self.term_log.installEventFilter(self)
+
+        self.term_in = QLineEdit(); self.term_in.setPlaceholderText("Enter TCL command... (Tab: autocomplete, Up/Down: history)")
         self.term_in.setStyleSheet("font-family: Consolas; padding: 5px; border-top: 1px solid gray;")
+        self._tcl_history = TclHistoryManager()
+        self._tcl_completer_state = None
+        self._tcl_popup = QListWidget(self)
+        self._tcl_popup.setWindowFlags(Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+        self._tcl_popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._tcl_popup.setStyleSheet(
+            "QListWidget { background: #1e1e2e; color: #cdd6f4; border: 1px solid #45475a; font-family: Consolas; font-size: 11px; }"
+            "QListWidget::item:selected { background: #313244; color: #89b4fa; }"
+        )
+        self._tcl_popup.hide()
+        self._tcl_popup.itemClicked.connect(self._accept_tcl_popup_item)
+        self.term_in.installEventFilter(self)
 
         # --- 2. LAYOUT ---
         self.layout = QVBoxLayout(self); self.layout.setContentsMargins(0,0,0,0)
@@ -2219,7 +2240,145 @@ foreach net [$blk getNets] {
             self.force_refresh_view()
             self.stop_spinner()
 
-    def send_command(self): cmd = self.term_in.text(); self.term_in.clear(); self.send_command_internal(cmd)
+    def _on_term_log_context_menu(self, pos):
+        menu = QMenu(self.term_log)
+        act_copy = menu.addAction("Copy")
+        act_copy.setEnabled(self.term_log.textCursor().hasSelection())
+        act_copy_all = menu.addAction("Copy All")
+        menu.addSeparator()
+        act_clear = menu.addAction("Clear Log")
+        chosen = menu.exec(self.term_log.mapToGlobal(pos))
+        if chosen == act_copy:
+            self.term_log.copy()
+        elif chosen == act_copy_all:
+            QApplication.clipboard().setText(self.term_log.toPlainText())
+        elif chosen == act_clear:
+            self.term_log.clear()
+
+    def _collect_design_objects(self):
+        objs = {"macros": [], "domains": [], "clocks": [], "ports": [], "cells": [], "nets": []}
+        try:
+            proj = getattr(self.ide, "project", None) if self.ide else None
+            if proj is not None:
+                fp = proj.get_floorplan() if hasattr(proj, "get_floorplan") else None
+                if fp is not None and hasattr(fp, "get_macros"):
+                    objs["macros"] = [getattr(m, "name", "") for m in fp.get_macros() if getattr(m, "name", "")]
+                objs["macros"].extend([str(m.get("name") if isinstance(m, dict) else m) for m in (getattr(proj, "macros", None) or [])])
+        except Exception:
+            pass
+        return objs
+
+    def _accept_tcl_popup_item(self, item):
+        if item is None:
+            return
+        cand = item.data(Qt.ItemDataRole.UserRole) or ""
+        st = self._tcl_completer_state or {}
+        rs = int(st.get("replace_start", len(self.term_in.text())))
+        re_pos = int(st.get("replace_end", len(self.term_in.text())))
+        txt = self.term_in.text()
+        new_txt = txt[:rs] + cand + txt[re_pos:]
+        self.term_in.setText(new_txt)
+        self.term_in.setCursorPosition(rs + len(cand))
+        self._tcl_popup.hide()
+        self.term_in.setFocus()
+
+    def _trigger_tcl_autocomplete(self):
+        if self._tcl_popup.isVisible() and self._tcl_popup.count() > 0:
+            nxt = (self._tcl_popup.currentRow() + 1) % self._tcl_popup.count()
+            self._tcl_popup.setCurrentRow(nxt)
+            return
+        txt = self.term_in.text()
+        cpos = self.term_in.cursorPosition()
+        proj_root = getattr(self.ide, "cwd", None) if self.ide else None
+        res = tcl_complete(txt, cpos, project_root=proj_root, design_objects=self._collect_design_objects())
+        cands = res.get("candidates") or []
+        if not cands:
+            self._tcl_popup.hide()
+            return
+        rs, re_pos = res["replace_start"], res["replace_end"]
+        cp = res.get("common_prefix") or ""
+        if len(cands) == 1:
+            full_c = cands[0]["text"]
+            self.term_in.setText(txt[:rs] + full_c + txt[re_pos:])
+            self.term_in.setCursorPosition(rs + len(full_c))
+            self._tcl_popup.hide()
+            return
+        if len(cp) > (re_pos - rs):
+            txt = txt[:rs] + cp + txt[re_pos:]
+            self.term_in.setText(txt)
+            self.term_in.setCursorPosition(rs + len(cp))
+            res["replace_end"] = rs + len(cp)
+        self._tcl_completer_state = res
+        self._tcl_popup.clear()
+        for c in cands[:40]:
+            label = f"{c['text']:<26}  {c.get('hint', '')}".rstrip()
+            it = QListWidgetItem(label)
+            it.setData(Qt.ItemDataRole.UserRole, c["text"])
+            self._tcl_popup.addItem(it)
+        self._tcl_popup.setCurrentRow(0)
+        pop_h = min(220, max(32, self._tcl_popup.count() * 20 + 8))
+        pop_w = max(360, self.term_in.width())
+        gpos = self.term_in.mapToGlobal(QPoint(0, -pop_h))
+        self._tcl_popup.setGeometry(gpos.x(), gpos.y(), pop_w, pop_h)
+        self._tcl_popup.show()
+
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, "term_log", None) and ev.type() == QEvent.Type.KeyPress:
+            if (ev.modifiers() & Qt.KeyboardModifier.ControlModifier) and (ev.modifiers() & Qt.KeyboardModifier.ShiftModifier) and ev.key() == Qt.Key.Key_C:
+                self.term_log.copy()
+                return True
+        if obj is getattr(self, "term_in", None) and ev.type() == QEvent.Type.KeyPress:
+            key = ev.key()
+            mods = ev.modifiers()
+            if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_V:
+                clip = QApplication.clipboard().text() or ""
+                if "\n" in clip or "\r" in clip:
+                    for cmd_ln in split_multiline_tcl(clip):
+                        self._tcl_history.add(cmd_ln)
+                        self.send_command_internal(cmd_ln)
+                    return True
+            if key == Qt.Key.Key_Tab:
+                self._trigger_tcl_autocomplete()
+                return True
+            if key == Qt.Key.Key_Escape and self._tcl_popup.isVisible():
+                self._tcl_popup.hide()
+                return True
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self._tcl_popup.isVisible():
+                self._accept_tcl_popup_item(self._tcl_popup.currentItem())
+                return True
+            if key == Qt.Key.Key_Down:
+                if self._tcl_popup.isVisible() and self._tcl_popup.count() > 0:
+                    self._tcl_popup.setCurrentRow((self._tcl_popup.currentRow() + 1) % self._tcl_popup.count())
+                else:
+                    nxt = self._tcl_history.next()
+                    if nxt is not None:
+                        self.term_in.setText(nxt)
+                return True
+            if key == Qt.Key.Key_Up:
+                if self._tcl_popup.isVisible() and self._tcl_popup.count() > 0:
+                    self._tcl_popup.setCurrentRow((self._tcl_popup.currentRow() - 1) % self._tcl_popup.count())
+                else:
+                    prv = self._tcl_history.prev(self.term_in.text())
+                    if prv is not None:
+                        self.term_in.setText(prv)
+                return True
+            if key == Qt.Key.Key_Right and not self._tcl_popup.isVisible():
+                if self.term_in.cursorPosition() == len(self.term_in.text()):
+                    ghost = self._tcl_history.ghost_suggestion(self.term_in.text())
+                    if ghost:
+                        self.term_in.setText(ghost)
+                        return True
+        return super().eventFilter(obj, ev)
+
+    def send_command(self):
+        cmd = self.term_in.text()
+        self.term_in.clear()
+        if hasattr(self, "_tcl_popup"):
+            self._tcl_popup.hide()
+        if hasattr(self, "_tcl_history"):
+            self._tcl_history.add(cmd)
+            self._tcl_history.reset_cursor()
+        self.send_command_internal(cmd)
         
     def send_command_internal(self, cmd):
         self.term_log.append(f"> {cmd}")

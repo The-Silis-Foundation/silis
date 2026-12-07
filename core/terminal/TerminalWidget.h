@@ -3,8 +3,10 @@
 #include <QColor>
 #include <QFont>
 #include <QString>
+#include <QClipboard>
 #include <deque>
 #include <vector>
+#include <utility>
 #include <cstdint>
 
 class QSocketNotifier;
@@ -62,6 +64,11 @@ protected:
     void inputMethodEvent(QInputMethodEvent*) override;
     QVariant inputMethodQuery(Qt::InputMethodQuery) const override;
     void closeEvent(QCloseEvent*) override;
+    void mousePressEvent(QMouseEvent*) override;
+    void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
+    void contextMenuEvent(QContextMenuEvent*) override;
 
 private slots:
     void onPtyData();
@@ -144,4 +151,18 @@ private:
 
     // ── Dirty tracking (avoid full repaints) ─────────────────────────────
     bool full_dirty_ = true;
+
+    // ── Mouse selection & clipboard ───────────────────────────────────────
+    bool sel_active_ = false;
+    bool sel_dragging_ = false;
+    int  sel_anchor_abs_ = 0, sel_anchor_col_ = 0;
+    int  sel_end_abs_ = 0, sel_end_col_ = 0;
+    std::pair<int, int> pixelToAbsCell(const QPoint& pos) const;
+    bool isCellSelected(int abs_row, int col) const;
+    bool hasSelection() const;
+    const std::vector<TermCell>* rowAtAbsIndex(int abs_row) const;
+    QString getSelectedText() const;
+    QString getAllText() const;
+    void clearSelection();
+    void pasteFromClipboard(QClipboard::Mode mode = QClipboard::Clipboard);
 };
