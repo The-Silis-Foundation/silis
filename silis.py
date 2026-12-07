@@ -4187,7 +4187,7 @@ if __name__ == "__main__":
             window.log_system(f"Remote MCP URL : {pub_url}{oauth_prov.mcp_path} | Pairing Code : {oauth_prov.pin_display}", "SYS")
             if mcp_tunnel and sys.stdin and sys.stdin.isatty():
                 import threading as _th
-                def _mcp_reroll_prompt_loop(_srv=mcp_server, _pub=pub_url, _win=window):
+                def _mcp_reroll_prompt_loop(_srv=mcp_server, _pub=pub_url, _win=window, _ctx=mcp_ctx):
                     while True:
                         try:
                             ans = input("Can't connect? Re-roll MCP server address & reset pairing? [y/N]: ").strip().lower()
@@ -4201,7 +4201,9 @@ if __name__ == "__main__":
                             print(f"Remote MCP URL : {new_url}", flush=True)
                             print(f"Pairing Code   : {rr['pin_display']} (expires in 10 min, single-use, 5-attempt lockout)", flush=True)
                             try:
-                                _win.log_system(f"Re-rolled Remote MCP URL : {new_url} | Pairing Code : {rr['pin_display']}", "SYS")
+                                _msg = f"Re-rolled Remote MCP URL : {new_url} | Pairing Code : {rr['pin_display']}"
+                                if hasattr(_ctx, "_dispatcher"):
+                                    _ctx._dispatcher.post(lambda _m=_msg: _win.log_system(_m, "SYS"))
                             except Exception:
                                 pass
                 _th.Thread(target=_mcp_reroll_prompt_loop, name="silis_mcp_reroll_prompt", daemon=True).start()
