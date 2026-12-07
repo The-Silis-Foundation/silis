@@ -106,6 +106,9 @@ def validate_ai_redirect_uri(uri: str, extra_hosts: Optional[Iterable[str]] = No
     else:
         if scheme != "https":
             raise PermissionError(f"Non-loopback redirect_uri '{uri}' must use https://.")
+        if host == "chatgpt.com" and parsed.path.startswith("/connector/oauth/"):
+            if len(parsed.path) <= len("/connector/oauth/") or parsed.query or parsed.fragment:
+                raise ValueError(f"Invalid ChatGPT callback-ID redirect_uri '{uri}'.")
     return raw
 
 

@@ -153,11 +153,13 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
 
         # --tunnel --no-auth -> exit 2
         silis_py = os.path.join(_SILIS_DIR, "silis.py")
+        sub_env = {k: v for k, v in os.environ.items() if k != "SILIS_HOME"}
         proc = subprocess.run(
             ["/usr/bin/python3", silis_py, "-mcp", "--tunnel", "--no-auth"],
             capture_output=True,
             text=True,
-            timeout=15,
+            env=sub_env,
+            timeout=25,
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("forbidden", proc.stderr.lower())
@@ -1215,6 +1217,79 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
                 mcp_head, mcp_resp_body = mcp_raw.decode("utf-8").split("\r\n\r\n", 1)
                 self.assertIn("200 OK", mcp_head)
                 self.assertIn("tools", mcp_resp_body)
+            finally:
+                srv.stop()
+
+    def test_12_discovery_callback_id_and_reroll(self) -> None:
+        # 1. ChatGPT callback-ID redirect URI validation
+        self.assertEqual(
+            validate_ai_redirect_uri("https://chatgpt.com/connector/oauth/abc123"),
+            "https://chatgpt.com/connector/oauth/abc123",
+        )
+        with self.assertRaises(ValueError):
+            validate_ai_redirect_uri("https://chatgpt.com/connector/oauth/")
+        with self.assertRaises(ValueError):
+            validate_ai_redirect_uri("https://chatgpt.com/connector/oauth/abc123?foo=1")
+
+        # 2. RFC 9728 & OpenID discovery + reroll_mcp_endpoint()
+        with tempfile.TemporaryDirectory(prefix="silis_reroll_") as td:
+            ctx = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx)
+            oauth = LocalOAuth2Provider(
+                issuer="http://127.0.0.1:0",
+                state_path=os.path.join(td, "oauth_state.json"),
+            )
+            srv = SilisMCPServer(ctx, port=0, remote_mode=True, oauth_provider=oauth)
+            port = srv.start()
+            issuer = f"http://127.0.0.1:{port}"
+            oauth.issuer = issuer
+            oauth.expected_resource = f"{issuer}{oauth.mcp_path}"
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                for disc_p in (
+                    "/.well-known/oauth-protected-resource",
+                    "/.well-known/oauth-protected-resource/mcp",
+                    "/.well-known/oauth-authorization-server",
+                    "/.well-known/oauth-authorization-server/mcp",
+                    "/.well-known/openid-configuration",
+                    "/.well-known/openid-configuration/mcp",
+                ):
+                    c.request("GET", disc_p)
+                    r = c.getresponse()
+                    self.assertEqual(r.status, 200, disc_p)
+                    r.read()
+
+                # Reroll /mcp -> /mcp-<4hex>
+                old_pin = oauth.pin_digits
+                rr = srv.reroll_mcp_endpoint()
+                new_path = rr["mcp_path"]
+                self.assertRegex(new_path, r"^/mcp-[0-9a-f]{4}$")
+                self.assertEqual(oauth.expected_resource, f"{issuer}{new_path}")
+                self.assertNotEqual(oauth.pin_digits, old_pin)
+
+                # Unauthenticated POST to new path returns 401 with WWW-Authenticate pointing to new resource_metadata
+                c.request("POST", new_path, body=b"{}", headers={"Content-Type": "application/json"})
+                r401 = c.getresponse()
+                self.assertEqual(r401.status, 401)
+                www_auth = r401.getheader("WWW-Authenticate") or ""
+                self.assertIn(f"/.well-known/oauth-protected-resource{new_path}", www_auth)
+                r401.read()
+
+                # Old /mcp path returns 404 after reroll
+                tok_val = "tok_test_123"
+                oauth._tokens[hashlib.sha256(tok_val.encode("utf-8")).hexdigest()] = {
+                    "client_id": "test",
+                    "issuer": issuer,
+                    "resource": oauth.expected_resource,
+                    "expires_at": 9999999999.0,
+                }
+                c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c2.request("POST", "/mcp", body=b"{}", headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_val}"})
+                r_old = c2.getresponse()
+                self.assertEqual(r_old.status, 404)
+                r_old.read()
+                c2.close()
+                c.close()
             finally:
                 srv.stop()
 

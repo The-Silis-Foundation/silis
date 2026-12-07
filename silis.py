@@ -4008,6 +4008,7 @@ if __name__ == "__main__":
     mcp_list_clients = False
     mcp_revoke_clients = False
     mcp_create_client = False
+    mcp_reroll = False
     mcp_client_name = "manual-ai-client"
     mcp_redirect_uris = []
     argv_copy = list(sys.argv[1:])
@@ -4043,6 +4044,9 @@ if __name__ == "__main__":
             argv_copy.pop(idx)
         elif arg == "--create-client":
             mcp_create_client = True
+            argv_copy.pop(idx)
+        elif arg == "--reroll":
+            mcp_reroll = True
             argv_copy.pop(idx)
         elif arg == "--client-name" and idx + 1 < len(argv_copy):
             mcp_client_name = argv_copy[idx + 1]
@@ -4172,12 +4176,35 @@ if __name__ == "__main__":
             mcp_server.remote_mode = True
             mcp_server.enable_tunnel_host(pub_host, extra_allowed_hosts=mcp_allow_ai_hosts)
             oauth_prov = LocalOAuth2Provider(issuer=pub_url, allowed_ai_hosts=mcp_allow_ai_hosts)
+            if mcp_reroll:
+                oauth_prov.reroll_mcp_endpoint()
             mcp_server.oauth_provider = oauth_prov
+            mcp_server.mcp_path = oauth_prov.mcp_path
             if mcp_tunnel_obj is not None:
                 pub_url = mcp_tunnel_obj.start()
-            print(f"Remote MCP URL : {pub_url}/mcp")
+            print(f"Remote MCP URL : {pub_url}{oauth_prov.mcp_path}")
             print(f"Pairing Code   : {oauth_prov.pin_display} (expires in 10 min, single-use, 5-attempt lockout)")
-            window.log_system(f"Remote MCP URL : {pub_url}/mcp | Pairing Code : {oauth_prov.pin_display}", "SYS")
+            window.log_system(f"Remote MCP URL : {pub_url}{oauth_prov.mcp_path} | Pairing Code : {oauth_prov.pin_display}", "SYS")
+            if mcp_tunnel and sys.stdin and sys.stdin.isatty():
+                import threading as _th
+                def _mcp_reroll_prompt_loop(_srv=mcp_server, _pub=pub_url, _win=window):
+                    while True:
+                        try:
+                            ans = input("Can't connect? Re-roll MCP server address & reset pairing? [y/N]: ").strip().lower()
+                        except EOFError:
+                            break
+                        except Exception:
+                            break
+                        if ans in ("y", "yes"):
+                            rr = _srv.reroll_mcp_endpoint()
+                            new_url = f"{_pub}{rr['mcp_path']}"
+                            print(f"Remote MCP URL : {new_url}", flush=True)
+                            print(f"Pairing Code   : {rr['pin_display']} (expires in 10 min, single-use, 5-attempt lockout)", flush=True)
+                            try:
+                                _win.log_system(f"Re-rolled Remote MCP URL : {new_url} | Pairing Code : {rr['pin_display']}", "SYS")
+                            except Exception:
+                                pass
+                _th.Thread(target=_mcp_reroll_prompt_loop, name="silis_mcp_reroll_prompt", daemon=True).start()
     
     # If standalone backend mode requested via --bend / --backend
     if launch_backend_standalone:

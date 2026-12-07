@@ -105,12 +105,14 @@ class SilisMCPServer:
         oauth_provider: Optional[Any] = None,
         tunnel_host: Optional[str] = None,
         remote_mode: bool = False,
+        mcp_path: str = "/mcp",
     ):
         self.context = context
         self.host = "127.0.0.1"
         self.port = int(port)
         self.token = token
         self.oauth_provider = oauth_provider
+        self.mcp_path = (getattr(oauth_provider, "mcp_path", None) if oauth_provider else None) or mcp_path or "/mcp"
         self.server_name = server_name
         self.server_version = server_version
         self.remote_mode = bool(remote_mode or tunnel_host or getattr(context, "remote_mode", False))
@@ -127,6 +129,15 @@ class SilisMCPServer:
 
         if hasattr(self.context, "set_notifier"):
             self.context.set_notifier(self.broadcast_notification)
+
+    def reroll_mcp_endpoint(self) -> Dict[str, Any]:
+        if self.oauth_provider is not None and hasattr(self.oauth_provider, "reroll_mcp_endpoint"):
+            res = self.oauth_provider.reroll_mcp_endpoint()
+            self.mcp_path = res["mcp_path"]
+            return res
+        import secrets as _sec
+        self.mcp_path = f"/mcp-{_sec.token_hex(2)}"
+        return {"mcp_path": self.mcp_path}
 
     def enable_tunnel_host(
         self,
@@ -322,7 +333,7 @@ class SilisMCPServer:
                         print(f"[REMOTE-MCP] {self.command} {req_path} -> 401 (unauthorized)", file=sys.stderr, flush=True)
                         hdrs: Dict[str, str] = {}
                         if mcp_srv.oauth_provider:
-                            hdrs["WWW-Authenticate"] = f'Bearer resource_metadata="{mcp_srv.oauth_provider.issuer}/.well-known/oauth-protected-resource"'
+                            hdrs["WWW-Authenticate"] = f'Bearer resource_metadata="{mcp_srv.oauth_provider.issuer}/.well-known/oauth-protected-resource{mcp_srv.mcp_path}"'
                         self._send_json(401, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}}, headers=hdrs)
                         return False
                 if require_auth and mcp_srv.remote_mode:
@@ -421,13 +432,17 @@ class SilisMCPServer:
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
-                if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp") and mcp_srv.oauth_provider:
+                if (path == "/.well-known/oauth-protected-resource" or path.startswith("/.well-known/oauth-protected-resource/")) and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
                     print(f"[REMOTE-MCP] GET {path} -> 200", file=sys.stderr, flush=True)
                     self._send_json(200, mcp_srv.oauth_provider.protected_resource_metadata())
                     return
-                if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration") and mcp_srv.oauth_provider:
+                if (
+                    path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration")
+                    or path.startswith("/.well-known/oauth-authorization-server/")
+                    or path.startswith("/.well-known/openid-configuration/")
+                ) and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
                     print(f"[REMOTE-MCP] GET {path} -> 200", file=sys.stderr, flush=True)
@@ -454,7 +469,7 @@ class SilisMCPServer:
                 if path == "/health":
                     self._send_json(200, {"status": "ok", "server": mcp_srv.server_name, "port": mcp_srv.port})
                     return
-                if not path.startswith("/mcp"):
+                if not (path == mcp_srv.mcp_path or path.startswith(mcp_srv.mcp_path + "/")):
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 
@@ -490,7 +505,8 @@ class SilisMCPServer:
             def do_DELETE(self) -> None:
                 if not self._check_security():
                     return
-                if not self.path.startswith("/mcp"):
+                del_path = urllib.parse.urlparse(self.path).path
+                if not (del_path == mcp_srv.mcp_path or del_path.startswith(mcp_srv.mcp_path + "/")):
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
                 sid = self.headers.get("Mcp-Session-Id")
@@ -566,7 +582,7 @@ class SilisMCPServer:
 
                 if not self._check_security():
                     return
-                if not path.startswith("/mcp"):
+                if not (path == mcp_srv.mcp_path or path.startswith(mcp_srv.mcp_path + "/")):
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 

@@ -158,7 +158,8 @@ class LocalOAuth2Provider:
         state_path: Optional[str] = None,
     ):
         self.issuer = issuer.rstrip("/")
-        self.expected_resource = f"{self.issuer}/mcp"
+        self.mcp_path = "/mcp"
+        self.expected_resource = f"{self.issuer}{self.mcp_path}"
         self.allowed_ai_hosts = list(allowed_ai_hosts or [])
         self.state_path = default_oauth_state_path(state_path)
 
@@ -199,6 +200,10 @@ class LocalOAuth2Provider:
             return
         if not isinstance(raw, dict):
             return
+        saved_mcp_path = raw.get("mcp_path")
+        if isinstance(saved_mcp_path, str) and re.match(r"^/mcp(?:-[0-9a-f]{4})?$", saved_mcp_path):
+            self.mcp_path = saved_mcp_path
+            self.expected_resource = f"{self.issuer}{self.mcp_path}"
         now = time.time()
         pruned = False
         restored_clients = 0
@@ -254,6 +259,7 @@ class LocalOAuth2Provider:
         }
         payload = {
             "schema_version": 1,
+            "mcp_path": self.mcp_path,
             "clients": clients_out,
             "access_tokens": at_out,
             "refresh_tokens": rt_out,
@@ -263,6 +269,36 @@ class LocalOAuth2Provider:
     def _rotate_pin_locked(self) -> None:
         self.pin_digits, self.pin_display = _generate_pairing_code()
         self._pin_issued_at = time.time()
+        self._pin_used = False
+
+    def reroll_mcp_endpoint(self) -> Dict[str, Any]:
+        """Rotates mcp_path to /mcp-<4hex>, purges dynamic clients, and mints a fresh pairing PIN."""
+        with self._lock:
+            new_path = f"/mcp-{secrets.token_hex(2)}"
+            self.mcp_path = new_path
+            self.expected_resource = f"{self.issuer}{new_path}"
+            keep_clients: Dict[str, Dict[str, Any]] = {}
+            purged_cids: set = set()
+            for cid, rec in self._clients.items():
+                if rec.get("static"):
+                    keep_clients[cid] = rec
+                else:
+                    purged_cids.add(cid)
+            self._clients = keep_clients
+            if purged_cids:
+                self._tokens = {k: v for k, v in self._tokens.items() if v.get("client_id") not in purged_cids}
+                self._refresh_tokens = {k: v for k, v in self._refresh_tokens.items() if v.get("client_id") not in purged_cids}
+                self._codes = {k: v for k, v in self._codes.items() if v.get("client_id") not in purged_cids}
+            self._pin_used = False
+            self._failed_count = 0
+            self._lockout_until = 0.0
+            self._rotate_pin_locked()
+            self._save_state_locked()
+            return {
+                "mcp_path": self.mcp_path,
+                "remote_mcp_url": self.expected_resource,
+                "pin_display": self.pin_display,
+            }
         self._pin_used = False
 
     def protected_resource_metadata(self) -> Dict[str, Any]:
