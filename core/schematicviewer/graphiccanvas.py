@@ -289,6 +289,14 @@ class SchematicTab(QWidget):
                             all_src.append(f)
         
         src = [f for f in all_src if not any(x in os.path.basename(f).lower() for x in ["tb_", "_tb", "test_"])]
+        if mode != "gate":
+            rtl_only = [
+                f for f in src
+                if not any(x in os.path.basename(f).lower() for x in ["_netlist.v", "_synth.v"])
+                and "/netlist/" not in f.replace("\\", "/").lower()
+            ]
+            if rtl_only:
+                src = rtl_only
         
         if not src:
             self.ide.log_system("No synthesis sources found.", "ERR")

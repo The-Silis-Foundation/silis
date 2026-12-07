@@ -108,7 +108,7 @@ class TestPass6CWaveSignalsAndReadiness(unittest.TestCase):
             self.assertEqual(sigs[0], "tb_top.clk")
             self.assertEqual(sigs[1], "tb_top.rst_n")
             self.assertIn("tb_top.data_valid", sigs)
-            self.assertIn("tb_top.u_dut.pc_out", sigs)
+            self.assertNotIn("tb_top.u_dut.pc_out", sigs)
 
             fake_view = MagicMock()
             fake_mgr = MagicMock()
@@ -124,12 +124,14 @@ class TestPass6CWaveSignalsAndReadiness(unittest.TestCase):
             sp.add_signal_by_name = MagicMock()
 
             with patch("core.signalpeeker.code.SharedWebEngineManager.get_instance", return_value=fake_mgr):
-                # Before page load: defers to _pending_vcd_path without calling runJavaScript
+                # When view is not attached yet: defers to _pending_vcd_path without calling runJavaScript
+                fake_mgr.get_view.return_value = None
                 sp._send_vcd_to_webview(vcd_p)
                 self.assertEqual(sp._pending_vcd_path, vcd_p)
                 fake_view.page.return_value.runJavaScript.assert_not_called()
 
-                # On _on_page_loaded(True): flushes VCD + auto-adds default signals
+                # On _on_page_loaded(True) with attached view: flushes VCD + auto-adds default signals
+                fake_mgr.get_view.return_value = fake_view
                 sp._on_page_loaded(True)
                 self.assertTrue(fake_view.page.return_value.runJavaScript.called)
                 sp.add_signal_by_name.assert_any_call("tb_top.clk")

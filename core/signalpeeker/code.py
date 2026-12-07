@@ -18,8 +18,12 @@ from gui_shared_webengine import SharedWebEngineManager
 from signalpeeker.server import LocalWaveServer
 
 
-def _extract_default_vcd_signals(vcd_path: str, limit: int = 12):
-    """Parses $scope/$var from a VCD header (stopping at $enddefinitions) and prioritizes clk/rst/top signals."""
+def _extract_default_vcd_signals(vcd_path: str, limit: int = 8):
+    """
+    Parses $scope/$var from a VCD header (stopping at $enddefinitions) and selects ONLY
+    a clean default set (max 8-10 signals): clk/rst + shallowest DUT top-level I/O ports,
+    never descending into submodules unless no top-level signals exist.
+    """
     if not vcd_path or not os.path.isfile(vcd_path) or vcd_path.lower().endswith(".fst"):
         return []
     scopes = []
@@ -48,7 +52,6 @@ def _extract_default_vcd_signals(vcd_path: str, limit: int = 12):
             while i < n and tokens[i] != "$end":
                 i += 1
         elif tok == "$var":
-            # $var <type> <size> <id> <name> [<bitrange>] $end
             if i + 4 < n:
                 name = tokens[i + 4].split("[")[0]
                 full = ".".join(scopes + [name]) if scopes else name
@@ -57,20 +60,33 @@ def _extract_default_vcd_signals(vcd_path: str, limit: int = 12):
                 i += 1
         i += 1
 
+    if not vars_found:
+        return []
+
+    # Restrict to shallowest scope(s) with signals (top/DUT ports)
+    min_depth = min(d for d, _, _ in vars_found)
+    shallow = [item for item in vars_found if item[0] == min_depth]
+    # If shallowest scope only has <=2 signals (e.g. tb clk/rst) and depth+1 has DUT ports, include depth+1 clk/rst + top ports
+    if len(shallow) <= 2:
+        next_depth = [item for item in vars_found if item[0] == min_depth + 1]
+        if next_depth:
+            shallow = shallow + next_depth
+
     def _priority(item):
         depth, low, full = item
         is_clk = 0 if ("clk" in low or "clock" in low) else 1
         is_rst = 0 if ("rst" in low or "reset" in low) else 1
         return (is_clk, is_rst, depth, full)
 
-    vars_found.sort(key=_priority)
+    shallow.sort(key=_priority)
+    cap = max(1, min(10, int(limit)))
     out = []
     seen = set()
-    for _, _, full in vars_found:
+    for _, _, full in shallow:
         if full not in seen:
             seen.add(full)
             out.append(full)
-            if len(out) >= limit:
+            if len(out) >= cap:
                 break
     return out
 
@@ -225,17 +241,15 @@ class SignalPeeker(QWidget):
         self.ensure_viewer()
 
     def ensure_viewer(self):
-        if self._is_initialized:
-            return
-
         web_mgr = SharedWebEngineManager.get_instance()
         view = web_mgr.attach_to(self.web_container, "rohd_wave_viewer")
+        if self._is_initialized:
+            return
         if view:
             url = self._server.get_url()
             if url:
                 view.setUrl(QUrl(url))
                 self._is_initialized = True
-                # If a waveform was loaded prior to page readiness, push it on loadFinished
                 view.loadFinished.connect(self._on_page_loaded)
 
     def _on_page_loaded(self, ok):
@@ -454,7 +468,7 @@ class SignalPeeker(QWidget):
         self._send_vcd_to_webview(self.current_vcd_path)
 
     def _auto_add_default_signals(self, path):
-        for sig in _extract_default_vcd_signals(path, limit=12):
+        for sig in _extract_default_vcd_signals(path, limit=8):
             self.add_signal_by_name(sig)
 
     def _push_vcd_js(self, view, path):
@@ -491,35 +505,35 @@ class SignalPeeker(QWidget):
     def _send_vcd_to_webview(self, path):
         if not path or not os.path.isfile(path):
             return
-        if not getattr(self, "_page_loaded", False):
-            self._pending_vcd_path = path
-            return
         web_mgr = SharedWebEngineManager.get_instance()
-        view = web_mgr.get_view()
+        wc = self.__dict__.get("web_container")
+        view = web_mgr.attach_to(wc, "rohd_wave_viewer") if wc is not None else web_mgr.get_view()
+        if not view:
+            view = web_mgr.get_view()
         if not view:
             self._pending_vcd_path = path
             return
         try:
             def _on_ready_check(is_ready):
                 if is_ready:
+                    self._page_loaded = True
                     self._pending_vcd_path = None
                     self._js_retry_count = 0
                     self._push_vcd_js(view, path)
-                elif self._js_retry_count < 66:
+                elif self._js_retry_count < 75:
                     self._js_retry_count += 1
                     self._pending_vcd_path = path
-                    QTimer.singleShot(150, lambda _p=path: self._send_vcd_to_webview(_p))
+                    QTimer.singleShot(200, lambda _p=path: self._send_vcd_to_webview(_p))
                 else:
                     self._push_vcd_js(view, path)
 
             page = view.page()
-            # In real Qt6 QWebEnginePage, runJavaScript(script, callback) invokes _on_ready_check;
-            # in mocked tests where runJavaScript doesn't invoke callback, push directly as fallback.
+            # In mocked tests where runJavaScript doesn't invoke callback, push directly as fallback.
             if type(page).__module__.startswith("unittest.mock"):
                 self._push_vcd_js(view, path)
             else:
                 page.runJavaScript(
-                    "typeof window.loadVcdContent === 'function' || typeof window.loadWaveBytes === 'function'",
+                    "Boolean(window.loadVcdContent && window.__rohdMessageCallback)",
                     _on_ready_check,
                 )
         except Exception as e:

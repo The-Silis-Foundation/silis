@@ -1542,6 +1542,19 @@ class SilisIDE(QMainWindow):
         if hasattr(self, "_agent_view_state"):
             self._agent_view_state["world"] = int(index)
         if index == 1 and hasattr(self, 'backend_widget') and self.backend_widget:
+            bw = self.backend_widget
+            pending = getattr(bw, "_pending_layer_def", None)
+            if pending and hasattr(bw, "layer_panel") and bw.layer_panel is not None:
+                lp = bw.layer_panel
+                p_def, p_key = pending
+                if hasattr(lp, "isVisible") and lp.isVisible() and os.path.isfile(p_def):
+                    bw._pending_layer_def = None
+                    if getattr(bw, "_layer_panel_cache", None) != p_key:
+                        if hasattr(lp, "load_def_async"):
+                            lp.load_def_async(p_def)
+                        elif hasattr(lp, "load_layout_from_opendb"):
+                            lp.load_layout_from_opendb(p_def)
+                        bw._layer_panel_cache = p_key
             self.backend_widget.force_refresh_view()
         elif index == 0 and hasattr(self, 'tab_synth') and self.tab_synth:
             self.tab_synth.update_dashboard()
@@ -1602,11 +1615,11 @@ class SilisIDE(QMainWindow):
         # Resolve newest DEF if not explicitly provided or missing
         if (not def_path or not os.path.isfile(def_path)) and results_dir and os.path.isdir(results_dir):
             priority_names = (
-                "routed.def", f"{top_m}_routed.def",
-                "filled.def", f"{top_m}_filled.def",
-                "cts.def", f"{top_m}_cts.def",
-                "placed.def", f"{top_m}_placed.def",
-                "floorplan.def", f"{top_m}_floorplan.def",
+                f"{top_m}_filled.def", "filled.def",
+                f"{top_m}_routed.def", "routed.def",
+                f"{top_m}_cts.def", "cts.def",
+                f"{top_m}_placed.def", "placed.def",
+                f"{top_m}_floorplan.def", "floorplan.def",
                 "temp.def",
             )
             for fn in priority_names:
@@ -2008,9 +2021,15 @@ class SilisIDE(QMainWindow):
                 if hasattr(self, "load_and_show_schematic"):
                     self.load_and_show_schematic(netlist_or_json_path=art if (art and os.path.isfile(art)) else None)
             else:
-                if art and os.path.isfile(art):
+                if art and SilisIDE._is_structural_schematic_json(art):
+                    if hasattr(self, "load_and_show_schematic"):
+                        self.load_and_show_schematic(netlist_or_json_path=art)
+                    sub = "schematic"
+                elif art and os.path.isfile(art):
                     self.open_file_in_editor(art)
-                sub = sub or "editor"
+                    sub = sub or "editor"
+                else:
+                    sub = sub or "editor"
         else:
             self.stack.setCurrentIndex(1)
             self.btn_front.setChecked(False)
@@ -3454,30 +3473,7 @@ class SilisIDE(QMainWindow):
             if hasattr(self.tab_compile, 'explorer_panel'):
                 self.tab_compile.explorer_panel.scan_workspace()
             if hasattr(self, 'backend_widget') and self.backend_widget:
-                bw = self.backend_widget
-                def_cands = [
-                    os.path.join(self.cwd, "results", f"{top_mod}_filled.def"),
-                    os.path.join(self.cwd, "results", f"{top_mod}_routed.def"),
-                    os.path.join(self.cwd, "results", "temp.def"),
-                    os.path.join(self.cwd, "results", f"{top_mod}_floorplan.def"),
-                ]
-                active_def = next((p for p in def_cands if os.path.isfile(p)), None)
-                if active_def:
-                    bw._active_def_path = active_def
-                    try:
-                        _def_bytes = os.path.getsize(active_def)
-                    except OSError:
-                        _def_bytes = 0
-                    if _def_bytes > 15 * 1024 * 1024:
-                        _notice = f"Large layout ready ({_def_bytes / (1024.0 * 1024.0):.1f} MB) — click 'Refresh View' to load"
-                        self.log_system(_notice, "SYS")
-                        if hasattr(self, "statusBar") and self.statusBar():
-                            self.statusBar().showMessage(_notice, 5000)
-                    else:
-                        if hasattr(bw, "fast_peeker"):
-                            bw.fast_peeker.load_def_file(active_def)
-                        if hasattr(bw, "layer_panel") and bw.layer_panel.isVisible():
-                            bw.layer_panel.load_layout_from_opendb(active_def)
+                self.refresh_layout_viewers()
             if self._discover_latest_schematic(self.cwd, top_mod):
                 self.load_and_show_schematic()
             if self._discover_latest_waveform(self.cwd):
@@ -3531,7 +3527,18 @@ class SilisIDE(QMainWindow):
             os.chdir(path); self.cwd = os.getcwd(); self.tab_compile.explorer.set_cwd(self.cwd)
             self.log_system(f"CD -> {self.cwd}", "SYS")
 
+    @staticmethod
+    def _is_structural_schematic_json(path):
+        if not path:
+            return False
+        norm = str(path).replace("\\", "/")
+        bn = os.path.basename(norm)
+        return bn.lower().endswith(".json") and (bn.startswith("structural_") or "/build/structural_" in norm)
+
     def open_file_in_editor(self, path, line=None, col=None):
+        if SilisIDE._is_structural_schematic_json(path):
+            self.load_and_show_schematic(netlist_or_json_path=path)
+            return
         if os.path.exists(path):
             self.tab_compile.editor.open_file(path, line, col)
             self.current_file = path; self.lbl_proj.setText(os.path.basename(path))

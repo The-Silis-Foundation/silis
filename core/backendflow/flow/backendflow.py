@@ -2697,7 +2697,18 @@ foreach net [$blk getNets] {
             if active_stack_idx == 0:
                 self.fast_peeker.load_def_file(def_path)
             elif active_stack_idx == 1 and hasattr(self, 'layer_panel'):
-                self.layer_panel.load_layout_from_opendb(def_path)
+                pending = getattr(self, "_pending_layer_def", None)
+                if pending:
+                    p_def, p_key = pending
+                    self._pending_layer_def = None
+                    if os.path.exists(p_def) and getattr(self, "_layer_panel_cache", None) != p_key:
+                        if hasattr(self.layer_panel, "load_def_async"):
+                            self.layer_panel.load_def_async(p_def)
+                        else:
+                            self.layer_panel.load_layout_from_opendb(p_def)
+                        self._layer_panel_cache = p_key
+                else:
+                    self.layer_panel.load_layout_from_opendb(def_path)
 
     def load_checkpoint(self):
         proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")

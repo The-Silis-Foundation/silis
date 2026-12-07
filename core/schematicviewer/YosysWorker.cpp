@@ -33,14 +33,19 @@ void YosysStructuralWorker::run() {
         }
     }
 
-    out << "hierarchy -top " << qmodule_name << "\n";
+    out << "hierarchy -check -top " << qmodule_name << "\n";
 
     if (mode_ == "gate" && !pdk_lib_.empty()) {
         out << "synth -top " << qmodule_name << "\n";
         out << "dfflibmap -liberty " << QString::fromStdString(pdk_lib_) << "\n";
         out << "abc -liberty " << QString::fromStdString(pdk_lib_) << "\n";
     } else {
-        out << "prep -top " << qmodule_name << "\n";
+        out << "proc_clean\n";
+        out << "proc_rmdead\n";
+        out << "proc_prune\n";
+        out << "proc_mux\n";
+        out << "proc_dff\n";
+        out << "opt_clean\n";
     }
 
     out << "write_json " << out_path << "\n";

@@ -80,9 +80,19 @@ class YosysStructuralWorker(QThread):
                 else:
                     f.write(f"read_verilog {s}\n")
             
-            f.write(f"hierarchy -top {target_mod}\n")
-            # Always generate architectural block schematic with prep
-            f.write(f"prep -top {target_mod}\n")
+            f.write(f"hierarchy -check -top {target_mod}\n")
+            if self.mode == "gate" and self.pdk_lib:
+                f.write(f"synth -top {target_mod}\n")
+                f.write(f"dfflibmap -liberty {self.pdk_lib}\n")
+                f.write(f"abc -liberty {self.pdk_lib}\n")
+            else:
+                # Hierarchical block mode: keep instantiated submodules intact without flatten/techmap/abc/fsm/memory_map
+                f.write("proc_clean\n")
+                f.write("proc_rmdead\n")
+                f.write("proc_prune\n")
+                f.write("proc_mux\n")
+                f.write("proc_dff\n")
+                f.write("opt_clean\n")
             f.write(f"write_json {out_path}\n")
             
         # Locate yosys executable: prefer bundled/third-party/bin/yosys, then PATH
