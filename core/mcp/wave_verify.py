@@ -353,6 +353,12 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
             except Exception:
                 pass
             vcds = proj.get_vcd_files()
+            if getattr(ctx, "ide", None) is not None:
+                _first_vcd = vcds[0] if vcds else None
+                if hasattr(ctx.ide, "load_and_show_schematic"):
+                    ctx._run_gui(lambda: ctx.ide.load_and_show_schematic(), wait=False)
+                if hasattr(ctx.ide, "load_and_show_waveform"):
+                    ctx._run_gui(lambda _v=_first_vcd: ctx.ide.load_and_show_waveform(_v), wait=False)
             gv = ctx._route_gui(0, "verif", artifact_path=vcds[0] if vcds else None)
             return {
                 "ok": True,

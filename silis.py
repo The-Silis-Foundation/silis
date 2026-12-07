@@ -916,6 +916,8 @@ class SynthesisConfirmDialog(QDialog):
 class SilisIDE(QMainWindow):
     _mcp_route_signal = pyqtSignal(object)
     _mcp_refresh_viewers_signal = pyqtSignal(object)
+    _mcp_load_wave_signal = pyqtSignal(object)
+    _mcp_load_schem_signal = pyqtSignal(object)
 
     def _resolve_pdk_config(self, pdk_name):
         """Resolves a PDK ID or alias to a config dict via SSA without crawl_volare()."""
@@ -1154,6 +1156,8 @@ class SilisIDE(QMainWindow):
         self._pending_route_args = None
         self._mcp_route_signal.connect(self._on_mcp_route_signal, Qt.ConnectionType.QueuedConnection)
         self._mcp_refresh_viewers_signal.connect(self._on_mcp_refresh_viewers_signal, Qt.ConnectionType.QueuedConnection)
+        self._mcp_load_wave_signal.connect(self._on_mcp_load_wave_signal, Qt.ConnectionType.QueuedConnection)
+        self._mcp_load_schem_signal.connect(self._on_mcp_load_schem_signal, Qt.ConnectionType.QueuedConnection)
         
         self.log_system(f"Silis Initialized. CWD: {self.cwd}")
         self.check_dependencies()
@@ -1673,13 +1677,229 @@ class SilisIDE(QMainWindow):
                 else:
                     bw._pending_gds3d = (gds_path, def_path, g_key)
 
+    def _on_mcp_load_wave_signal(self, vcd_path):
+        self.load_and_show_waveform(vcd_path=vcd_path)
+
+    def _on_mcp_load_schem_signal(self, schem_path):
+        self.load_and_show_schematic(netlist_or_json_path=schem_path)
+
+    def _discover_latest_waveform(self, proj_root):
+        if not proj_root or not os.path.isdir(proj_root):
+            return None
+        cands = []
+        skip_dirs = {".git", "build", "dist", "node_modules", "__pycache__"}
+        for sub in ("sim", "results", "reports", "obj_dir", ""):
+            d = os.path.join(proj_root, sub) if sub else proj_root
+            if os.path.isdir(d):
+                try:
+                    for fn in os.listdir(d):
+                        if fn.lower().endswith((".vcd", ".fst")):
+                            p = os.path.join(d, fn)
+                            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                                cands.append(p)
+                except OSError:
+                    pass
+        if not cands:
+            for r, dirs, files in os.walk(proj_root):
+                dirs[:] = [d for d in dirs if d not in skip_dirs]
+                for fn in files:
+                    if fn.lower().endswith((".vcd", ".fst")):
+                        p = os.path.join(r, fn)
+                        try:
+                            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                                cands.append(p)
+                        except OSError:
+                            pass
+        if not cands:
+            return None
+        cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+        return cands[0]
+
+    def _discover_latest_schematic(self, proj_root, top_module):
+        if not proj_root or not os.path.isdir(proj_root):
+            return None
+        ignored_json = {"fps_spec.json", "compile_commands.json"}
+        json_cands = []
+        for sub in ("results", "netlist", "reports", ""):
+            d = os.path.join(proj_root, sub) if sub else proj_root
+            if os.path.isdir(d):
+                try:
+                    for fn in os.listdir(d):
+                        low = fn.lower()
+                        if low.endswith(".json") and not fn.startswith(".") and low not in ignored_json:
+                            p = os.path.join(d, fn)
+                            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                                json_cands.append(p)
+                except OSError:
+                    pass
+        if json_cands:
+            json_cands.sort(
+                key=lambda p: (
+                    1 if (".hier.json" in p.lower() or "_synth.json" in p.lower()) else 0,
+                    os.stat(p).st_mtime_ns,
+                ),
+                reverse=True,
+            )
+            return json_cands[0]
+
+        netlist_cands = []
+        for sub in ("results", "netlist"):
+            d = os.path.join(proj_root, sub)
+            if os.path.isdir(d):
+                try:
+                    for fn in os.listdir(d):
+                        if fn.lower().endswith(("_synth.v", "_netlist.v")):
+                            p = os.path.join(d, fn)
+                            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                                netlist_cands.append(p)
+                except OSError:
+                    pass
+        if netlist_cands:
+            netlist_cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
+            return netlist_cands[0]
+
+        for ext in (".v", ".sv"):
+            for sub in ("rtl", "source", ""):
+                cand = os.path.join(proj_root, sub, f"{top_module}{ext}") if sub else os.path.join(proj_root, f"{top_module}{ext}")
+                if os.path.isfile(cand):
+                    return cand
+        return None
+
+    def load_and_show_waveform(self, vcd_path=None):
+        """Thread-safe canonical loader that discovers/loads a .vcd/.fst and expands the Waveform pane."""
+        try:
+            app = QApplication.instance()
+            if app is not None and QThread.currentThread() != self.thread():
+                self._mcp_load_wave_signal.emit(vcd_path)
+                return
+        except Exception:
+            pass
+
+        proj_root = getattr(self, "cwd", None)
+        if not proj_root and hasattr(self, "get_proj_root") and hasattr(self, "get_context"):
+            try:
+                proj_root = self.get_proj_root(self.get_context()[0] or "design")
+            except Exception:
+                proj_root = None
+
+        if not vcd_path or not os.path.isfile(vcd_path):
+            vcd_path = self._discover_latest_waveform(proj_root)
+
+        tc = getattr(self, "tab_compile", None)
+        wave_w = getattr(self, "tab_waves", None) or (getattr(tc, "wave_view", None) if tc else None)
+
+        if vcd_path and os.path.isfile(vcd_path) and wave_w is not None:
+            try:
+                st = os.stat(vcd_path)
+                cache_key = (os.path.realpath(vcd_path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                cache_key = (os.path.realpath(vcd_path), None, None)
+
+            already_loaded = (
+                getattr(wave_w, "_loaded_wave_cache", None) == cache_key
+                and getattr(wave_w, "current_vcd_path", None) == os.path.abspath(vcd_path)
+            )
+            if not already_loaded and hasattr(wave_w, "load_file"):
+                wave_w.load_file(vcd_path)
+                wave_w._loaded_wave_cache = cache_key
+
+        if tc is not None:
+            if hasattr(self, "stack"):
+                self.stack.setCurrentIndex(0)
+            if hasattr(self, "btn_front") and hasattr(self, "btn_back"):
+                self.btn_front.setChecked(True)
+                self.btn_back.setChecked(False)
+            if hasattr(tc, "bottom_tabs"):
+                tc.bottom_tabs.setVisible(True)
+                if wave_w is not None:
+                    tc.bottom_tabs.setCurrentWidget(wave_w)
+                else:
+                    tc.bottom_tabs.setCurrentIndex(2)
+            if hasattr(tc, "right_split"):
+                rs = tc.right_split.sizes()
+                if len(rs) == 2 and (rs[1] < 220 or sum(rs) <= 0):
+                    tot = max(sum(rs), 800)
+                    tc.right_split.setSizes([max(200, int(tot * 0.70)), max(220, int(tot * 0.30))])
+        if hasattr(self, "act_view_waveform"):
+            self.act_view_waveform.setChecked(True)
+
+    def load_and_show_schematic(self, netlist_or_json_path=None):
+        """Thread-safe canonical loader that discovers/loads schematic JSON/RTL and expands the Schematic pane."""
+        try:
+            app = QApplication.instance()
+            if app is not None and QThread.currentThread() != self.thread():
+                self._mcp_load_schem_signal.emit(netlist_or_json_path)
+                return
+        except Exception:
+            pass
+
+        proj_root = getattr(self, "cwd", None)
+        if not proj_root and hasattr(self, "get_proj_root") and hasattr(self, "get_context"):
+            try:
+                proj_root = self.get_proj_root(self.get_context()[0] or "design")
+            except Exception:
+                proj_root = None
+
+        top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
+        if not netlist_or_json_path or not os.path.isfile(netlist_or_json_path):
+            netlist_or_json_path = self._discover_latest_schematic(proj_root, top_m)
+
+        tc = getattr(self, "tab_compile", None)
+        schem_w = getattr(self, "tab_schem", None) or (getattr(tc, "schem_view", None) if tc else None)
+
+        if tc is not None:
+            if hasattr(self, "stack"):
+                self.stack.setCurrentIndex(0)
+            if hasattr(self, "btn_front") and hasattr(self, "btn_back"):
+                self.btn_front.setChecked(True)
+                self.btn_back.setChecked(False)
+            if hasattr(tc, "show_schematic"):
+                tc.show_schematic(True)
+            if hasattr(tc, "schem_container"):
+                tc.schem_container.setVisible(True)
+            if hasattr(tc, "top_work_split"):
+                tc.top_work_split.setVisible(True)
+                tws = tc.top_work_split.sizes()
+                if len(tws) == 2 and (tws[1] < 320 or sum(tws) <= 0):
+                    tot = max(sum(tws), 1000)
+                    tc.top_work_split.setSizes([max(300, int(tot * 0.65)), max(320, int(tot * 0.35))])
+        if hasattr(self, "act_view_schematic"):
+            self.act_view_schematic.setChecked(True)
+
+        if schem_w is None:
+            return
+
+        if netlist_or_json_path and os.path.isfile(netlist_or_json_path) and netlist_or_json_path.lower().endswith(".json"):
+            try:
+                st = os.stat(netlist_or_json_path)
+                cache_key = (os.path.realpath(netlist_or_json_path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                cache_key = (os.path.realpath(netlist_or_json_path), None, None)
+
+            if getattr(schem_w, "_loaded_schem_cache", None) != cache_key:
+                if hasattr(schem_w, "load_from_path"):
+                    schem_w.load_from_path(netlist_or_json_path, top_m, "block")
+                elif hasattr(schem_w, "view") and hasattr(schem_w.view, "load_json"):
+                    schem_w.view.load_json(netlist_or_json_path, top_m, "block")
+                elif hasattr(schem_w, "load_json"):
+                    schem_w.load_json(netlist_or_json_path, top_m, "block")
+                schem_w._loaded_schem_cache = cache_key
+        else:
+            if hasattr(schem_w, "invoke_engine") and top_m:
+                schem_w.invoke_engine(top_m, "block")
+            elif hasattr(schem_w, "load_json"):
+                schem_w.load_json(netlist_or_json_path or "", top_m, "block")
+
     def _handle_verif_success(self, vcd_path=None):
         """Main-thread handler: show both schematic and waveform viewer on simulation success."""
-        self.route_agent_context(world=0, subview="verif", artifact_path=vcd_path)
+        self.load_and_show_schematic()
+        self.load_and_show_waveform(vcd_path=vcd_path)
 
     def _handle_synth_success(self, netlist_path=None):
         """Main-thread handler: show both schematic and waveform viewer on synthesis success."""
-        self.route_agent_context(world=0, subview="synth", artifact_path=netlist_path)
+        self.load_and_show_schematic(netlist_or_json_path=netlist_path)
+        if getattr(self, "cwd", None) and self._discover_latest_waveform(self.cwd):
+            self.load_and_show_waveform()
 
     def _flush_route_agent_context(self):
         kw = self._pending_route_args
@@ -1731,43 +1951,41 @@ class SilisIDE(QMainWindow):
             self.btn_front.setChecked(True)
             self.btn_back.setChecked(False)
             if sub in ("verif", "sim", "synth"):
-                top_m = (getattr(self, "project_config", None) or {}).get("top_module")
-                if top_m and hasattr(self, "show_module_schematic"):
-                    self.show_module_schematic(top_m)
-                if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "bottom_tabs"):
-                    self.tab_compile.bottom_tabs.setCurrentIndex(2)
-                    if hasattr(self.tab_compile, "right_split"):
-                        rs = self.tab_compile.right_split.sizes()
-                        if len(rs) == 2 and (rs[1] < 120 or sum(rs) <= 0):
-                            self.tab_compile.right_split.setSizes([7400, 2600])
-                vcd_p = art if (art and os.path.isfile(art) and art.lower().endswith((".vcd", ".fst"))) else None
-                if not vcd_p and getattr(self, "cwd", None):
-                    import glob as _glob
-                    cands = sorted(
-                        _glob.glob(os.path.join(self.cwd, "results", "*.vcd"))
-                        + _glob.glob(os.path.join(self.cwd, "*.vcd")),
-                        key=os.path.getmtime,
-                        reverse=True,
-                    )
-                    if cands:
-                        vcd_p = cands[0]
-                if vcd_p and hasattr(self, "tab_waves") and hasattr(self.tab_waves, "load_file"):
-                    self.tab_waves.load_file(vcd_p)
+                if hasattr(self, "load_and_show_schematic") and hasattr(self, "load_and_show_waveform"):
+                    if sub == "synth":
+                        self.load_and_show_schematic(netlist_or_json_path=art if (art and os.path.isfile(art)) else None)
+                        if getattr(self, "cwd", None) and self._discover_latest_waveform(self.cwd):
+                            self.load_and_show_waveform()
+                    else:
+                        self.load_and_show_schematic()
+                        self.load_and_show_waveform(vcd_path=art if (art and os.path.isfile(art) and art.lower().endswith((".vcd", ".fst"))) else None)
+                else:
+                    top_m = (getattr(self, "project_config", None) or {}).get("top_module")
+                    if top_m and hasattr(self, "show_module_schematic"):
+                        self.show_module_schematic(top_m)
+                    if hasattr(self, "tab_compile") and hasattr(self.tab_compile, "bottom_tabs"):
+                        self.tab_compile.bottom_tabs.setCurrentIndex(2)
+                        if hasattr(self.tab_compile, "right_split"):
+                            rs = self.tab_compile.right_split.sizes()
+                            if len(rs) == 2 and (rs[1] < 120 or sum(rs) <= 0):
+                                self.tab_compile.right_split.setSizes([7400, 2600])
+                    vcd_p = art if (art and os.path.isfile(art) and art.lower().endswith((".vcd", ".fst"))) else None
+                    if not vcd_p and getattr(self, "cwd", None):
+                        vcd_p = SilisIDE._discover_latest_waveform(self, self.cwd)
+                    if vcd_p and hasattr(self, "tab_waves") and hasattr(self.tab_waves, "load_file"):
+                        self.tab_waves.load_file(vcd_p)
             elif sub in ("terminal", "term") and hasattr(self.tab_compile, "bottom_tabs"):
                 self.tab_compile.bottom_tabs.setCurrentIndex(0)
             elif sub in ("log", "logs", "lint") and hasattr(self.tab_compile, "bottom_tabs"):
                 self.tab_compile.bottom_tabs.setCurrentIndex(1)
             elif sub in ("waveform", "waves", "vcd", "fst"):
-                if hasattr(self.tab_compile, "bottom_tabs"):
-                    self.tab_compile.bottom_tabs.setCurrentIndex(2)
-                if art and os.path.isfile(art) and hasattr(self, "tab_waves") and hasattr(self.tab_waves, "load_file"):
+                if hasattr(self, "load_and_show_waveform"):
+                    self.load_and_show_waveform(vcd_path=art if (art and os.path.isfile(art)) else None)
+                elif art and os.path.isfile(art) and hasattr(self, "tab_waves") and hasattr(self.tab_waves, "load_file"):
                     self.tab_waves.load_file(art)
             elif sub in ("schematic", "schem"):
-                if hasattr(self.tab_compile, "show_schematic"):
-                    self.tab_compile.show_schematic(True)
-                if art and os.path.isfile(art) and hasattr(self.tab_schem, "load_json"):
-                    top_m = (self.project_config or {}).get("top_module", "top")
-                    self.tab_schem.load_json(art, top_m, "block")
+                if hasattr(self, "load_and_show_schematic"):
+                    self.load_and_show_schematic(netlist_or_json_path=art if (art and os.path.isfile(art)) else None)
             else:
                 if art and os.path.isfile(art):
                     self.open_file_in_editor(art)
@@ -2901,6 +3119,22 @@ class SilisIDE(QMainWindow):
 
         menu_view.addSeparator()
 
+        self.act_view_schematic = QAction("Schematic Panel", self)
+        self.act_view_schematic.setCheckable(True)
+        self.act_view_schematic.setChecked(False)
+        self.act_view_schematic.triggered.connect(
+            lambda checked: self.load_and_show_schematic() if checked else (hasattr(self, "tab_compile") and self.tab_compile.show_schematic(False))
+        )
+        menu_view.addAction(self.act_view_schematic)
+
+        self.act_view_waveform = QAction("Waveform Panel", self)
+        self.act_view_waveform.setCheckable(True)
+        self.act_view_waveform.setChecked(False)
+        self.act_view_waveform.triggered.connect(lambda checked: self.load_and_show_waveform() if checked else None)
+        menu_view.addAction(self.act_view_waveform)
+
+        menu_view.addSeparator()
+
         menu_heatmaps = menu_view.addMenu("Heatmaps")
         hm_rudy = QAction("RUDY Congestion", self)
         hm_rudy.triggered.connect(lambda: self.activate_heatmap("rudy"))
@@ -3207,6 +3441,10 @@ class SilisIDE(QMainWindow):
                             bw.fast_peeker.load_def_file(active_def)
                         if hasattr(bw, "layer_panel") and bw.layer_panel.isVisible():
                             bw.layer_panel.load_layout_from_opendb(active_def)
+            if self._discover_latest_schematic(self.cwd, top_mod):
+                self.load_and_show_schematic()
+            if self._discover_latest_waveform(self.cwd):
+                self.load_and_show_waveform()
         except Exception as e:
             if not getattr(self, "headless", False):
                 QMessageBox.critical(self, "Error", f"Failed to load project:\n{e}")

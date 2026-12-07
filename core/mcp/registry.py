@@ -371,6 +371,13 @@ class SilisMCPContext:
                 cur_name = cur_pdk.get("name") if isinstance(cur_pdk, dict) else (str(cur_pdk) if cur_pdk else "")
                 if str(cur_name).lower() != str(target_pdk).lower():
                     self.ide.set_active_pdk(target_pdk)
+            if hasattr(self.ide, "load_and_show_schematic") and hasattr(self.ide, "_discover_latest_schematic"):
+                top_m = (getattr(self.ide, "project_config", None) or {}).get("top_module", "")
+                if self.ide._discover_latest_schematic(proj_root, top_m):
+                    self.ide.load_and_show_schematic()
+            if hasattr(self.ide, "load_and_show_waveform") and hasattr(self.ide, "_discover_latest_waveform"):
+                if self.ide._discover_latest_waveform(proj_root):
+                    self.ide.load_and_show_waveform()
         self._run_gui(_do, wait=False)
 
     def _route_gui(
@@ -991,6 +998,12 @@ class SilisMCPContext:
                 )
             )
             vcds = proj.get_vcd_files()
+            if self.ide is not None:
+                _first_vcd = vcds[0] if vcds else None
+                if hasattr(self.ide, "load_and_show_schematic"):
+                    self._run_gui(lambda: self.ide.load_and_show_schematic(), wait=False)
+                if hasattr(self.ide, "load_and_show_waveform"):
+                    self._run_gui(lambda _v=_first_vcd: self.ide.load_and_show_waveform(_v), wait=False)
             gv = self._route_gui(0, "waveform", artifact_path=vcds[0] if vcds else None)
             return self._envelope("rtl_simulate", t0, {"simulation": res, "waveforms": vcds}, gui_view=gv)
 
@@ -1527,7 +1540,22 @@ class SilisMCPContext:
                 s = step_name.lower()
                 if s in ("synth", "synthesis"):
                     vcds = proj.get_vcd_files() if hasattr(proj, "get_vcd_files") else []
-                    return self._route_gui(0, "synth", artifact_path=vcds[0] if vcds else None)
+                    synth_art = None
+                    for cand in (
+                        os.path.join(proj.root_dir, "results", f"{proj.top_module}_synth.json"),
+                        os.path.join(proj.root_dir, "results", f"{proj.top_module}.hier.json"),
+                        os.path.join(proj.root_dir, "netlist", f"{proj.top_module}_synth.json"),
+                        os.path.join(proj.root_dir, "netlist", f"{proj.top_module}_netlist.v"),
+                    ):
+                        if os.path.isfile(cand):
+                            synth_art = cand
+                            break
+                    if self.ide is not None:
+                        if hasattr(self.ide, "load_and_show_schematic"):
+                            self._run_gui(lambda _sa=synth_art: self.ide.load_and_show_schematic(_sa), wait=False)
+                        if vcds and hasattr(self.ide, "load_and_show_waveform"):
+                            self._run_gui(lambda _v=vcds[0]: self.ide.load_and_show_waveform(_v), wait=False)
+                    return self._route_gui(0, "synth", artifact_path=synth_art or (vcds[0] if vcds else None))
                 if s in ("compile_openram", "export_macro"):
                     return self._route_gui(0, "log")
                 if s == "gds":
