@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, Iterable, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import threading
 
 from .security import (
@@ -297,6 +297,7 @@ class SilisMCPServer:
                     self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 
             def _check_security(self, require_auth: bool = True) -> bool:
+                req_path = urllib.parse.urlparse(self.path).path
                 origin = self.headers.get("Origin")
                 if origin:
                     ok_orig = (
@@ -305,10 +306,12 @@ class SilisMCPServer:
                         else _is_local_origin(origin, mcp_srv._allowed_origins)
                     )
                     if not ok_orig:
+                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 403 (forbidden_origin)", file=sys.stderr, flush=True)
                         self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden cross-origin request"}})
                         return False
                 host_hdr = self.headers.get("Host")
                 if host_hdr and not _is_allowed_host(host_hdr, mcp_srv._allowed_hosts):
+                    print(f"[REMOTE-MCP] {self.command} {req_path} -> 403 (forbidden_host)", file=sys.stderr, flush=True)
                     self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden Host header"}})
                     return False
                 if require_auth and (mcp_srv.token or mcp_srv.oauth_provider):
@@ -316,6 +319,7 @@ class SilisMCPServer:
                     ok_static = bool(mcp_srv.token and hmac.compare_digest(auth.encode("utf-8"), f"Bearer {mcp_srv.token}".encode("utf-8")))
                     ok_oauth = bool(mcp_srv.oauth_provider and mcp_srv.oauth_provider.verify_bearer_token(auth))
                     if not (ok_static or ok_oauth):
+                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 401 (unauthorized)", file=sys.stderr, flush=True)
                         hdrs: Dict[str, str] = {}
                         if mcp_srv.oauth_provider:
                             hdrs["WWW-Authenticate"] = f'Bearer resource_metadata="{mcp_srv.oauth_provider.issuer}/.well-known/oauth-protected-resource"'
@@ -323,9 +327,57 @@ class SilisMCPServer:
                         return False
                 if require_auth and mcp_srv.remote_mode:
                     if not mcp_srv._rate_limiter.allow():
+                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 429 (rate_limited)", file=sys.stderr, flush=True)
                         self._send_json(429, {"jsonrpc": "2.0", "id": None, "error": {"code": -32029, "message": "Rate limit exceeded (60 req/min, burst 20)."}})
                         return False
                 return True
+
+            def _read_request_body(self) -> Tuple[Optional[bytes], Optional[Tuple[int, str]]]:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    chunks: List[bytes] = []
+                    total = 0
+                    while True:
+                        size_line = self.rfile.readline(4096)
+                        if not size_line:
+                            return None, (400, "Incomplete chunked body")
+                        size_str = size_line.split(b";", 1)[0].strip()
+                        try:
+                            chunk_len = int(size_str, 16)
+                        except ValueError:
+                            return None, (400, "Invalid chunk size")
+                        if chunk_len < 0:
+                            return None, (400, "Negative chunk size")
+                        if chunk_len == 0:
+                            # Consume trailing headers until blank line
+                            while True:
+                                tr = self.rfile.readline(4096)
+                                if not tr or tr in (b"\r\n", b"\n"):
+                                    break
+                            break
+                        total += chunk_len
+                        if total > MAX_PAYLOAD_BYTES:
+                            return None, (413, "Payload Too Large")
+                        data = self.rfile.read(chunk_len)
+                        if len(data) != chunk_len:
+                            return None, (400, "Truncated chunk data")
+                        chunks.append(data)
+                        crlf = self.rfile.read(2)
+                        if crlf not in (b"\r\n", b"\n\r", b"\n"):
+                            if crlf and not crlf.endswith(b"\n"):
+                                return None, (400, "Missing chunk CRLF")
+                    return b"".join(chunks), None
+
+                raw_len = self.headers.get("Content-Length", "0") or "0"
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    return None, (400, "Invalid Content-Length")
+                if length < 0:
+                    return None, (400, "Negative Content-Length")
+                if length > MAX_PAYLOAD_BYTES:
+                    return None, (413, "Payload Too Large")
+                return (self.rfile.read(length) if length > 0 else b""), None
 
             def _send_json(self, code: int, body: Any, headers: Optional[Dict[str, str]] = None) -> None:
                 raw = json.dumps(body, default=str).encode("utf-8") if body is not None else b""
@@ -462,16 +514,12 @@ class SilisMCPServer:
                 if path in ("/oauth/register", "/oauth/authorize", "/oauth/token", "/oauth/revoke") and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
-                    raw_len = self.headers.get("Content-Length", "0") or "0"
-                    try:
-                        length = int(raw_len)
-                    except ValueError:
-                        self._send_json(400, {"error": "invalid_request"})
+                    body_bytes, body_err = self._read_request_body()
+                    if body_err is not None or body_bytes is None:
+                        err_code, err_desc = body_err or (400, "invalid_request")
+                        print(f"[REMOTE-MCP] POST {path} -> {err_code} ({err_desc})", file=sys.stderr, flush=True)
+                        self._send_json(err_code, {"error": "invalid_request", "error_description": err_desc})
                         return
-                    if length < 0 or length > MAX_PAYLOAD_BYTES:
-                        self._send_json(413 if length > MAX_PAYLOAD_BYTES else 400, {"error": "invalid_request"})
-                        return
-                    body_bytes = self.rfile.read(length) if length > 0 else b""
                     if path == "/oauth/register":
                         try:
                             reg_in = json.loads(body_bytes.decode("utf-8") or "{}")
@@ -522,19 +570,14 @@ class SilisMCPServer:
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 
-                raw_len = self.headers.get("Content-Length", "0") or "0"
-                try:
-                    length = int(raw_len)
-                except ValueError:
-                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Content-Length"}})
+                raw, body_err = self._read_request_body()
+                if body_err is not None or raw is None:
+                    err_code, err_msg = body_err or (400, "Invalid request body")
+                    print(f"[REMOTE-MCP] POST {path} -> {err_code} ({err_msg})", file=sys.stderr, flush=True)
+                    self._send_json(err_code, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": err_msg}})
                     return
-                if length < 0:
-                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Negative Content-Length"}})
-                    return
-                if length > MAX_PAYLOAD_BYTES:
-                    self._send_json(413, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Payload Too Large"}})
-                    return
-                raw = self.rfile.read(length) if length > 0 else b"{}"
+                if not raw:
+                    raw = b"{}"
                 try:
                     payload = json.loads(raw.decode("utf-8"))
                 except Exception as exc:

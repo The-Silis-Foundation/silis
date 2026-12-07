@@ -509,6 +509,7 @@ responsibility for all security and operational risk.
                 "client_id": cid,
                 "redirect_uri": redir,
                 "code_challenge": challenge,
+                "scope": (form.get("scope") or "").strip(),
                 "resource": resource.strip().rstrip("/") if resource else self.expected_resource,
                 "expires_at": time.time() + 120.0,
             }
@@ -552,12 +553,15 @@ responsibility for all security and operational risk.
                 "expires_at": now + _REFRESH_TTL_S,
             }
         self._save_state_locked()
-        return {
+        tok_out: Dict[str, Any] = {
             "access_token": access_tok,
             "refresh_token": refresh_tok,
             "token_type": "Bearer",
             "expires_in": int(_TOKEN_TTL_S),
         }
+        if scope:
+            tok_out["scope"] = scope
+        return tok_out
 
     @staticmethod
     def _extract_client_auth(form: Dict[str, str], auth_header: str = "") -> Tuple[str, str]:
@@ -681,6 +685,7 @@ responsibility for all security and operational risk.
             tok_resp = self._mint_tokens_locked(
                 client_id=cid,
                 resource=rec.get("resource") or self.expected_resource,
+                scope=str(rec.get("scope") or ""),
                 redirect_uri=redir,
             )
         return 200, tok_resp

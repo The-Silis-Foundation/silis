@@ -52,6 +52,9 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
     def setUp(self) -> None:
         self._ctxs = []
         self._orig_cwd = os.getcwd()
+        self._orig_silis_home = os.environ.get("SILIS_HOME")
+        self._silis_home_tmp = tempfile.mkdtemp(prefix="silis_test_home_")
+        os.environ["SILIS_HOME"] = self._silis_home_tmp
 
     def tearDown(self) -> None:
         for ctx in self._ctxs:
@@ -62,6 +65,11 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
                 except Exception:
                     pass
                 ctx._pipeline = None
+        if self._orig_silis_home is None:
+            os.environ.pop("SILIS_HOME", None)
+        else:
+            os.environ["SILIS_HOME"] = self._orig_silis_home
+        shutil.rmtree(self._silis_home_tmp, ignore_errors=True)
         try:
             os.chdir(self._orig_cwd)
         except OSError:
@@ -1069,6 +1077,144 @@ class TestMCPSecurityAndFunnel(unittest.TestCase):
                 self.assertEqual(r_mcp3.status, 200)
                 r_mcp3.read()
                 c.close()
+            finally:
+                srv.stop()
+
+    def test_11_chunked_token_exchange_and_chatgpt_pkce_roundtrip(self) -> None:
+        import socket
+        with tempfile.TemporaryDirectory(prefix="silis_chunk_oauth_") as td:
+            ctx = SilisMCPContext(ide=None, remote_mode=True, remote_workspace_root=td)
+            self._ctxs.append(ctx)
+            oauth = LocalOAuth2Provider(
+                issuer="http://127.0.0.1:0",
+                state_path=os.path.join(td, "oauth_state.json"),
+            )
+            srv = SilisMCPServer(ctx, port=0, remote_mode=True, oauth_provider=oauth)
+            port = srv.start()
+            issuer = f"http://127.0.0.1:{port}"
+            oauth.issuer = issuer
+            oauth.expected_resource = f"{issuer}/mcp"
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                redir = "https://chatgpt.com/connector_platform_oauth_redirect"
+                c.request(
+                    "POST",
+                    "/oauth/register",
+                    body=json.dumps({
+                        "client_name": "ChatGPT",
+                        "redirect_uris": [redir],
+                        "token_endpoint_auth_method": "none",
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                r_reg = c.getresponse()
+                self.assertEqual(r_reg.status, 201)
+                cid = json.loads(r_reg.read().decode("utf-8"))["client_id"]
+
+                verifier = secrets.token_urlsafe(32)
+                challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+                q = urllib.parse.urlencode({
+                    "client_id": cid,
+                    "redirect_uri": redir,
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "scope": "mcp:tools",
+                    "state": "gpt_state_1",
+                    "resource": f"{issuer}/mcp",
+                })
+                c.request("GET", f"/oauth/authorize?{q}")
+                r_get = c.getresponse()
+                self.assertEqual(r_get.status, 200)
+                html_txt = r_get.read().decode("utf-8")
+                csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_txt).group(1)
+
+                c.request(
+                    "POST",
+                    "/oauth/authorize",
+                    body=urllib.parse.urlencode({
+                        "client_id": cid,
+                        "redirect_uri": redir,
+                        "response_type": "code",
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                        "scope": "mcp:tools",
+                        "state": "gpt_state_1",
+                        "resource": f"{issuer}/mcp",
+                        "pin": oauth.pin_digits,
+                        "csrf_token": csrf,
+                        "accept_risk": "on",
+                    }),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_post = c.getresponse()
+                self.assertEqual(r_post.status, 302)
+                loc = urllib.parse.urlparse(r_post.getheader("Location"))
+                qs = urllib.parse.parse_qs(loc.query)
+                self.assertEqual(qs["state"][0], "gpt_state_1")
+                self.assertEqual(qs["iss"][0], issuer)
+                code = qs["code"][0]
+                r_post.read()
+                c.close()
+
+                # Raw HTTP/1.1 chunked POST /oauth/token (no Content-Length, simulates Tailscale HTTP/2->1.1 proxy)
+                tok_form = urllib.parse.urlencode({
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "client_id": cid,
+                    "redirect_uri": redir,
+                    "code_verifier": verifier,
+                    "resource": f"{issuer}/mcp",
+                }).encode("utf-8")
+                mid = len(tok_form) // 2
+                c1, c2 = tok_form[:mid], tok_form[mid:]
+                chunked_body = (
+                    f"{len(c1):x}\r\n".encode("ascii") + c1 + b"\r\n"
+                    + f"{len(c2):x}\r\n".encode("ascii") + c2 + b"\r\n"
+                    + b"0\r\n\r\n"
+                )
+                raw_req = (
+                    f"POST /oauth/token HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Content-Type: application/x-www-form-urlencoded\r\n"
+                    f"Transfer-Encoding: chunked\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + chunked_body
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(raw_req)
+                    resp_raw = b""
+                    while True:
+                        buf = sock.recv(4096)
+                        if not buf:
+                            break
+                        resp_raw += buf
+                head_txt, body_txt = resp_raw.decode("utf-8").split("\r\n\r\n", 1)
+                self.assertIn("200 OK", head_txt)
+                tok_json = json.loads(body_txt)
+                self.assertEqual(tok_json["scope"], "mcp:tools")
+
+                # Chunked POST /mcp with Bearer token
+                mcp_body = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}).encode("utf-8")
+                mcp_chunked = f"{len(mcp_body):x}\r\n".encode("ascii") + mcp_body + b"\r\n0\r\n\r\n"
+                mcp_req = (
+                    f"POST /mcp HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Authorization: Bearer {tok_json['access_token']}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Transfer-Encoding: chunked\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii") + mcp_chunked
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(mcp_req)
+                    mcp_raw = b""
+                    while True:
+                        buf = sock.recv(4096)
+                        if not buf:
+                            break
+                        mcp_raw += buf
+                mcp_head, mcp_resp_body = mcp_raw.decode("utf-8").split("\r\n\r\n", 1)
+                self.assertIn("200 OK", mcp_head)
+                self.assertIn("tools", mcp_resp_body)
             finally:
                 srv.stop()
 
