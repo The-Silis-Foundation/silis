@@ -38,29 +38,41 @@ class SilisSchematic(QWidget):
 
     def ensure_engine(self):
         from PyQt6.QtGui import QGuiApplication
+        app = QGuiApplication.instance()
+        plat = QGuiApplication.platformName() if app else ""
+        desktop_plat = plat.lower() in ("xcb", "wayland", "wayland-egl", "cocoa", "windows")
         is_offscreen = (
             os.environ.get("SILIS_HEADLESS_TEST") == "1"
-            or (QGuiApplication.instance() and QGuiApplication.platformName() == "offscreen")
-            or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+            or (plat.lower() == "offscreen")
+            or (not desktop_plat and os.environ.get("QT_QPA_PLATFORM") == "offscreen")
         )
         if is_offscreen:
+            print(
+                f"[UI-TRACE] SilisSchematic.ensure_engine skipped (is_offscreen=True, platform={plat!r}, "
+                f"SILIS_HEADLESS_TEST={os.environ.get('SILIS_HEADLESS_TEST')!r}, "
+                f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM')!r})",
+                file=sys.stderr,
+                flush=True,
+            )
             return None
         if self.fast_view is not None:
             return self.fast_view
         if schematic_engine:
             try:
                 self.fast_view = schematic_engine.SchematicViewerCore()
-                html_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "digitaljs.html"))
-                self.fast_view.init_url(html_path)
                 ptr = self.fast_view.get_ptr()
                 self.native_fast_view = sip.wrapinstance(ptr, QWebEngineView)
+                self.stack.addWidget(self.native_fast_view)
+                self.stack.setCurrentWidget(self.native_fast_view)
                 self.native_fast_view.installEventFilter(self)
                 self.native_fast_view.titleChanged.connect(self._on_title_changed)
                 if hasattr(self.native_fast_view, "loadFinished"):
                     self.native_fast_view.loadFinished.connect(self._on_engine_load_finished)
+                    self._start_engine_readiness_fallback()
                 else:
                     self._engine_loaded = True
-                self.stack.addWidget(self.native_fast_view)
+                html_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "digitaljs.html"))
+                self.fast_view.init_url(html_path)
             except Exception as e:
                 self.fast_view = None
                 self.native_fast_view = QLabel(f"Schematic Engine offline: {e}")
@@ -110,8 +122,58 @@ class SilisSchematic(QWidget):
         self.svg_scene.addItem(item)
         self.svg_view.fitInView(self.svg_scene.itemsBoundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
 
+    def _start_engine_readiness_fallback(self):
+        if getattr(self, "_engine_loaded", False) or getattr(self, "_engine_poll_timer", None) is not None:
+            return
+        self._engine_poll_ticks = 0
+        timer = QTimer(self)
+        timer.setInterval(600)
+        timer.timeout.connect(self._poll_engine_readiness)
+        self._engine_poll_timer = timer
+        timer.start()
+
+    def _stop_engine_readiness_fallback(self):
+        timer = getattr(self, "_engine_poll_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+            self._engine_poll_timer = None
+
+    def _poll_engine_readiness(self):
+        if getattr(self, "_engine_loaded", False):
+            self._stop_engine_readiness_fallback()
+            return
+        self._engine_poll_ticks = getattr(self, "_engine_poll_ticks", 0) + 1
+        view = getattr(self, "native_fast_view", None)
+        if view is None or self._engine_poll_ticks > 9:
+            self._stop_engine_readiness_fallback()
+            return
+        prog = getattr(view, "loadProgress", None)
+        if callable(prog):
+            try:
+                if prog() == 100:
+                    self._on_engine_load_finished(True)
+                    return
+            except Exception:
+                pass
+        page_fn = getattr(view, "page", None)
+        if callable(page_fn):
+            try:
+                page = page_fn()
+                if page is not None and hasattr(page, "runJavaScript"):
+                    page.runJavaScript(
+                        "Boolean(typeof window.loadCircuit === 'function' || document.readyState === 'complete')",
+                        lambda ok: self._on_engine_load_finished(True) if ok else None,
+                    )
+            except Exception:
+                pass
+
     def _on_engine_load_finished(self, ok):
         self._engine_loaded = bool(ok)
+        if self._engine_loaded:
+            self._stop_engine_readiness_fallback()
         if ok and getattr(self, "_pending_load", None):
             QTimer.singleShot(100, self._flush_pending_load)
 
@@ -170,46 +232,69 @@ class SilisSchematic(QWidget):
         )
         try:
             self.ensure_engine()
-            if schematic_engine and self.fast_view:
-                if not getattr(self, "_engine_loaded", False):
-                    self._pending_load = (path, module, mode)
-                    print(
-                        f"[UI-TRACE] SilisSchematic.load_json DEFERRED (engine not loaded) path={path!r} top_m={module!r}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    return
+            if getattr(self, "native_fast_view", None) is not None:
                 self.stack.setCurrentWidget(self.native_fast_view)
-                self.fast_view.clear()
-                if not (os.path.exists(path) and path.endswith(".json")):
+            if not (schematic_engine and self.fast_view):
+                print(
+                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=no_fast_view path={path!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+            if not getattr(self, "_engine_loaded", False):
+                self._pending_load = (path, module, mode)
+                print(
+                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=deferred_pending_load path={path!r} top_m={module!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+            self.fast_view.clear()
+            if not (os.path.exists(path) and path.endswith(".json")):
+                print(
+                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=invalid_json path={path!r}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+            mod_keys = []
+            cells_count = 0
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as _mf:
+                    _data = json.load(_mf) or {}
+                _mods = _data.get("modules")
+                if not isinstance(_mods, dict) or not _mods:
                     print(
-                        f"[UI-TRACE] SilisSchematic.load_json SKIPPED (missing/non-json) path={path!r}",
+                        f"[UI-TRACE] SilisSchematic.load_json EXIT reason=invalid_json path={path!r}",
                         file=sys.stderr,
                         flush=True,
                     )
                     return
-                resolved_mod = self._resolve_top_module_from_json(path, module)
-                mod_keys = []
-                try:
-                    with open(path, "r", encoding="utf-8", errors="ignore") as _mf:
-                        mod_keys = list((json.load(_mf) or {}).get("modules", {}).keys())
-                except Exception:
-                    pass
+                mod_keys = list(_mods.keys())
+            except Exception:
                 print(
-                    f"[UI-TRACE] SilisSchematic.load_json DISPATCH path={path!r} module={resolved_mod!r} "
-                    f"mode={mode!r} json_modules_keys={mod_keys!r} fast_view_type={type(self.fast_view).__name__}",
+                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=invalid_json path={path!r}",
                     file=sys.stderr,
                     flush=True,
                 )
-                self.fast_view.load_json(path, resolved_mod, mode)
-                self.fast_view.fit_in_view()
-                vis2, sz2, p_vis2 = self._trace_geom()
-                print(
-                    f"[UI-TRACE] SilisSchematic.load_json EXIT path={path!r} top_m={resolved_mod!r} "
-                    f"visible={vis2} size={sz2} parent_visible={p_vis2}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                return
+            resolved_mod = self._resolve_top_module_from_json(path, module)
+            cells_count = len((_mods.get(resolved_mod) or {}).get("cells") or {})
+            print(
+                f"[UI-TRACE] SilisSchematic.load_json DISPATCH path={path!r} module={resolved_mod!r} "
+                f"mode={mode!r} json_modules_keys={mod_keys!r} fast_view_type={type(self.fast_view).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+            self.fast_view.load_json(path, resolved_mod, mode)
+            self.fast_view.fit_in_view()
+            vis2, sz2, p_vis2 = self._trace_geom()
+            print(
+                f"[UI-TRACE] SilisSchematic.load_json EXIT reason=loaded_ok(mod={resolved_mod}, cells={cells_count}) "
+                f"path={path!r} visible={vis2} size={sz2} parent_visible={p_vis2}",
+                file=sys.stderr,
+                flush=True,
+            )
         except Exception as exc:
             print(f"[UI-TRACE] SilisSchematic.load_json ERROR: {exc}", file=sys.stderr, flush=True)
             raise

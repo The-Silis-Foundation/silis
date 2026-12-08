@@ -1019,7 +1019,11 @@ class SilisIDE(QMainWindow):
         self.project_path = self.cwd
         self.project_config = None; self.active_pdk = None
         self.agent_mode = bool(agent_mode)
-        self.headless = bool(headless or agent_mode or os.environ.get("SILIS_HEADLESS_TEST") == "1")
+        self.headless = bool(
+            headless
+            or os.environ.get("SILIS_HEADLESS_TEST") == "1"
+            or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+        )
         self._agent_view_state = {"world": 0, "subview": "editor", "artifact": None, "heatmap": None}
         self.pdk_mgr = PDKManager()
 
@@ -1405,7 +1409,7 @@ class SilisIDE(QMainWindow):
             pass
         # Only ask if the backend is actually running/dirty
         if self.backend_widget.proc and self.backend_widget.proc.state() == QProcess.ProcessState.Running:
-            if getattr(self, "headless", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
+            if getattr(self, "headless", False) or getattr(self, "agent_mode", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
                 try:
                     if hasattr(self.backend_widget, "shutdown_backend"):
                         self.backend_widget.shutdown_backend()
@@ -2236,14 +2240,28 @@ class SilisIDE(QMainWindow):
         cur_state = getattr(self, "_agent_view_state", {}) or {}
         cur_art = cur_state.get("artifact")
         cur_sub = (cur_state.get("subview") or "").lower().strip()
+        effective_v = (getattr(self, "_agent_subview", None) or cur_sub or "active").lower().strip() if v == "active" else v
+        if effective_v == "active" and self.stack.currentIndex() == 0 and hasattr(self, "tab_compile") and hasattr(self.tab_compile, "bottom_tabs"):
+            cur_bottom = self.tab_compile.bottom_tabs.currentWidget()
+            if cur_bottom is getattr(self, "tab_schem", None):
+                effective_v = "schematic"
+            elif cur_bottom is getattr(self, "tab_waves", None):
+                effective_v = "waveform"
         if v in ("layout", "layers", "fast_layout", "heatmap"):
             if cur_sub != v or (heatmap and cur_state.get("heatmap") != heatmap):
                 self.route_agent_context(1, v, artifact_path=cur_art, heatmap=heatmap)
         elif v in ("gds3d", "3d", "gds"):
             if cur_sub not in ("gds3d", "gds", "3d"):
                 self.route_agent_context(1, "gds3d", artifact_path=cur_art)
-        elif v in ("waveform", "waves", "schematic", "schem", "editor", "log"):
-            if cur_sub != v:
+        elif v in ("waveform", "waves", "verif", "schematic", "schem", "editor", "log"):
+            already_visible = False
+            if self.stack.currentIndex() == 0 and hasattr(self, "tab_compile") and hasattr(self.tab_compile, "bottom_tabs"):
+                cur_bottom = self.tab_compile.bottom_tabs.currentWidget()
+                if v in ("schematic", "schem") and cur_bottom is getattr(self, "tab_schem", None):
+                    already_visible = True
+                elif v in ("waveform", "waves", "verif") and cur_bottom is getattr(self, "tab_waves", None):
+                    already_visible = True
+            if not already_visible and cur_sub != v:
                 self.route_agent_context(0, v)
         elif heatmap and hasattr(self, "backend_widget"):
             self.route_agent_context(1, "heatmap", artifact_path=cur_art, heatmap=heatmap)
@@ -2258,13 +2276,13 @@ class SilisIDE(QMainWindow):
             else:
                 target_widget = cur_tab
         elif self.stack.currentIndex() == 0 and hasattr(self, "tab_compile"):
-            if v in ("waveform", "waves"):
+            if effective_v in ("waveform", "waves", "verif"):
                 target_widget = getattr(self, "tab_waves", target_widget)
-            elif v in ("schematic", "schem"):
+            elif effective_v in ("schematic", "schem"):
                 target_widget = getattr(self, "tab_schem", target_widget)
-            elif v == "editor":
+            elif effective_v == "editor":
                 target_widget = getattr(self.tab_compile, "editor", target_widget)
-            elif v in ("log", "logs"):
+            elif effective_v in ("log", "logs"):
                 target_widget = getattr(self.tab_compile, "log_view", target_widget)
 
         # Wait for async OpenDB / GDS3D geometry worker threads (< _run_gui 15s timeout) and flush queued paint slots
@@ -2549,7 +2567,7 @@ class SilisIDE(QMainWindow):
             flatten=bool(getattr(self, "synth_flatten", False)),
         )
 
-        if getattr(self, "headless", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
+        if getattr(self, "headless", False) or getattr(self, "agent_mode", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
             bypass_prompt = True
 
         if not bypass_prompt:
@@ -2887,7 +2905,7 @@ class SilisIDE(QMainWindow):
         # Processor Allocation Dialog (ask user if not remembered in session)
         avail_cpus = os.cpu_count() or 4
         if not hasattr(self, '_allocated_sim_cpus') or not self._allocated_sim_cpus:
-            if getattr(self, "headless", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
+            if getattr(self, "headless", False) or getattr(self, "agent_mode", False) or os.environ.get("SILIS_HEADLESS_TEST") == "1":
                 self._allocated_sim_cpus = min(avail_cpus, 4)
             else:
                 cores, ok = QInputDialog.getInt(
@@ -3566,7 +3584,7 @@ class SilisIDE(QMainWindow):
             if self._discover_latest_waveform(self.cwd):
                 self.load_and_show_waveform()
         except Exception as e:
-            if not getattr(self, "headless", False):
+            if not (getattr(self, "headless", False) or getattr(self, "agent_mode", False)):
                 QMessageBox.critical(self, "Error", f"Failed to load project:\n{e}")
             else:
                 self.log_system(f"Failed to load project: {e}", "ERR")
@@ -4373,7 +4391,7 @@ class SilisIDE(QMainWindow):
                     elif hasattr(self.backend_widget, 'term_log'):
                         self.backend_widget.term_log.append(str(content))
             elif tag == "[BACKEND_GDS_DONE]":
-                if not getattr(self, "headless", False):
+                if not (getattr(self, "headless", False) or getattr(self, "agent_mode", False)):
                     QMessageBox.information(self, "GDS Generation Complete", f"GDS layout successfully exported to:\n\n{content}")
                 else:
                     print(f"[BACKEND_GDS_DONE] GDS layout successfully exported to: {content}")

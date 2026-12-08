@@ -73,12 +73,23 @@ class SharedWebEngineManager:
             print(f"[UI-TRACE] SharedWebEngineManager.get_view unavailable: {_WEBENGINE_IMPORT_ERROR}", file=_sys.stderr, flush=True)
             return None
         from PyQt6.QtGui import QGuiApplication
+        app = QGuiApplication.instance()
+        plat = QGuiApplication.platformName() if app else ""
+        desktop_plat = plat.lower() in ("xcb", "wayland", "wayland-egl", "cocoa", "windows")
         is_offscreen = (
             os.environ.get("SILIS_HEADLESS_TEST") == "1"
-            or (QGuiApplication.instance() and QGuiApplication.platformName() == "offscreen")
-            or os.environ.get("QT_QPA_PLATFORM") == "offscreen"
+            or (plat.lower() == "offscreen")
+            or (not desktop_plat and os.environ.get("QT_QPA_PLATFORM") == "offscreen")
         )
         if is_offscreen:
+            import sys as _sys
+            print(
+                f"[UI-TRACE] SharedWebEngineManager.get_view skipped (is_offscreen=True, platform={plat!r}, "
+                f"SILIS_HEADLESS_TEST={os.environ.get('SILIS_HEADLESS_TEST')!r}, "
+                f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM')!r})",
+                file=_sys.stderr,
+                flush=True,
+            )
             return None
         if self._view is None:
             try:
