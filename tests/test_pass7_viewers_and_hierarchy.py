@@ -216,7 +216,7 @@ class TestPass7UnifiedQueueAndSharedWebEngine(unittest.TestCase):
                 f.write("$timescale 1ns $end\n#0\n")
             sjson = os.path.join(bdir, "structural_top.json")
             with open(sjson, "w", encoding="utf-8") as f:
-                json.dump({"modules": {"top": {"attributes": {"top": "00000000000000000000000000000001"}}}}, f)
+                json.dump({"creator": "Yosys", "modules": {"top": {"ports": {}, "cells": {}, "attributes": {"top": "00000000000000000000000000000001"}}}}, f)
             rpt_p = os.path.join(tmp, "verification_report.md")
             with open(rpt_p, "w", encoding="utf-8") as f:
                 f.write("# Report\n")

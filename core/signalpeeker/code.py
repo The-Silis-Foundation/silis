@@ -242,15 +242,19 @@ class SignalPeeker(QWidget):
 
     def ensure_viewer(self):
         web_mgr = SharedWebEngineManager.get_instance()
-        view = web_mgr.attach_to(self.web_container, "rohd_wave_viewer")
+        wc = self.__dict__.get("web_container")
+        view = web_mgr.attach_to(wc, "rohd_wave_viewer") if wc is not None else web_mgr.get_view()
+        if view is not None:
+            self.web_view = view
         if self._is_initialized:
-            return
+            return view
         if view:
             url = self._server.get_url()
             if url:
                 view.setUrl(QUrl(url))
                 self._is_initialized = True
                 view.loadFinished.connect(self._on_page_loaded)
+        return view
 
     def _on_page_loaded(self, ok):
         self._page_loaded = bool(ok)
@@ -550,11 +554,16 @@ class SignalPeeker(QWidget):
         if not path or not os.path.isfile(path):
             print(f"[UI-TRACE] SignalPeeker._send_vcd_to_webview SKIPPED (missing file) path={path!r}", file=_sys.stderr, flush=True)
             return
+        if not self.__dict__.get("_is_initialized", False) and hasattr(self, "ensure_viewer"):
+            try:
+                self.ensure_viewer()
+            except Exception:
+                pass
         web_mgr = SharedWebEngineManager.get_instance()
         wc = self.__dict__.get("web_container")
-        view = web_mgr.attach_to(wc, "rohd_wave_viewer") if wc is not None else web_mgr.get_view()
-        if not view:
-            view = web_mgr.get_view()
+        view = (web_mgr.attach_to(wc, "rohd_wave_viewer") if wc is not None else web_mgr.get_view()) or self.__dict__.get("web_view") or web_mgr.get_view()
+        if view is not None:
+            self.web_view = view
         if not view:
             self._pending_vcd_path = path
             print(f"[UI-TRACE] SignalPeeker._send_vcd_to_webview DEFERRED (no WebEngine view) path={path!r}", file=_sys.stderr, flush=True)

@@ -1728,6 +1728,28 @@ class SilisIDE(QMainWindow):
         cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
         return cands[0]
 
+    @staticmethod
+    def _is_valid_yosys_schematic_json(path: str) -> bool:
+        if not path or not os.path.isfile(path) or not path.lower().endswith(".json"):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return False
+            mods = data.get("modules")
+            if not isinstance(mods, dict) or not mods:
+                return False
+            creator = str(data.get("creator", "") or "").lower()
+            if "yosys" in creator:
+                return True
+            return any(
+                isinstance(m, dict) and ("ports" in m or "cells" in m)
+                for m in mods.values()
+            )
+        except Exception:
+            return False
+
     def _discover_latest_schematic(self, proj_root, top_module):
         if not proj_root or not os.path.isdir(proj_root):
             return None
@@ -1736,15 +1758,14 @@ class SilisIDE(QMainWindow):
         if os.path.isdir(build_dir):
             if top_module:
                 exact = os.path.join(build_dir, f"structural_{top_module}.json")
-                if os.path.isfile(exact) and os.path.getsize(exact) > 0:
+                if SilisIDE._is_valid_yosys_schematic_json(exact):
                     return exact
             try:
                 struct_cands = [
                     os.path.join(build_dir, fn)
                     for fn in os.listdir(build_dir)
                     if fn.startswith("structural_") and fn.lower().endswith(".json")
-                    and os.path.isfile(os.path.join(build_dir, fn))
-                    and os.path.getsize(os.path.join(build_dir, fn)) > 0
+                    and SilisIDE._is_valid_yosys_schematic_json(os.path.join(build_dir, fn))
                 ]
                 if struct_cands:
                     struct_cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
@@ -1752,17 +1773,17 @@ class SilisIDE(QMainWindow):
             except OSError:
                 pass
 
-        ignored_json = {"fps_spec.json", "compile_commands.json"}
+        # Priority 2: Verified Yosys schematic JSONs in results/ or netlist/ (never arbitrary reports/*.json)
         json_cands = []
-        for sub in ("results", "netlist", "reports", ""):
-            d = os.path.join(proj_root, sub) if sub else proj_root
+        for sub in ("results", "netlist"):
+            d = os.path.join(proj_root, sub)
             if os.path.isdir(d):
                 try:
                     for fn in os.listdir(d):
                         low = fn.lower()
-                        if low.endswith(".json") and not fn.startswith(".") and low not in ignored_json:
+                        if low.endswith(".json") and not fn.startswith("."):
                             p = os.path.join(d, fn)
-                            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                            if SilisIDE._is_valid_yosys_schematic_json(p):
                                 json_cands.append(p)
                 except OSError:
                     pass
@@ -1775,28 +1796,6 @@ class SilisIDE(QMainWindow):
                 reverse=True,
             )
             return json_cands[0]
-
-        netlist_cands = []
-        for sub in ("results", "netlist"):
-            d = os.path.join(proj_root, sub)
-            if os.path.isdir(d):
-                try:
-                    for fn in os.listdir(d):
-                        if fn.lower().endswith(("_synth.v", "_netlist.v")):
-                            p = os.path.join(d, fn)
-                            if os.path.isfile(p) and os.path.getsize(p) > 0:
-                                netlist_cands.append(p)
-                except OSError:
-                    pass
-        if netlist_cands:
-            netlist_cands.sort(key=lambda p: os.stat(p).st_mtime_ns, reverse=True)
-            return netlist_cands[0]
-
-        for ext in (".v", ".sv"):
-            for sub in ("rtl", "source", ""):
-                cand = os.path.join(proj_root, sub, f"{top_module}{ext}") if sub else os.path.join(proj_root, f"{top_module}{ext}")
-                if os.path.isfile(cand):
-                    return cand
         return None
 
     def _trace_ui_state(self, tag, path=None):
@@ -4403,7 +4402,7 @@ class SilisIDE(QMainWindow):
                 try:
                     if hasattr(self, "switch_world"):
                         self.switch_world(0)
-                    if content and isinstance(content, str) and os.path.isfile(content) and content.lower().endswith(".json"):
+                    if content and isinstance(content, str) and SilisIDE._is_valid_yosys_schematic_json(content):
                         tc = getattr(self, "tab_compile", None)
                         schem_w = getattr(self, "tab_schem", None) or (getattr(tc, "schem_view", None) if tc else None)
                         if tc is not None and hasattr(tc, "show_schematic"):

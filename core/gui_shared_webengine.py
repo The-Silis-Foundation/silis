@@ -6,10 +6,14 @@ try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
     from PyQt6.QtWebEngineCore import QWebEnginePage
     _WEBENGINE_AVAILABLE = True
-except (ImportError, Exception):
+    _WEBENGINE_IMPORT_ERROR = None
+except Exception as _we_exc:
+    import sys as _sys
     _WEBENGINE_AVAILABLE = False
+    _WEBENGINE_IMPORT_ERROR = _we_exc
     QWebEngineView = None
     QWebEnginePage = None
+    print(f"[UI-TRACE] SharedWebEngineManager QtWebEngine import failed: {_we_exc}", file=_sys.stderr, flush=True)
 
 
 if _WEBENGINE_AVAILABLE and QWebEnginePage is not None:
@@ -65,6 +69,8 @@ class SharedWebEngineManager:
 
     def get_view(self):
         if not _WEBENGINE_AVAILABLE:
+            import sys as _sys
+            print(f"[UI-TRACE] SharedWebEngineManager.get_view unavailable: {_WEBENGINE_IMPORT_ERROR}", file=_sys.stderr, flush=True)
             return None
         from PyQt6.QtGui import QGuiApplication
         is_offscreen = (
@@ -83,6 +89,8 @@ class SharedWebEngineManager:
                         self._page.message_handlers.append(h)
                 self._view.setPage(self._page)
             except Exception as e:
+                import sys as _sys
+                print(f"[UI-TRACE] SharedWebEngineManager.get_view init failed: {e}", file=_sys.stderr, flush=True)
                 self._view = None
         return self._view
 

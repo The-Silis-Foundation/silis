@@ -315,8 +315,17 @@ class SchematicTab(QWidget):
         elif path.endswith(".json"):   # covers both .json and .hier.json
             import json
             try:
-                with open(path, 'r') as f:
+                with open(path, 'r', encoding='utf-8', errors='ignore') as f:
                     data = json.load(f)
+                mods = data.get("modules") if isinstance(data, dict) else None
+                if not isinstance(mods, dict) or not mods:
+                    print(
+                        f"[UI-TRACE] Invalid schematic JSON (missing 'modules'), invoking Yosys engine: path={path!r}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self.invoke_engine(module, mode)
+                    return
                 
                 # Apply current theme to WebEngine
                 if hasattr(self.view, 'fast_view') and self.view.fast_view is not None:
