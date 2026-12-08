@@ -86,12 +86,8 @@ class YosysStructuralWorker(QThread):
                 f.write(f"dfflibmap -liberty {self.pdk_lib}\n")
                 f.write(f"abc -liberty {self.pdk_lib}\n")
             else:
-                # Hierarchical block mode: keep instantiated submodules intact without flatten/techmap/abc/fsm/memory_map
-                f.write("proc_clean\n")
-                f.write("proc_rmdead\n")
-                f.write("proc_prune\n")
-                f.write("proc_mux\n")
-                f.write("proc_dff\n")
+                # Hierarchical block mode: full proc handles async resets without flatten/techmap/abc/fsm/memory_map
+                f.write("proc\n")
                 f.write("opt_clean\n")
             f.write(f"write_json {out_path}\n")
             
@@ -111,4 +107,7 @@ class YosysStructuralWorker(QThread):
             self.log.emit(f"Block Diagram Ready ({target_mod}).", "INFO")
             self.finished.emit(out_path, target_mod, self.mode)
         else:
+            import sys as _sys
+            y_out = process.readAllStandardOutput().data().decode("utf-8", errors="replace") if hasattr(process, "readAllStandardOutput") else ""
+            print(f"[UI-TRACE] YosysStructuralWorker FAILED exit={process.exitCode()} stderr={y_out!r}", file=_sys.stderr, flush=True)
             self.log.emit("Yosys synthesis failed.", "ERR")

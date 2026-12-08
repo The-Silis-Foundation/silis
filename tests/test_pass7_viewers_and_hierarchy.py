@@ -157,8 +157,7 @@ class TestPass7SchematicRoutingAndHierarchy(unittest.TestCase):
             with open(ys_path, "r", encoding="utf-8") as f:
                 ys = f.read()
             self.assertIn("hierarchy -check -top top", ys)
-            self.assertIn("proc_clean", ys)
-            self.assertIn("proc_dff", ys)
+            self.assertIn("proc\n", ys)
             self.assertIn("opt_clean", ys)
             for forbidden in ("flatten", "techmap", "abc", "memory_map", "prep "):
                 self.assertNotIn(forbidden, ys)

@@ -366,6 +366,8 @@ class SilisMCPContext:
                 cur = os.path.realpath(getattr(self.ide, "cwd", "") or "")
                 if cur != os.path.realpath(proj_root):
                     self.ide.open_project(proj_root)
+            if hasattr(self.ide, "switch_world"):
+                self.ide.switch_world(0)
             if target_pdk and hasattr(self.ide, "set_active_pdk"):
                 cur_pdk = getattr(self.ide, "active_pdk", None)
                 cur_name = cur_pdk.get("name") if isinstance(cur_pdk, dict) else (str(cur_pdk) if cur_pdk else "")
@@ -845,6 +847,7 @@ class SilisMCPContext:
                 cand_dir_real = os.path.realpath(cand_s) if os.path.exists(cand_s) else None
                 cur_root_real = os.path.realpath(self._project.root_dir)
                 if (cand_dir_real and cand_dir_real == cur_root_real) or cand_s == getattr(self._project, "name", None):
+                    self._sync_ide_project(self._project.root_dir, self._project.pdk)
                     return self._envelope("project_load", t0, {"project": self._project.to_dict(), **self._project_hygiene_meta(self._project)})
             if self._project is not None:
                 _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"

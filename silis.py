@@ -1799,6 +1799,31 @@ class SilisIDE(QMainWindow):
                     return cand
         return None
 
+    def _trace_ui_state(self, tag, path=None):
+        try:
+            tc = getattr(self, "tab_compile", None)
+            ide_vis = self.isVisible() if hasattr(self, "isVisible") else None
+            tc_vis = tc.isVisible() if (tc is not None and hasattr(tc, "isVisible")) else None
+            bt = getattr(tc, "bottom_tabs", None) if tc is not None else None
+            bt_idx = bt.currentIndex() if (bt is not None and hasattr(bt, "currentIndex")) else None
+            sc = getattr(tc, "schem_container", None) if tc is not None else None
+            sc_vis = sc.isVisible() if (sc is not None and hasattr(sc, "isVisible")) else None
+            sc_sz = (sc.width(), sc.height()) if (sc is not None and hasattr(sc, "width")) else None
+            wv = getattr(self, "tab_waves", None) or (getattr(tc, "wave_view", None) if tc is not None else None)
+            wv_sz = (wv.width(), wv.height()) if (wv is not None and hasattr(wv, "width")) else None
+            top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
+            ex = os.path.exists(path) if (path and isinstance(path, str)) else None
+            print(
+                f"[UI-TRACE] {tag} cwd={getattr(self, 'cwd', None)!r} path={path!r} exists={ex} "
+                f"top_mod={top_m!r} ide_vis={ide_vis} tab_compile_vis={tc_vis} bottom_idx={bt_idx} "
+                f"schem_vis={sc_vis} schem_sz={sc_sz} wave_sz={wv_sz}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            import traceback as _tb
+            _tb.print_exc(file=sys.stderr)
+
     def load_and_show_waveform(self, vcd_path=None):
         """Thread-safe canonical loader that discovers/loads a .vcd/.fst and expands the Waveform pane."""
         try:
@@ -1806,19 +1831,13 @@ class SilisIDE(QMainWindow):
             if app is not None and QThread.currentThread() != self.thread():
                 self._mcp_load_wave_signal.emit(vcd_path)
                 return
-        except Exception as exc:
-            print(f"[UI-TRACE] load_and_show_waveform thread-check error: {exc}", file=sys.stderr, flush=True)
+        except Exception:
+            import traceback as _tb
+            _tb.print_exc(file=sys.stderr)
 
         tc = getattr(self, "tab_compile", None)
         wave_w = getattr(self, "tab_waves", None) or (getattr(tc, "wave_view", None) if tc else None)
-        w_vis = wave_w.isVisible() if (wave_w is not None and hasattr(wave_w, "isVisible")) else None
-        w_sz = (wave_w.width(), wave_w.height()) if (wave_w is not None and hasattr(wave_w, "width")) else None
-        p_vis = tc.bottom_tabs.isVisible() if (tc is not None and hasattr(tc, "bottom_tabs") and hasattr(tc.bottom_tabs, "isVisible")) else None
-        print(
-            f"[UI-TRACE] load_and_show_waveform ENTER path={vcd_path!r} visible={w_vis} size={w_sz} parent_visible={p_vis}",
-            file=sys.stderr,
-            flush=True,
-        )
+        SilisIDE._trace_ui_state(self, "load_and_show_waveform ENTER", vcd_path)
 
         try:
             proj_root = getattr(self, "cwd", None)
@@ -1848,6 +1867,7 @@ class SilisIDE(QMainWindow):
                     if q is not None and qt is not None and qt.isActive():
                         q.put(("LOAD_WAVES", os.path.abspath(vcd_path)))
                         wave_w._loaded_wave_cache = cache_key
+                        SilisIDE._trace_ui_state(self, "load_and_show_waveform QUEUED", vcd_path)
                         return
                     if hasattr(wave_w, "load_file"):
                         wave_w.load_file(vcd_path)
@@ -1873,16 +1893,10 @@ class SilisIDE(QMainWindow):
             if hasattr(self, "act_view_waveform"):
                 self.act_view_waveform.setChecked(True)
 
-            w_vis2 = wave_w.isVisible() if (wave_w is not None and hasattr(wave_w, "isVisible")) else None
-            w_sz2 = (wave_w.width(), wave_w.height()) if (wave_w is not None and hasattr(wave_w, "width")) else None
-            p_vis2 = tc.bottom_tabs.isVisible() if (tc is not None and hasattr(tc, "bottom_tabs") and hasattr(tc.bottom_tabs, "isVisible")) else None
-            print(
-                f"[UI-TRACE] load_and_show_waveform EXIT path={vcd_path!r} visible={w_vis2} size={w_sz2} parent_visible={p_vis2}",
-                file=sys.stderr,
-                flush=True,
-            )
-        except Exception as exc:
-            print(f"[UI-TRACE] load_and_show_waveform ERROR: {exc}", file=sys.stderr, flush=True)
+            SilisIDE._trace_ui_state(self, "load_and_show_waveform EXIT", vcd_path)
+        except Exception:
+            import traceback as _tb
+            _tb.print_exc(file=sys.stderr)
             raise
 
     def load_and_show_schematic(self, netlist_or_json_path=None):
@@ -1892,21 +1906,14 @@ class SilisIDE(QMainWindow):
             if app is not None and QThread.currentThread() != self.thread():
                 self._mcp_load_schem_signal.emit(netlist_or_json_path)
                 return
-        except Exception as exc:
-            print(f"[UI-TRACE] load_and_show_schematic thread-check error: {exc}", file=sys.stderr, flush=True)
+        except Exception:
+            import traceback as _tb
+            _tb.print_exc(file=sys.stderr)
 
         tc = getattr(self, "tab_compile", None)
         schem_w = getattr(self, "tab_schem", None) or (getattr(tc, "schem_view", None) if tc else None)
         top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
-        s_vis = schem_w.isVisible() if (schem_w is not None and hasattr(schem_w, "isVisible")) else None
-        s_sz = (schem_w.width(), schem_w.height()) if (schem_w is not None and hasattr(schem_w, "width")) else None
-        p_vis = tc.schem_container.isVisible() if (tc is not None and hasattr(tc, "schem_container") and hasattr(tc.schem_container, "isVisible")) else None
-        print(
-            f"[UI-TRACE] load_and_show_schematic ENTER path={netlist_or_json_path!r} top_m={top_m!r} "
-            f"visible={s_vis} size={s_sz} parent_visible={p_vis}",
-            file=sys.stderr,
-            flush=True,
-        )
+        SilisIDE._trace_ui_state(self, "load_and_show_schematic ENTER", netlist_or_json_path)
 
         try:
             proj_root = getattr(self, "cwd", None)
@@ -1923,6 +1930,7 @@ class SilisIDE(QMainWindow):
             qt = getattr(self, "queue_timer", None)
             if q is not None and qt is not None and qt.isActive():
                 q.put(("LOAD_SCHEMATIC", netlist_or_json_path or top_m))
+                SilisIDE._trace_ui_state(self, "load_and_show_schematic QUEUED", netlist_or_json_path)
                 return
 
             # Auto-resolve top_m from Yosys JSON if missing or mismatched
@@ -4373,52 +4381,70 @@ class SilisIDE(QMainWindow):
 
             # Existing Routing...
             elif tag == "LOAD_WAVES":
-                self.tab_waves.load_file(content)
-                if hasattr(self.tab_compile, 'bottom_tabs'):
-                    self.tab_compile.bottom_tabs.setCurrentIndex(2) # Switch bottom tab to Waveform
-                if hasattr(self.tab_compile, 'right_split'):
-                    rs = self.tab_compile.right_split.sizes()
-                    if len(rs) == 2 and (rs[1] < 220 or sum(rs) <= 0):
-                        tot = max(sum(rs), 800)
-                        self.tab_compile.right_split.setSizes([max(200, int(tot * 0.70)), max(220, int(tot * 0.30))])
-                if hasattr(self, "act_view_waveform"):
-                    self.act_view_waveform.setChecked(True)
+                SilisIDE._trace_ui_state(self, "process_queue.LOAD_WAVES ENTER", content)
+                try:
+                    self.tab_waves.load_file(content)
+                    if hasattr(self.tab_compile, 'bottom_tabs'):
+                        self.tab_compile.bottom_tabs.setCurrentIndex(2) # Switch bottom tab to Waveform
+                    if hasattr(self.tab_compile, 'right_split'):
+                        rs = self.tab_compile.right_split.sizes()
+                        if len(rs) == 2 and (rs[1] < 220 or sum(rs) <= 0):
+                            tot = max(sum(rs), 800)
+                            self.tab_compile.right_split.setSizes([max(200, int(tot * 0.70)), max(220, int(tot * 0.30))])
+                    if hasattr(self, "act_view_waveform"):
+                        self.act_view_waveform.setChecked(True)
+                except Exception:
+                    import traceback as _tb
+                    _tb.print_exc(file=sys.stderr)
+                SilisIDE._trace_ui_state(self, "process_queue.LOAD_WAVES EXIT", content)
 
             elif tag == "LOAD_SCHEMATIC":
-                if hasattr(self, "switch_world"):
-                    self.switch_world(0)
-                if content and isinstance(content, str) and os.path.isfile(content) and content.lower().endswith(".json"):
-                    tc = getattr(self, "tab_compile", None)
-                    schem_w = getattr(self, "tab_schem", None) or (getattr(tc, "schem_view", None) if tc else None)
-                    if tc is not None and hasattr(tc, "show_schematic"):
-                        tc.show_schematic(True)
-                    if tc is not None and hasattr(tc, "top_work_split"):
-                        tws = tc.top_work_split.sizes()
-                        if len(tws) == 2 and (tws[1] < 320 or sum(tws) <= 0):
-                            tot = max(sum(tws), 1000)
-                            tc.top_work_split.setSizes([max(300, int(tot * 0.65)), max(320, int(tot * 0.35))])
-                    top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
-                    if schem_w is not None:
-                        if hasattr(schem_w, "view") and hasattr(schem_w.view, "_resolve_top_module_from_json"):
-                            top_m = schem_w.view._resolve_top_module_from_json(content, top_m)
-                        if hasattr(schem_w, "load_from_path"):
-                            schem_w.load_from_path(content, top_m, "block")
-                        elif hasattr(schem_w, "load_json"):
-                            schem_w.load_json(content, top_m, "block")
-                elif content and isinstance(content, str) and hasattr(self, "show_module_schematic"):
-                    self.show_module_schematic(content)
-                elif hasattr(self, "generate_schematic"):
-                    self.generate_schematic()
-                if hasattr(self, "act_view_schematic"):
-                    self.act_view_schematic.setChecked(True)
+                SilisIDE._trace_ui_state(self, "process_queue.LOAD_SCHEMATIC ENTER", content)
+                try:
+                    if hasattr(self, "switch_world"):
+                        self.switch_world(0)
+                    if content and isinstance(content, str) and os.path.isfile(content) and content.lower().endswith(".json"):
+                        tc = getattr(self, "tab_compile", None)
+                        schem_w = getattr(self, "tab_schem", None) or (getattr(tc, "schem_view", None) if tc else None)
+                        if tc is not None and hasattr(tc, "show_schematic"):
+                            tc.show_schematic(True)
+                        if tc is not None and hasattr(tc, "top_work_split"):
+                            tws = tc.top_work_split.sizes()
+                            if len(tws) == 2 and (tws[1] < 320 or sum(tws) <= 0):
+                                tot = max(sum(tws), 1000)
+                                tc.top_work_split.setSizes([max(300, int(tot * 0.65)), max(320, int(tot * 0.35))])
+                        top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
+                        if schem_w is not None:
+                            if hasattr(schem_w, "view") and hasattr(schem_w.view, "_resolve_top_module_from_json"):
+                                top_m = schem_w.view._resolve_top_module_from_json(content, top_m)
+                            if hasattr(schem_w, "load_from_path"):
+                                schem_w.load_from_path(content, top_m, "block")
+                            elif hasattr(schem_w, "load_json"):
+                                schem_w.load_json(content, top_m, "block")
+                    elif content and isinstance(content, str) and hasattr(self, "show_module_schematic"):
+                        self.show_module_schematic(content)
+                    elif hasattr(self, "generate_schematic"):
+                        self.generate_schematic()
+                    if hasattr(self, "act_view_schematic"):
+                        self.act_view_schematic.setChecked(True)
+                except Exception:
+                    import traceback as _tb
+                    _tb.print_exc(file=sys.stderr)
+                SilisIDE._trace_ui_state(self, "process_queue.LOAD_SCHEMATIC EXIT", content)
 
             elif tag == "ASSERTION_MARKERS":
                 if hasattr(self.tab_waves, 'set_assertion_markers'):
                     self.tab_waves.set_assertion_markers(content)
 
             elif tag == "OPEN_REPORT":
-                if os.path.exists(content):
-                    self.open_file_in_editor(content)
+                SilisIDE._trace_ui_state(self, "process_queue.OPEN_REPORT ENTER", content)
+                try:
+                    if os.path.exists(content):
+                        self.open_file_in_editor(content)
+                except Exception:
+                    import traceback as _tb
+                    _tb.print_exc(file=sys.stderr)
+                SilisIDE._trace_ui_state(self, "process_queue.OPEN_REPORT EXIT", content)
 
             elif tag == "UPDATE_DASHBOARD":
                 self.tab_synth.update_dashboard()

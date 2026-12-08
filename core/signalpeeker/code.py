@@ -498,11 +498,17 @@ class SignalPeeker(QWidget):
             raise
 
     def _auto_add_default_signals(self, path):
-        for sig in _extract_default_vcd_signals(path, limit=8):
+        import sys as _sys
+        sigs = _extract_default_vcd_signals(path, limit=8)
+        print(f"[UI-TRACE] SignalPeeker._auto_add_default_signals sigs={sigs!r}", file=_sys.stderr, flush=True)
+        for sig in sigs:
             self.add_signal_by_name(sig)
 
     def _push_vcd_js(self, view, path):
+        import sys as _sys
         base_name = os.path.basename(path)
+        byte_len = os.path.getsize(path) if os.path.isfile(path) else 0
+        print(f"[UI-TRACE] SignalPeeker._push_vcd_js path={path!r} bytes={byte_len}", file=_sys.stderr, flush=True)
         if path.lower().endswith(".fst"):
             with open(path, "rb") as f:
                 raw_bytes = list(f.read())
@@ -553,8 +559,20 @@ class SignalPeeker(QWidget):
             self._pending_vcd_path = path
             print(f"[UI-TRACE] SignalPeeker._send_vcd_to_webview DEFERRED (no WebEngine view) path={path!r}", file=_sys.stderr, flush=True)
             return
+        url_str = view.url().toString() if hasattr(view, "url") else None
+        print(
+            f"[UI-TRACE] SignalPeeker._send_vcd_to_webview ATTACHED path={path!r} url={url_str!r} "
+            f"_page_loaded={getattr(self, '_page_loaded', None)}",
+            file=_sys.stderr,
+            flush=True,
+        )
         try:
             def _on_ready_check(is_ready):
+                print(
+                    f"[UI-TRACE] SignalPeeker._on_ready_check is_ready={is_ready!r} retry={self._js_retry_count} path={path!r}",
+                    file=_sys.stderr,
+                    flush=True,
+                )
                 if is_ready:
                     self._page_loaded = True
                     self._pending_vcd_path = None

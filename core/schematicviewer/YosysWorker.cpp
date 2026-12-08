@@ -40,11 +40,7 @@ void YosysStructuralWorker::run() {
         out << "dfflibmap -liberty " << QString::fromStdString(pdk_lib_) << "\n";
         out << "abc -liberty " << QString::fromStdString(pdk_lib_) << "\n";
     } else {
-        out << "proc_clean\n";
-        out << "proc_rmdead\n";
-        out << "proc_prune\n";
-        out << "proc_mux\n";
-        out << "proc_dff\n";
+        out << "proc\n";
         out << "opt_clean\n";
     }
 

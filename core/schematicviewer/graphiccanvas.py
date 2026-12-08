@@ -189,6 +189,18 @@ class SilisSchematic(QWidget):
                     )
                     return
                 resolved_mod = self._resolve_top_module_from_json(path, module)
+                mod_keys = []
+                try:
+                    with open(path, "r", encoding="utf-8", errors="ignore") as _mf:
+                        mod_keys = list((json.load(_mf) or {}).get("modules", {}).keys())
+                except Exception:
+                    pass
+                print(
+                    f"[UI-TRACE] SilisSchematic.load_json DISPATCH path={path!r} module={resolved_mod!r} "
+                    f"mode={mode!r} json_modules_keys={mod_keys!r} fast_view_type={type(self.fast_view).__name__}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 self.fast_view.load_json(path, resolved_mod, mode)
                 self.fast_view.fit_in_view()
                 vis2, sz2, p_vis2 = self._trace_geom()
@@ -290,6 +302,11 @@ class SchematicTab(QWidget):
         self.load_from_path(entry["out_path"], entry["module"], entry["mode"])
 
     def load_from_path(self, path, module, mode):
+        print(
+            f"[UI-TRACE] SchematicTab.load_from_path ENTER path={path!r} module={module!r} mode={mode!r}",
+            file=sys.stderr,
+            flush=True,
+        )
         if not os.path.exists(path):
             self.invoke_engine(module, mode)
             return
@@ -384,6 +401,11 @@ class SchematicTab(QWidget):
         self.worker.start()
 
     def on_worker_finished(self, out_path, module, mode):
+        print(
+            f"[UI-TRACE] SchematicTab.on_worker_finished out_path={out_path!r} module={module!r} mode={mode!r}",
+            file=sys.stderr,
+            flush=True,
+        )
         self.ide.schem_running = False
         if hasattr(self, 'btn_home'):
             self.btn_home.setEnabled(True)
