@@ -1,7 +1,28 @@
 import os
 import glob
+import json
 from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtCore import QProcess
+
+try:
+    from core.debug_trace import ui_trace
+except ImportError:
+    from silis.core.debug_trace import ui_trace
+
+_UNSUPPORTED_SCHEM_CELLS = frozenset({"$memwr_v2", "$memrd_v2", "$meminit_v2", "$memrd", "$memwr"})
+
+
+def _cache_has_unsupported_cells(json_path):
+    try:
+        with open(json_path, "r", encoding="utf-8", errors="ignore") as f:
+            data = json.load(f) or {}
+        for mdata in (data.get("modules") or {}).values():
+            for cdata in (mdata.get("cells") or {}).values():
+                if cdata.get("type") in _UNSUPPORTED_SCHEM_CELLS:
+                    return True
+    except Exception:
+        return True
+    return False
 
 class YosysStructuralWorker(QThread):
     log = pyqtSignal(str, str)
@@ -21,11 +42,11 @@ class YosysStructuralWorker(QThread):
         suffix = f"_{self.mode}" if self.mode == "gate" else ""
         out_path = os.path.join(build_dir, f"structural_{self.module_name}{suffix}.json")
 
-        # Fast netlist cache check: return instantly if sources have not changed
+        # Fast netlist cache check: return instantly if sources have not changed and cache is clean
         if os.path.exists(out_path):
             json_mtime = os.path.getmtime(out_path)
             src_mtimes = [os.path.getmtime(s) for s in self.src if os.path.exists(s)]
-            if src_mtimes and json_mtime >= max(src_mtimes):
+            if src_mtimes and json_mtime >= max(src_mtimes) and not _cache_has_unsupported_cells(out_path):
                 self.log.emit(f"Block Diagram Ready ({self.module_name}) [Cached].", "INFO")
                 self.finished.emit(out_path, self.module_name, self.mode)
                 return
@@ -63,7 +84,7 @@ class YosysStructuralWorker(QThread):
             if os.path.exists(out_path):
                 json_mtime = os.path.getmtime(out_path)
                 src_mtimes = [os.path.getmtime(s) for s in self.src if os.path.exists(s)]
-                if src_mtimes and json_mtime >= max(src_mtimes):
+                if src_mtimes and json_mtime >= max(src_mtimes) and not _cache_has_unsupported_cells(out_path):
                     self.log.emit(f"Block Diagram Ready ({target_mod}) [Cached].", "INFO")
                     self.finished.emit(out_path, target_mod, self.mode)
                     return
@@ -119,7 +140,6 @@ class YosysStructuralWorker(QThread):
             self.log.emit(f"Block Diagram Ready ({target_mod}).", "INFO")
             self.finished.emit(out_path, target_mod, self.mode)
         else:
-            import sys as _sys
             y_out = process.readAllStandardOutput().data().decode("utf-8", errors="replace") if hasattr(process, "readAllStandardOutput") else ""
-            print(f"[UI-TRACE] YosysStructuralWorker FAILED exit={process.exitCode()} stderr={y_out!r}", file=_sys.stderr, flush=True)
+            ui_trace(f"YosysStructuralWorker FAILED exit={process.exitCode()} stderr={y_out!r}")
             self.log.emit("Yosys synthesis failed.", "ERR")

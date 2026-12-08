@@ -5,6 +5,11 @@ from PyQt6.QtSvgWidgets import *
 from PyQt6.QtCore import *
 from PyQt6.QtGui import *
 
+try:
+    from core.debug_trace import ui_trace
+except ImportError:
+    from silis.core.debug_trace import ui_trace
+
 _sch_dir = os.path.dirname(os.path.abspath(__file__))
 if _sch_dir not in sys.path:
     sys.path.append(_sch_dir)
@@ -47,12 +52,10 @@ class SilisSchematic(QWidget):
             or (not desktop_plat and os.environ.get("QT_QPA_PLATFORM") == "offscreen")
         )
         if is_offscreen:
-            print(
-                f"[UI-TRACE] SilisSchematic.ensure_engine skipped (is_offscreen=True, platform={plat!r}, "
+            ui_trace(
+                f"SilisSchematic.ensure_engine skipped (is_offscreen=True, platform={plat!r}, "
                 f"SILIS_HEADLESS_TEST={os.environ.get('SILIS_HEADLESS_TEST')!r}, "
-                f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM')!r})",
-                file=sys.stderr,
-                flush=True,
+                f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM')!r})"
             )
             return None
         if self.fast_view is not None:
@@ -232,7 +235,7 @@ class SilisSchematic(QWidget):
                     return k
             return next(iter(mods.keys()))
         except Exception as exc:
-            print(f"[UI-TRACE] SilisSchematic._resolve_top_module_from_json error: {exc}", file=sys.stderr, flush=True)
+            ui_trace(f"SilisSchematic._resolve_top_module_from_json error: {exc}")
             return module
 
     def _trace_geom(self):
@@ -248,38 +251,24 @@ class SilisSchematic(QWidget):
 
     def load_json(self, path, module, mode):
         vis, sz, p_vis = self._trace_geom()
-        print(
-            f"[UI-TRACE] SilisSchematic.load_json ENTER path={path!r} top_m={module!r} mode={mode!r} "
-            f"visible={vis} size={sz} parent_visible={p_vis}",
-            file=sys.stderr,
-            flush=True,
+        ui_trace(
+            f"SilisSchematic.load_json ENTER path={path!r} top_m={module!r} mode={mode!r} "
+            f"visible={vis} size={sz} parent_visible={p_vis}"
         )
         try:
             self.ensure_engine()
             if getattr(self, "native_fast_view", None) is not None:
                 self.stack.setCurrentWidget(self.native_fast_view)
             if not (schematic_engine and self.fast_view):
-                print(
-                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=no_fast_view path={path!r}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                ui_trace(f"SilisSchematic.load_json EXIT reason=no_fast_view path={path!r}")
                 return
             if not getattr(self, "_engine_loaded", False):
                 self._pending_load = (path, module, mode)
-                print(
-                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=deferred_pending_load path={path!r} top_m={module!r}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                ui_trace(f"SilisSchematic.load_json EXIT reason=deferred_pending_load path={path!r} top_m={module!r}")
                 return
             self.fast_view.clear()
             if not (os.path.exists(path) and path.endswith(".json")):
-                print(
-                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=invalid_json path={path!r}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                ui_trace(f"SilisSchematic.load_json EXIT reason=invalid_json path={path!r}")
                 return
             mod_keys = []
             cells_count = 0
@@ -288,27 +277,17 @@ class SilisSchematic(QWidget):
                     _data = json.load(_mf) or {}
                 _mods = _data.get("modules")
                 if not isinstance(_mods, dict) or not _mods:
-                    print(
-                        f"[UI-TRACE] SilisSchematic.load_json EXIT reason=invalid_json path={path!r}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    ui_trace(f"SilisSchematic.load_json EXIT reason=invalid_json path={path!r}")
                     return
                 mod_keys = list(_mods.keys())
             except Exception:
-                print(
-                    f"[UI-TRACE] SilisSchematic.load_json EXIT reason=invalid_json path={path!r}",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                ui_trace(f"SilisSchematic.load_json EXIT reason=invalid_json path={path!r}")
                 return
             resolved_mod = self._resolve_top_module_from_json(path, module)
             cells_count = len((_mods.get(resolved_mod) or {}).get("cells") or {})
-            print(
-                f"[UI-TRACE] SilisSchematic.load_json DISPATCH path={path!r} module={resolved_mod!r} "
-                f"mode={mode!r} json_modules_keys={mod_keys!r} fast_view_type={type(self.fast_view).__name__}",
-                file=sys.stderr,
-                flush=True,
+            ui_trace(
+                f"SilisSchematic.load_json DISPATCH path={path!r} module={resolved_mod!r} "
+                f"mode={mode!r} json_modules_keys={mod_keys!r} fast_view_type={type(self.fast_view).__name__}"
             )
             if hasattr(self, "native_fast_view") and hasattr(self.native_fast_view, "page"):
                 try:
@@ -320,14 +299,12 @@ class SilisSchematic(QWidget):
             self.fast_view.load_json(path, resolved_mod, mode)
             self.fast_view.fit_in_view()
             vis2, sz2, p_vis2 = self._trace_geom()
-            print(
-                f"[UI-TRACE] SilisSchematic.load_json EXIT reason=loaded_ok(mod={resolved_mod}, cells={cells_count}) "
-                f"path={path!r} visible={vis2} size={sz2} parent_visible={p_vis2}",
-                file=sys.stderr,
-                flush=True,
+            ui_trace(
+                f"SilisSchematic.load_json EXIT reason=loaded_ok(mod={resolved_mod}, cells={cells_count}) "
+                f"path={path!r} visible={vis2} size={sz2} parent_visible={p_vis2}"
             )
         except Exception as exc:
-            print(f"[UI-TRACE] SilisSchematic.load_json ERROR: {exc}", file=sys.stderr, flush=True)
+            ui_trace(f"SilisSchematic.load_json ERROR: {exc}")
             raise
 
     def set_wire_values(self, updates):
@@ -418,11 +395,7 @@ class SchematicTab(QWidget):
         self.load_from_path(entry["out_path"], entry["module"], entry["mode"])
 
     def load_from_path(self, path, module, mode):
-        print(
-            f"[UI-TRACE] SchematicTab.load_from_path ENTER path={path!r} module={module!r} mode={mode!r}",
-            file=sys.stderr,
-            flush=True,
-        )
+        ui_trace(f"SchematicTab.load_from_path ENTER path={path!r} module={module!r} mode={mode!r}")
         if not os.path.exists(path):
             self.invoke_engine(module, mode)
             return
@@ -435,11 +408,7 @@ class SchematicTab(QWidget):
                     data = json.load(f)
                 mods = data.get("modules") if isinstance(data, dict) else None
                 if not isinstance(mods, dict) or not mods:
-                    print(
-                        f"[UI-TRACE] Invalid schematic JSON (missing 'modules'), invoking Yosys engine: path={path!r}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                    ui_trace(f"Invalid schematic JSON (missing 'modules'), invoking Yosys engine: path={path!r}")
                     self.invoke_engine(module, mode)
                     return
                 
@@ -545,11 +514,7 @@ class SchematicTab(QWidget):
         self.worker.start()
 
     def on_worker_finished(self, out_path, module, mode):
-        print(
-            f"[UI-TRACE] SchematicTab.on_worker_finished out_path={out_path!r} module={module!r} mode={mode!r}",
-            file=sys.stderr,
-            flush=True,
-        )
+        ui_trace(f"SchematicTab.on_worker_finished out_path={out_path!r} module={module!r} mode={mode!r}")
         self.ide.schem_running = False
         if hasattr(self, 'btn_home'):
             self.btn_home.setEnabled(True)

@@ -8479,8 +8479,15 @@
             connect_mem(dname, cell, dev);
           else if (cell.type == "$lut")
             connect_mem(dname, cell, dev);
-          else
-            throw Error("Invalid cell type: " + cell.type);
+          else {
+            dev.type = "Subcircuit";
+            dev.celltype = cell.type;
+            const fallbackPortmap = {};
+            const portKeys = Object.keys(cell.port_directions || cell.connections || {});
+            for (const pk of portKeys)
+              fallbackPortmap[pk] = pk;
+            connect_device(dname, cell, fallbackPortmap);
+          }
         }
         for (const [nbits, net] of nets.entries()) {
           if (net.source !== void 0)

@@ -3,17 +3,21 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout
 from PyQt6.QtCore import QUrl
 
 try:
+    from core.debug_trace import ui_trace
+except ImportError:
+    from silis.core.debug_trace import ui_trace
+
+try:
     from PyQt6.QtWebEngineWidgets import QWebEngineView
     from PyQt6.QtWebEngineCore import QWebEnginePage
     _WEBENGINE_AVAILABLE = True
     _WEBENGINE_IMPORT_ERROR = None
 except Exception as _we_exc:
-    import sys as _sys
     _WEBENGINE_AVAILABLE = False
     _WEBENGINE_IMPORT_ERROR = _we_exc
     QWebEngineView = None
     QWebEnginePage = None
-    print(f"[UI-TRACE] SharedWebEngineManager QtWebEngine import failed: {_we_exc}", file=_sys.stderr, flush=True)
+    ui_trace(f"SharedWebEngineManager QtWebEngine import failed: {_we_exc}")
 
 
 if _WEBENGINE_AVAILABLE and QWebEnginePage is not None:
@@ -69,8 +73,7 @@ class SharedWebEngineManager:
 
     def get_view(self):
         if not _WEBENGINE_AVAILABLE:
-            import sys as _sys
-            print(f"[UI-TRACE] SharedWebEngineManager.get_view unavailable: {_WEBENGINE_IMPORT_ERROR}", file=_sys.stderr, flush=True)
+            ui_trace(f"SharedWebEngineManager.get_view unavailable: {_WEBENGINE_IMPORT_ERROR}")
             return None
         from PyQt6.QtGui import QGuiApplication
         app = QGuiApplication.instance()
@@ -82,13 +85,10 @@ class SharedWebEngineManager:
             or (not desktop_plat and os.environ.get("QT_QPA_PLATFORM") == "offscreen")
         )
         if is_offscreen:
-            import sys as _sys
-            print(
-                f"[UI-TRACE] SharedWebEngineManager.get_view skipped (is_offscreen=True, platform={plat!r}, "
+            ui_trace(
+                f"SharedWebEngineManager.get_view skipped (is_offscreen=True, platform={plat!r}, "
                 f"SILIS_HEADLESS_TEST={os.environ.get('SILIS_HEADLESS_TEST')!r}, "
-                f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM')!r})",
-                file=_sys.stderr,
-                flush=True,
+                f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM')!r})"
             )
             return None
         if self._view is None:
@@ -100,8 +100,7 @@ class SharedWebEngineManager:
                         self._page.message_handlers.append(h)
                 self._view.setPage(self._page)
             except Exception as e:
-                import sys as _sys
-                print(f"[UI-TRACE] SharedWebEngineManager.get_view init failed: {e}", file=_sys.stderr, flush=True)
+                ui_trace(f"SharedWebEngineManager.get_view init failed: {e}")
                 self._view = None
         return self._view
 

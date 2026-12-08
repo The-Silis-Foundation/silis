@@ -1818,12 +1818,11 @@ class SilisIDE(QMainWindow):
             wv_sz = (wv.width(), wv.height()) if (wv is not None and hasattr(wv, "width")) else None
             top_m = (getattr(self, "project_config", None) or {}).get("top_module", "top")
             ex = os.path.exists(path) if (path and isinstance(path, str)) else None
-            print(
-                f"[UI-TRACE] {tag} cwd={getattr(self, 'cwd', None)!r} path={path!r} exists={ex} "
+            from core.debug_trace import ui_trace
+            ui_trace(
+                f"{tag} cwd={getattr(self, 'cwd', None)!r} path={path!r} exists={ex} "
                 f"top_mod={top_m!r} ide_vis={ide_vis} tab_compile_vis={tc_vis} bottom_idx={bt_idx} "
-                f"schem_vis={sc_vis} schem_sz={sc_sz} wave_sz={wv_sz}",
-                file=sys.stderr,
-                flush=True,
+                f"schem_vis={sc_vis} schem_sz={sc_sz} wave_sz={wv_sz}"
             )
         except Exception:
             import traceback as _tb
@@ -1961,7 +1960,8 @@ class SilisIDE(QMainWindow):
                                     _resolved = _stem
                         top_m = _resolved or next(iter(_mods.keys()))
                 except Exception as _je:
-                    print(f"[UI-TRACE] load_and_show_schematic JSON top_m resolve error: {_je}", file=sys.stderr, flush=True)
+                    from core.debug_trace import ui_trace
+                    ui_trace(f"load_and_show_schematic JSON top_m resolve error: {_je}")
 
             if tc is not None:
                 if hasattr(self, "stack"):
@@ -2007,14 +2007,14 @@ class SilisIDE(QMainWindow):
             s_vis2 = schem_w.isVisible() if (schem_w is not None and hasattr(schem_w, "isVisible")) else None
             s_sz2 = (schem_w.width(), schem_w.height()) if (schem_w is not None and hasattr(schem_w, "width")) else None
             p_vis2 = tc.schem_container.isVisible() if (tc is not None and hasattr(tc, "schem_container") and hasattr(tc.schem_container, "isVisible")) else None
-            print(
-                f"[UI-TRACE] load_and_show_schematic EXIT path={netlist_or_json_path!r} top_m={top_m!r} "
-                f"visible={s_vis2} size={s_sz2} parent_visible={p_vis2}",
-                file=sys.stderr,
-                flush=True,
+            from core.debug_trace import ui_trace
+            ui_trace(
+                f"load_and_show_schematic EXIT path={netlist_or_json_path!r} top_m={top_m!r} "
+                f"visible={s_vis2} size={s_sz2} parent_visible={p_vis2}"
             )
         except Exception as exc:
-            print(f"[UI-TRACE] load_and_show_schematic ERROR: {exc}", file=sys.stderr, flush=True)
+            from core.debug_trace import ui_trace
+            ui_trace(f"load_and_show_schematic ERROR: {exc}")
             raise
 
     def _handle_verif_success(self, vcd_path=None):
@@ -4556,6 +4556,10 @@ if __name__ == "__main__":
         if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
             os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+    if "--debug" in sys.argv:
+        os.environ["SILIS_DEBUG"] = "1"
+        sys.argv = [a for a in sys.argv if a != "--debug"]
+
     if "--headless" in sys.argv and not os.environ.get("QT_QPA_PLATFORM"):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -4618,6 +4622,9 @@ if __name__ == "__main__":
             argv_copy.pop(idx)
         elif arg == "--tunnel":
             mcp_tunnel = True
+            argv_copy.pop(idx)
+        elif arg == "--debug":
+            os.environ["SILIS_DEBUG"] = "1"
             argv_copy.pop(idx)
         elif arg == "--no-auth":
             mcp_no_auth = True
