@@ -18,11 +18,27 @@ from gui_shared_webengine import SharedWebEngineManager
 from signalpeeker.server import LocalWaveServer
 
 
-def _extract_default_vcd_signals(vcd_path: str, limit: int = 8):
+_VERILATOR_NOISE_SUBSTRS = ("__v", "__bra__")
+_TB_LOOP_NAMES = frozenset({"bit_idx", "i", "j", "k", "idx", "cnt", "cycle"})
+
+
+def _is_internal_or_noise_var(raw_name: str, full_path: str) -> bool:
+    low_name = raw_name.lower()
+    low_full = full_path.lower()
+    if raw_name.startswith("$"):
+        return True
+    if any(sub in low_full for sub in _VERILATOR_NOISE_SUBSTRS):
+        return True
+    if low_name in _TB_LOOP_NAMES:
+        return True
+    return False
+
+
+def _extract_default_vcd_signals(vcd_path: str, limit: int = 8, top_module: str = None):
     """
     Parses $scope/$var from a VCD header (stopping at $enddefinitions) and selects ONLY
-    a clean default set (max 8-10 signals): clk/rst + shallowest DUT top-level I/O ports,
-    never descending into submodules unless no top-level signals exist.
+    a clean default set (max 8 signals): clk/rst first, preferring DUT scope ports over
+    testbench-local variables and excluding Verilator internal/loop noise.
     """
     if not vcd_path or not os.path.isfile(vcd_path) or vcd_path.lower().endswith(".fst"):
         return []
@@ -39,6 +55,7 @@ def _extract_default_vcd_signals(vcd_path: str, limit: int = 8):
     tokens = buf.split()
     i = 0
     n = len(tokens)
+    order_idx = 0
     while i < n:
         tok = tokens[i]
         if tok == "$scope":
@@ -53,9 +70,17 @@ def _extract_default_vcd_signals(vcd_path: str, limit: int = 8):
                 i += 1
         elif tok == "$var":
             if i + 4 < n:
-                name = tokens[i + 4].split("[")[0]
-                full = ".".join(scopes + [name]) if scopes else name
-                vars_found.append((len(scopes), name.lower(), full))
+                raw_name = tokens[i + 4].split("[")[0]
+                full = ".".join(scopes + [raw_name]) if scopes else raw_name
+                if not _is_internal_or_noise_var(raw_name, full):
+                    scope_lows = [s.lower() for s in scopes]
+                    top_low = top_module.lower() if top_module else None
+                    is_dut = any(
+                        s in ("dut", "u_dut", "uut", "u_uut") or (top_low and s == top_low)
+                        for s in scope_lows
+                    )
+                    vars_found.append((len(scopes), 0 if is_dut else 1, order_idx, raw_name.lower(), full))
+                    order_idx += 1
             while i < n and tokens[i] != "$end":
                 i += 1
         i += 1
@@ -63,26 +88,37 @@ def _extract_default_vcd_signals(vcd_path: str, limit: int = 8):
     if not vars_found:
         return []
 
-    # Restrict to shallowest scope(s) with signals (top/DUT ports)
-    min_depth = min(d for d, _, _ in vars_found)
-    shallow = [item for item in vars_found if item[0] == min_depth]
-    # If shallowest scope only has <=2 signals (e.g. tb clk/rst) and depth+1 has DUT ports, include depth+1 clk/rst + top ports
-    if len(shallow) <= 2:
-        next_depth = [item for item in vars_found if item[0] == min_depth + 1]
-        if next_depth:
-            shallow = shallow + next_depth
+    dut_vars = [item for item in vars_found if item[1] == 0]
+    if dut_vars:
+        min_dut_depth = min(item[0] for item in dut_vars)
+        candidates = [item for item in dut_vars if item[0] == min_dut_depth]
+    else:
+        min_depth = min(item[0] for item in vars_found)
+        candidates = [item for item in vars_found if item[0] == min_depth]
+        if len(candidates) <= 2:
+            next_depth = [item for item in vars_found if item[0] == min_depth + 1]
+            if next_depth:
+                candidates = candidates + next_depth
 
     def _priority(item):
-        depth, low, full = item
-        is_clk = 0 if ("clk" in low or "clock" in low) else 1
-        is_rst = 0 if ("rst" in low or "reset" in low) else 1
-        return (is_clk, is_rst, depth, full)
+        depth, dut_rank, ord_i, low, full = item
+        if low in ("clk", "clock"):
+            clk_rst_rank = 0
+        elif low in ("rst_n", "rst", "reset", "reset_n"):
+            clk_rst_rank = 1
+        elif "clk" in low or "clock" in low:
+            clk_rst_rank = 2
+        elif "rst" in low or "reset" in low:
+            clk_rst_rank = 3
+        else:
+            clk_rst_rank = 4
+        return (clk_rst_rank, dut_rank, depth, ord_i, full)
 
-    shallow.sort(key=_priority)
-    cap = max(1, min(10, int(limit)))
+    candidates.sort(key=_priority)
+    cap = max(1, min(8, int(limit)))
     out = []
     seen = set()
-    for _, _, full in shallow:
+    for _, _, _, _, full in candidates:
         if full not in seen:
             seen.add(full)
             out.append(full)

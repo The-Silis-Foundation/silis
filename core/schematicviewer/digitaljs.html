@@ -187,33 +187,49 @@
         window._silusTheme = null;
         window._onThemeApply = null;
 
-        function loadSchematic(b64str) {
+        function _isBlackboxMod(mname, mdata) {
+            const attrs = (mdata && mdata.attributes) || {};
+            const bb = String(attrs.blackbox || '').trim();
+            if (bb === '1' || (bb && /^[01]+$/.test(bb) && bb.endsWith('1'))) return true;
+            if (String(mname).startsWith('sky130_')) return true;
+            return Object.keys((mdata && mdata.cells) || {}).length === 0;
+        }
+
+        function loadSchematic(b64str, requestedTop) {
             try {
                 const jsonStr = decodeURIComponent(escape(window.atob(b64str)));
                 const yosysData = JSON.parse(jsonStr);
-                
-                const digitaljsData = window.processYosys(yosysData, {});
-                // Detect top module by looking for Yosys attribute "top": 1 / "000...1"
-                let topName = null;
-                for (const [mname, mdata] of Object.entries(yosysData.modules || {})) {
-                    const attrs = (mdata && mdata.attributes) || {};
-                    if (attrs.top === '00000000000000000000000000000001' || attrs.top === 1 || attrs.top === '1') {
-                        topName = mname;
-                        break;
+                const mods = yosysData.modules || {};
+
+                // 1. Explicitly requested top module wins if present in modules
+                const req = requestedTop || window._silisRequestedTop;
+                let topName = (req && mods[req]) ? req : null;
+
+                // 2. Yosys "top" attribute (prefer non-blackbox)
+                if (!topName) {
+                    for (const [mname, mdata] of Object.entries(mods)) {
+                        const attrs = (mdata && mdata.attributes) || {};
+                        const t = String(attrs.top || '').trim();
+                        if ((t === '1' || (/^[01]+$/.test(t) && t.endsWith('1'))) && !_isBlackboxMod(mname, mdata)) {
+                            topName = mname;
+                            break;
+                        }
                     }
                 }
+                // 3. First non-blackbox, non-$paramod module with cells
                 if (!topName) {
-                    // Fallback: pick the module that does NOT start with $paramod if available
-                    for (const mname of Object.keys(yosysData.modules || {})) {
-                        if (!mname.startsWith('$paramod')) {
+                    for (const [mname, mdata] of Object.entries(mods)) {
+                        if (!mname.startsWith('$paramod') && !_isBlackboxMod(mname, mdata)) {
                             topName = mname;
                             break;
                         }
                     }
                 }
                 if (!topName) {
-                    topName = Object.keys(yosysData.modules || {})[0] || 'top';
+                    topName = Object.keys(mods)[0] || 'top';
                 }
+
+                const digitaljsData = window.processYosys(yosysData, { top: topName });
 
                 if (!digitaljsData.devices && digitaljsData.subcircuits) {
                     let topKey = topName;

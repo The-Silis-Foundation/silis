@@ -33691,9 +33691,10 @@ if(!b.n(0,q==null?r.a(q):q))return!1}return!0},
 aZC(a){var s,r,q,p,o
 if(a===0)return"0ps"
 s=Math.abs(a)
-if(s>=1e9){r=a/1e9
-q="s"}else if(s>=1e6){r=a/1e6
-q="ms"}else if(s>=1000){r=a/1000
+if(s>=1e12){r=a/1e12
+q="s"}else if(s>=1e9){r=a/1e9
+q="ms"}else if(s>=1e6){r=a/1e6
+q="\u00b5s"}else if(s>=1000){r=a/1000
 q="ns"}else{r=a
 q="ps"}p=Math.abs(r)
 if(p>=100)o=B.d.a8(r,0)

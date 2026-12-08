@@ -185,6 +185,17 @@ class SilisSchematic(QWidget):
         path, module, mode = pending
         self.load_json(path, module, mode)
 
+    @staticmethod
+    def _is_blackbox_or_macro(mod_name, mdata):
+        attrs = (mdata or {}).get("attributes") or {}
+        bb = str(attrs.get("blackbox", "")).strip()
+        if bb == "1" or (bb and set(bb) <= {"0", "1"} and bb.endswith("1")):
+            return True
+        if str(mod_name).startswith("sky130_"):
+            return True
+        cells = (mdata or {}).get("cells") or {}
+        return len(cells) == 0
+
     def _resolve_top_module_from_json(self, path, module):
         try:
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -192,13 +203,22 @@ class SilisSchematic(QWidget):
             mods = data.get("modules") or {}
             if not isinstance(mods, dict) or not mods:
                 return module
+            # 1. Explicit module wins if present in JSON
             if module and module in mods:
                 return module
+            # 2. Yosys "top" attribute (prefer non-blackbox)
+            top_candidates = []
             for k, mdata in mods.items():
                 attrs = (mdata or {}).get("attributes") or {}
                 top_attr = str(attrs.get("top", "")).strip()
                 if top_attr == "1" or (top_attr and set(top_attr) <= {"0", "1"} and top_attr.endswith("1")):
+                    top_candidates.append((k, mdata))
+            for k, mdata in top_candidates:
+                if not self._is_blackbox_or_macro(k, mdata):
                     return k
+            if top_candidates:
+                return top_candidates[0][0]
+            # 3. Filename stem structural_<mod>.json
             bn = os.path.basename(path)
             if bn.startswith("structural_") and bn.lower().endswith(".json"):
                 stem = bn[len("structural_"):-len(".json")]
@@ -206,6 +226,10 @@ class SilisSchematic(QWidget):
                     stem = stem[:-len("_gate")]
                 if stem in mods:
                     return stem
+            # 4. First non-blackbox, non-$paramod module with cells
+            for k, mdata in mods.items():
+                if not str(k).startswith("$paramod") and not self._is_blackbox_or_macro(k, mdata):
+                    return k
             return next(iter(mods.keys()))
         except Exception as exc:
             print(f"[UI-TRACE] SilisSchematic._resolve_top_module_from_json error: {exc}", file=sys.stderr, flush=True)
@@ -286,6 +310,13 @@ class SilisSchematic(QWidget):
                 file=sys.stderr,
                 flush=True,
             )
+            if hasattr(self, "native_fast_view") and hasattr(self.native_fast_view, "page"):
+                try:
+                    page = self.native_fast_view.page()
+                    if page is not None and hasattr(page, "runJavaScript"):
+                        page.runJavaScript(f"window._silisRequestedTop = {json.dumps(resolved_mod)};")
+                except Exception:
+                    pass
             self.fast_view.load_json(path, resolved_mod, mode)
             self.fast_view.fit_in_view()
             vis2, sz2, p_vis2 = self._trace_geom()

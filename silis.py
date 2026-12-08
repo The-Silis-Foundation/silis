@@ -1060,7 +1060,7 @@ class SilisIDE(QMainWindow):
                 self.resolve_and_set_pdk(pdk_name)
                 proj_name = self.project_config.get("project_name", "Unknown")
                 self.setWindowTitle(f"Silis — Silicon Scaffold v2.1 - [{proj_name}]")
-            elif not self.headless:
+            elif not (self.headless or self.agent_mode):
                 launcher = SilisLauncher(None)
                 launcher.raise_()
                 launcher.activateWindow()
@@ -1077,6 +1077,8 @@ class SilisIDE(QMainWindow):
                     self.setWindowTitle(f"Silis — Silicon Scaffold v2.1 - [{proj_name}]")
                 else:
                     self.project_config = None
+            else:
+                self.project_config = None
         self.schem_engine = "Auto"; self.term_mode = "SHELL"; self.queue = queue.Queue()
         
         # === UX: Keybind State ===

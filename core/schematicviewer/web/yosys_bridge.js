@@ -8578,10 +8578,23 @@
         const out = yosys_to_digitaljs(obj, portmaps, options);
         const toporder = topsort(module_deps(obj));
         toporder.pop();
-        const toplevel = toporder.pop();
+        let toplevel = options && options.top && out[options.top] ? options.top : null;
+        if (!toplevel && obj && obj.modules) {
+          for (const [mname, mdata] of Object.entries(obj.modules)) {
+            const attrs = mdata && mdata.attributes || {};
+            const t = String(attrs.top || "").trim();
+            if ((t === "1" || /^[01]+$/.test(t) && t.endsWith("1")) && out[mname]) {
+              toplevel = mname;
+              break;
+            }
+          }
+        }
+        if (!toplevel)
+          toplevel = toporder.pop();
         const output = Object.assign({ subcircuits: {} }, out[toplevel]);
-        for (const x of toporder)
-          output.subcircuits[x] = out[x];
+        for (const x of Object.keys(out))
+          if (x !== toplevel)
+            output.subcircuits[x] = out[x];
         return output;
       }
       function io_ui(output) {
