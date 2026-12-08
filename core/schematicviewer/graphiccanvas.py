@@ -476,6 +476,25 @@ class SchematicTab(QWidget):
     def invoke_engine(self, module_name, mode):
         from schematicviewer.dotschemmaker import YosysStructuralWorker
         import glob
+        import re
+
+        if module_name and isinstance(module_name, str) and module_name.lower().endswith((".v", ".sv", ".vhd", ".vhdl")) and os.path.isfile(module_name):
+            proj_top = (getattr(self.ide, "project_config", None) or {}).get("top_module")
+            try:
+                with open(module_name, "r", encoding="utf-8", errors="ignore") as rf:
+                    mods = re.findall(r'\b(?:module|entity)\s+([a-zA-Z_][a-zA-Z0-9_$]*)', rf.read())
+                non_bb = [m for m in mods if not m.startswith("sky130_")]
+                if proj_top and proj_top in mods:
+                    module_name = proj_top
+                elif non_bb:
+                    module_name = non_bb[0]
+                elif proj_top:
+                    module_name = proj_top
+                elif mods:
+                    module_name = mods[0]
+            except Exception:
+                if proj_top:
+                    module_name = proj_top
         
         proj_root, base = self.ide.get_context()
         if not proj_root: return

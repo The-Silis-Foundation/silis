@@ -605,6 +605,10 @@ class MonacoMarkdownPreviewTab(QWidget):
     def toPlainText(self):
         return self._raw_text
 
+    def run_js(self, script):
+        if hasattr(self, "core") and hasattr(self.core, "run_js"):
+            self.core.run_js(script)
+
     def _on_title_changed(self, title):
         if not title:
             return

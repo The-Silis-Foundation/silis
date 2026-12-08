@@ -41,6 +41,7 @@ void YosysStructuralWorker::run() {
         out << "abc -liberty " << QString::fromStdString(pdk_lib_) << "\n";
     } else {
         out << "proc\n";
+        out << "memory -nomap\n";
         out << "opt_clean\n";
     }
 

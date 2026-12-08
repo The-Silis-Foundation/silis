@@ -4441,7 +4441,26 @@ class SilisIDE(QMainWindow):
                             elif hasattr(schem_w, "load_json"):
                                 schem_w.load_json(content, top_m, "block")
                     elif content and isinstance(content, str) and hasattr(self, "show_module_schematic"):
-                        self.show_module_schematic(content)
+                        target_mod = content
+                        if content.lower().endswith((".v", ".sv", ".vhd", ".vhdl")) and os.path.isfile(content):
+                            import re as _re
+                            proj_top = (getattr(self, "project_config", None) or {}).get("top_module")
+                            try:
+                                with open(content, "r", encoding="utf-8", errors="ignore") as _rf:
+                                    _mods = _re.findall(r'\b(?:module|entity)\s+([a-zA-Z_][a-zA-Z0-9_$]*)', _rf.read())
+                                non_bb = [m for m in _mods if not m.startswith("sky130_")]
+                                if proj_top and proj_top in _mods:
+                                    target_mod = proj_top
+                                elif non_bb:
+                                    target_mod = non_bb[0]
+                                elif proj_top:
+                                    target_mod = proj_top
+                                elif _mods:
+                                    target_mod = _mods[0]
+                            except Exception:
+                                if proj_top:
+                                    target_mod = proj_top
+                        self.show_module_schematic(target_mod)
                     elif hasattr(self, "generate_schematic"):
                         self.generate_schematic()
                     if hasattr(self, "act_view_schematic"):

@@ -109452,8 +109452,9 @@ k[3].az(d0,new A.h(k[1],0))}},
 vl(a,b){var s,r,q,p,o,n,m,l,k,j,i,h
 if(a===0)return"0ps"
 s=Math.abs(a)
-if(s>=1e9){r="s"
-q=1e9}else if(s>=1e6){r="ms"
+if(s>=1e12){r="s"
+q=1e12}else if(s>=1e9){r="ms"
+q=1e9}else if(s>=1e6){r="\u00b5s"
 q=1e6}else if(s>=1000){r="ns"
 q=1000}else{r="ps"
 q=1}p=a/q

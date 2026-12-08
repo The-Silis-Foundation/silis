@@ -221,8 +221,26 @@
       _dispatchWaveZoom(1.0 / 1.5, focalX);
     };
 
-    // Intercept mouse wheel scrolling to perform horizontal waveform time-scale zoom
+    function _getWaveformCanvasLeftX() {
+      if (typeof window._rohdWaveformLeftX === 'number' && isFinite(window._rohdWaveformLeftX)) {
+        return window._rohdWaveformLeftX;
+      }
+      var w = window.innerWidth || document.documentElement.clientWidth || 1200;
+      return Math.max(360, w * 0.34);
+    }
+
+    function _isOverWaveformCanvas(e) {
+      if (!e || typeof e.clientX !== 'number') return false;
+      return e.clientX >= _getWaveformCanvasLeftX();
+    }
+
+    // Intercept mouse wheel ONLY over the right-hand waveform canvas/timeline region.
+    // Wheel events over the left panes (Module Tree, Module Signals, Selected Signals, Value)
+    // fall through so list scrolling works normally without triggering timeline zoom.
     window.addEventListener('wheel', function(e) {
+      if (!_isOverWaveformCanvas(e)) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       var factor = e.deltaY < 0 ? 1.35 : (1.0 / 1.35);

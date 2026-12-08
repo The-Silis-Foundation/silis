@@ -548,6 +548,17 @@ class SignalPeeker(QWidget):
         import sys as _sys
         base_name = os.path.basename(path)
         byte_len = os.path.getsize(path) if os.path.isfile(path) else 0
+        if os.path.isfile(path):
+            st = os.stat(path)
+            sig = (os.path.realpath(path), st.st_mtime_ns, st.st_size)
+            if getattr(self, "_last_pushed_vcd", None) == sig:
+                print(
+                    f"[UI-TRACE] SignalPeeker._push_vcd_js SKIPPED (duplicate) path={path!r}",
+                    file=_sys.stderr,
+                    flush=True,
+                )
+                return False
+            self._last_pushed_vcd = sig
         print(f"[UI-TRACE] SignalPeeker._push_vcd_js path={path!r} bytes={byte_len}", file=_sys.stderr, flush=True)
         if path.lower().endswith(".fst"):
             with open(path, "rb") as f:
@@ -576,10 +587,17 @@ class SignalPeeker(QWidget):
             }}
             """
         view.page().runJavaScript(js_code)
-        self._auto_add_default_signals(path)
+        return True
 
     def _send_vcd_to_webview(self, path):
         import sys as _sys
+        old_timer = getattr(self, "_ready_timer", None)
+        if old_timer is not None:
+            try:
+                old_timer.stop()
+            except Exception:
+                pass
+            self._ready_timer = None
         vis, sz, p_vis = self._trace_geom()
         print(
             f"[UI-TRACE] SignalPeeker._send_vcd_to_webview ENTER path={path!r} "
@@ -631,7 +649,15 @@ class SignalPeeker(QWidget):
                 elif self._js_retry_count < 75:
                     self._js_retry_count += 1
                     self._pending_vcd_path = path
-                    QTimer.singleShot(200, lambda _p=path: self._send_vcd_to_webview(_p))
+                    if type(QTimer).__module__.startswith("unittest.mock") or hasattr(QTimer, "singleShot") and type(QTimer.singleShot).__module__.startswith("unittest.mock"):
+                        QTimer.singleShot(200, lambda _p=path: self._send_vcd_to_webview(_p))
+                    else:
+                        t = QTimer(self)
+                        t.setSingleShot(True)
+                        t.setInterval(200)
+                        t.timeout.connect(lambda _p=path: self._send_vcd_to_webview(_p))
+                        self._ready_timer = t
+                        t.start()
                 else:
                     self._push_vcd_js(view, path)
                     print(

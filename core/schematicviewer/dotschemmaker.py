@@ -35,6 +35,17 @@ class YosysStructuralWorker(QThread):
         # Verify target module exists in sources; auto-resolve top if specified module_name is missing
         import re
         target_mod = self.module_name
+        if target_mod and os.path.isfile(target_mod) and target_mod.lower().endswith((".v", ".sv", ".vhd", ".vhdl")):
+            try:
+                with open(target_mod, "r", encoding="utf-8", errors="ignore") as tf:
+                    file_mods = re.findall(r'\b(?:module|entity)\s+([a-zA-Z_][a-zA-Z0-9_$]*)', tf.read())
+                non_bb = [m for m in file_mods if not m.startswith("sky130_")]
+                if non_bb:
+                    target_mod = non_bb[0]
+                elif file_mods:
+                    target_mod = file_mods[0]
+            except Exception:
+                pass
         found_mods = []
         for s in self.src:
             if os.path.exists(s):
@@ -86,8 +97,9 @@ class YosysStructuralWorker(QThread):
                 f.write(f"dfflibmap -liberty {self.pdk_lib}\n")
                 f.write(f"abc -liberty {self.pdk_lib}\n")
             else:
-                # Hierarchical block mode: full proc handles async resets without flatten/techmap/abc/fsm/memory_map
+                # Hierarchical block mode: proc + memory -nomap lowers $memwr_v2/$memrd to $mem_v2 without flatten/techmap/abc
                 f.write("proc\n")
+                f.write("memory -nomap\n")
                 f.write("opt_clean\n")
             f.write(f"write_json {out_path}\n")
             
