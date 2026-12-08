@@ -2,6 +2,7 @@
 <html>
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Silis Schematic Viewer (DigitalJS)</title>
     <link rel="stylesheet" href="web/schematic_webview.css">
     <style>
@@ -14,6 +15,7 @@
             --silis-ident: #89b4fa;
         }
         body, html { margin: 0; padding: 0; width: 100%; height: 100%; background-color: var(--silis-bg); color: var(--silis-fg); overflow: hidden; }
+        #paper-container, #paper { touch-action: none; overscroll-behavior: none; }
         #toolbar {
             height: 35px;
             background: var(--silis-margin-bg);
@@ -379,6 +381,58 @@
             }
         };
         
+        window.zoomSchematicByFactor = function(factor, clientX, clientY) {
+            try {
+                const paperEl = document.querySelector('#paper-container svg') || document.getElementById('paper') || document.getElementById('paper-container');
+                if (paperEl && factor && factor !== 1) {
+                    const rect = paperEl.getBoundingClientRect();
+                    const cx = (typeof clientX === 'number') ? clientX : (rect.left + rect.width / 2);
+                    const cy = (typeof clientY === 'number') ? clientY : (rect.top + rect.height / 2);
+                    const deltaY = factor > 1 ? -120 * Math.log(factor) / Math.log(1.15) : 120 * Math.log(1 / factor) / Math.log(1.15);
+                    paperEl.dispatchEvent(new WheelEvent('wheel', {
+                        deltaY: deltaY,
+                        clientX: cx,
+                        clientY: cy,
+                        ctrlKey: true,
+                        bubbles: true,
+                        cancelable: true
+                    }));
+                    return;
+                }
+                const btn = document.getElementById(factor >= 1 ? 'zoom-in' : 'zoom-out');
+                if (btn) btn.click();
+            } catch (e) {}
+        };
+
+        window.addEventListener('wheel', function(e) {
+            if (e.ctrlKey && !e._silisSyntheticPinch) {
+                e.preventDefault();
+                e.stopPropagation();
+                const absD = Math.abs(e.deltaY);
+                const k = absD < 40 ? 0.008 : 0.0018;
+                const factor = Math.min(Math.max(Math.exp(-e.deltaY * k), 0.5), 2.0);
+                const target = document.querySelector('#paper-container .joint-paper') || document.getElementById('paper') || document.getElementById('paper-container');
+                if (target) {
+                    const ev = new WheelEvent('wheel', {
+                        deltaY: e.deltaY,
+                        clientX: e.clientX,
+                        clientY: e.clientY,
+                        ctrlKey: true,
+                        bubbles: true,
+                        cancelable: true
+                    });
+                    ev._silisSyntheticPinch = true;
+                    target.dispatchEvent(ev);
+                } else {
+                    window.zoomSchematicByFactor(factor, e.clientX, e.clientY);
+                }
+            }
+        }, { passive: false, capture: true });
+
+        ['gesturestart', 'gesturechange', 'gestureend'].forEach(function(evName) {
+            window.addEventListener(evName, function(e) { e.preventDefault(); }, { passive: false, capture: true });
+        });
+
         window.addEventListener('keydown', function(e) {
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
             

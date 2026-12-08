@@ -39,6 +39,7 @@ class SilisSchematic(QWidget):
         self.native_fast_view = None
         self._engine_loaded = False
         self._pending_load = None
+        self._last_loaded_schem = None
         self.layout.addWidget(self.stack)
 
     def ensure_engine(self):
@@ -107,12 +108,32 @@ class SilisSchematic(QWidget):
         self.ensure_engine()
 
     def eventFilter(self, obj, event):
-        if obj == self.native_fast_view and event.type() == QEvent.Type.MouseButtonDblClick:
-            x, y = event.position().x(), event.position().y()
-            if hasattr(self.fast_view, 'hit_test'):
-                module = self.fast_view.hit_test(x, y)
-                if module and module != "BOUNDARY":
-                    self.module_clicked.emit(module)
+        if obj == self.native_fast_view:
+            if event.type() == QEvent.Type.MouseButtonDblClick:
+                x, y = event.position().x(), event.position().y()
+                if hasattr(self.fast_view, 'hit_test'):
+                    module = self.fast_view.hit_test(x, y)
+                    if module and module != "BOUNDARY":
+                        self.module_clicked.emit(module)
+                        return True
+            elif event.type() == QEvent.Type.NativeGesture:
+                zoom_type = getattr(Qt.NativeGestureType, "ZoomNativeGesture", None)
+                if zoom_type is not None and hasattr(event, "gestureType") and event.gestureType() == zoom_type:
+                    if hasattr(self.native_fast_view, "setZoomFactor"):
+                        self.native_fast_view.setZoomFactor(1.0)
+                    val = float(event.value()) if hasattr(event, "value") else 0.0
+                    factor = max(0.5, min(2.0, 1.0 + val))
+                    pos = event.position() if hasattr(event, "position") else QPointF(0, 0)
+                    if hasattr(self.native_fast_view, "page"):
+                        try:
+                            page = self.native_fast_view.page()
+                            if page is not None and hasattr(page, "runJavaScript"):
+                                page.runJavaScript(
+                                    f"if (typeof window.zoomSchematicByFactor === 'function') "
+                                    f"{{ window.zoomSchematicByFactor({factor}, {float(pos.x())}, {float(pos.y())}); }}"
+                                )
+                        except Exception:
+                            pass
                     return True
         return super().eventFilter(obj, event)
 
@@ -266,7 +287,6 @@ class SilisSchematic(QWidget):
                 self._pending_load = (path, module, mode)
                 ui_trace(f"SilisSchematic.load_json EXIT reason=deferred_pending_load path={path!r} top_m={module!r}")
                 return
-            self.fast_view.clear()
             if not (os.path.exists(path) and path.endswith(".json")):
                 ui_trace(f"SilisSchematic.load_json EXIT reason=invalid_json path={path!r}")
                 return
@@ -284,6 +304,12 @@ class SilisSchematic(QWidget):
                 ui_trace(f"SilisSchematic.load_json EXIT reason=invalid_json path={path!r}")
                 return
             resolved_mod = self._resolve_top_module_from_json(path, module)
+            st = os.stat(path)
+            cache_key = (os.path.realpath(path), st.st_mtime_ns, st.st_size, resolved_mod, mode)
+            if getattr(self, "_last_loaded_schem", None) == cache_key:
+                ui_trace(f"SilisSchematic.load_json EXIT reason=cached_skip(mod={resolved_mod}) path={path!r}")
+                return
+            self.fast_view.clear()
             cells_count = len((_mods.get(resolved_mod) or {}).get("cells") or {})
             ui_trace(
                 f"SilisSchematic.load_json DISPATCH path={path!r} module={resolved_mod!r} "
@@ -297,6 +323,7 @@ class SilisSchematic(QWidget):
                 except Exception:
                     pass
             self.fast_view.load_json(path, resolved_mod, mode)
+            self._last_loaded_schem = cache_key
             self.fast_view.fit_in_view()
             vis2, sz2, p_vis2 = self._trace_geom()
             ui_trace(
@@ -600,6 +627,8 @@ class SchematicTab(QWidget):
             self.go_forward()
 
         elif mtype == "setPreset":
+            if hasattr(self, "view"):
+                self.view._last_loaded_schem = None
             # Always maintain block schematic view
             target_mode = "block"
             if 0 <= self.current_idx < len(self.history_stack):
@@ -610,6 +639,8 @@ class SchematicTab(QWidget):
                     self.on_module_clicked(curr["module"], force_mode=target_mode)
 
         elif mtype == "refresh":
+            if hasattr(self, "view"):
+                self.view._last_loaded_schem = None
             if 0 <= self.current_idx < len(self.history_stack):
                 curr = self.history_stack[self.current_idx]
                 self.invoke_engine(curr["module"], curr["mode"])

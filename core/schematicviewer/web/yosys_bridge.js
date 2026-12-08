@@ -7749,10 +7749,29 @@
         }
         return ret;
       }
+      function _build_port_stub_mod(mod) {
+        const devices = {};
+        let order = 0;
+        for (const [pname, pinfo] of Object.entries(mod && mod.ports || {})) {
+          const dir = pinfo && pinfo.direction || "input";
+          devices[pname] = {
+            type: dir === "output" ? "Output" : "Input",
+            net: pname,
+            order: order++,
+            bits: Array.isArray(pinfo && pinfo.bits) ? pinfo.bits.length : 1
+          };
+        }
+        return { devices, connectors: [] };
+      }
       function yosys_to_digitaljs(data, portmaps, options = {}) {
         const out = {};
+        const reqTop = options && options.top && data.modules && data.modules[options.top] ? options.top : null;
         for (const [name, mod] of Object.entries(data.modules)) {
-          out[name] = yosys_to_digitaljs_mod(name, mod, portmaps, options);
+          if (reqTop && name !== reqTop) {
+            out[name] = _build_port_stub_mod(mod);
+          } else {
+            out[name] = yosys_to_digitaljs_mod(name, mod, portmaps, options);
+          }
         }
         return out;
       }

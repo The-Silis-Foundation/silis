@@ -118,9 +118,13 @@ class YosysStructuralWorker(QThread):
                 f.write(f"dfflibmap -liberty {self.pdk_lib}\n")
                 f.write(f"abc -liberty {self.pdk_lib}\n")
             else:
-                # Hierarchical block mode: proc + memory -nomap lowers $memwr_v2/$memrd to $mem_v2 without flatten/techmap/abc
+                # Hierarchical block mode: collapse redundant mux trees/widths without flatten/techmap/abc
                 f.write("proc\n")
+                f.write("opt_expr\n")
+                f.write("opt_muxtree\n")
+                f.write("opt_clean\n")
                 f.write("memory -nomap\n")
+                f.write("wreduce\n")
                 f.write("opt_clean\n")
             f.write(f"write_json {out_path}\n")
             

@@ -13,7 +13,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QMessageBox
 )
-from PyQt6.QtCore import QUrl, QTimer
+from PyQt6.QtCore import QUrl, QTimer, QEvent, Qt
 from gui_shared_webengine import SharedWebEngineManager
 from signalpeeker.server import LocalWaveServer
 
@@ -287,6 +287,17 @@ class SignalPeeker(QWidget):
         view = web_mgr.attach_to(wc, "rohd_wave_viewer") if wc is not None else web_mgr.get_view()
         if view is not None:
             self.web_view = view
+            if hasattr(view, "setZoomFactor"):
+                try:
+                    view.setZoomFactor(1.0)
+                except Exception:
+                    pass
+            if not getattr(self, "_pinch_filter_installed", False) and hasattr(view, "installEventFilter"):
+                try:
+                    view.installEventFilter(self)
+                    self._pinch_filter_installed = True
+                except Exception:
+                    pass
         if self._is_initialized:
             return view
         if view:
@@ -601,6 +612,17 @@ class SignalPeeker(QWidget):
         view = (web_mgr.attach_to(wc, "rohd_wave_viewer") if wc is not None else web_mgr.get_view()) or self.__dict__.get("web_view") or web_mgr.get_view()
         if view is not None:
             self.web_view = view
+            if hasattr(view, "setZoomFactor"):
+                try:
+                    view.setZoomFactor(1.0)
+                except Exception:
+                    pass
+            if not getattr(self, "_pinch_filter_installed", False) and hasattr(view, "installEventFilter"):
+                try:
+                    view.installEventFilter(self)
+                    self._pinch_filter_installed = True
+                except Exception:
+                    pass
         if not view:
             self._pending_vcd_path = path
             ui_trace(f"SignalPeeker._send_vcd_to_webview DEFERRED (no WebEngine view) path={path!r}")
@@ -647,6 +669,24 @@ class SignalPeeker(QWidget):
                 )
         except Exception as e:
             ui_trace(f"SignalPeeker._send_vcd_to_webview ERROR: {e}")
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "web_view", None) and event.type() == QEvent.Type.NativeGesture:
+            zoom_type = getattr(Qt.NativeGestureType, "ZoomNativeGesture", None)
+            if zoom_type is not None and hasattr(event, "gestureType") and event.gestureType() == zoom_type:
+                if hasattr(obj, "setZoomFactor"):
+                    obj.setZoomFactor(1.0)
+                val = float(event.value()) if hasattr(event, "value") else 0.0
+                if hasattr(obj, "page") and val != 0.0:
+                    try:
+                        page = obj.page()
+                        fn = "zoomInWaveform" if val > 0 else "zoomOutWaveform"
+                        if page is not None and hasattr(page, "runJavaScript"):
+                            page.runJavaScript(f"if (typeof window.{fn} === 'function') window.{fn}();")
+                    except Exception:
+                        pass
+                return True
+        return super().eventFilter(obj, event)
 
     def add_signal_by_name(self, signal_name):
         """
