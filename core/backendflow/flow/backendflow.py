@@ -1974,13 +1974,34 @@ puts "SILIS_INIT_DONE"
                     fp_odb = os.path.join(results_dir, "floorplan.odb").replace("\\", "/")
                     fp_log = os.path.join(reports_dir, "floorplan.log").replace("\\", "/")
                     tcl_abs = run_fp_tcl.replace("\\", "/")
+                    init_tcl = ""
+                    for _icand in ("run_init.tcl", "run_resume_init.tcl"):
+                        _ip = os.path.join(proj_root, _icand)
+                        if os.path.isfile(_ip):
+                            init_tcl = _ip.replace("\\", "/")
+                            break
+                    _auto_init_tcl = ""
+                    if init_tcl:
+                        _auto_init_tcl = (
+                            f'if {{[catch {{set _c [ord::get_db_chip]}}] || $_c eq "NULL" || $_c eq ""}} {{ '
+                            f'puts "SILIS: Auto-initializing design from {os.path.basename(init_tcl)}..."; '
+                            f'source "{init_tcl}"; '
+                            f'}}; '
+                        )
                     cmd = (
                         f'log_begin "{fp_log}"; '
+                        f'if {{[catch {{ '
+                        f'{_auto_init_tcl}'
                         f'source "{tcl_abs}"; '
                         f'write_def "{fp_def}"; '
                         f'write_def "{def_abs_path}"; '
                         f'write_db "{fp_odb}"; '
-                        f'log_end; '
+                        f'}} _silis_fp_err]}} {{ '
+                        f'catch {{log_end}}; '
+                        f'puts stderr "\\[ERROR\\] Floorplan failed: $_silis_fp_err"; '
+                        f'error $_silis_fp_err; '
+                        f'}}; '
+                        f'catch {{log_end}}; '
                         f'puts "SILIS_FLOORPLAN_DONE"'
                     )
                     self.send_command_internal(cmd)

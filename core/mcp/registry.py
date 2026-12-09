@@ -1758,6 +1758,16 @@ class SilisMCPContext:
                             step_res = self._run_qt_backend(lambda s=step: pipe.run_step(s))
                 finally:
                     lp, tail = _harvest_stage_log(proj, step)
+                    _runner_obj = getattr(pipe, "runner", None)
+                    _live_errs = list(getattr(_runner_obj, "_step_errors", []) or []) if _runner_obj is not None else []
+                    _live_raw = "".join(getattr(_runner_obj, "_step_raw_log", []) or []) if _runner_obj is not None else ""
+                    _live_lines = [ln for ln in _live_raw.splitlines() if ln.strip()][-30:]
+                    if not tail and _live_lines:
+                        tail = _live_lines
+                    elif _live_errs:
+                        for _le in _live_errs:
+                            if _le not in tail:
+                                tail.append(_le)
                     if lp or tail:
                         prog(((idx + 1) / n) * 100.0, f"Finished step '{step}'", log_path=lp, raw_lines=tail)
                 _failed_res = (
@@ -1770,7 +1780,8 @@ class SilisMCPContext:
                     extra["ok"] = False
                     extra["status"] = "FAILED"
                     record_flow_stage(proj, step, status="FAILED")
-                    raise RuntimeError(f"Step '{step}' failed (see {lp or 'stage log'})")
+                    _err_detail = f": {_live_errs[-1]}" if _live_errs else (f": {tail[-1]}" if tail else "")
+                    raise RuntimeError(f"Step '{step}' failed (see {lp or 'stage log'}){_err_detail}")
                 try:
                     _step_ok = True
                     record_flow_stage(proj, step, status="DONE")

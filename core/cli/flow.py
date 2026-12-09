@@ -1270,6 +1270,7 @@ close $fp
         self._marker_seen = False
         self._had_error = False
         self._step_errors = []
+        self._step_raw_log = []
         self._cmd_start_time = time.time()
         ev = getattr(self.backend, "_step_done_event", None)
         if ev is None:
