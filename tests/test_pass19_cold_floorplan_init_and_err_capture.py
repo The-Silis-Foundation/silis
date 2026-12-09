@@ -83,6 +83,7 @@ class TestPass19ColdFloorplanInitAndErrCapture(unittest.TestCase):
                 project=proj,
                 runner=runner,
                 _spec_fps={},
+                run_fps=lambda: False,
                 _normalize_step=lambda s: s.lower(),
             )
 

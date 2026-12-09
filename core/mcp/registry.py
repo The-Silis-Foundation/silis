@@ -1637,6 +1637,9 @@ class SilisMCPContext:
                 prog((idx / n) * 100.0, f"Running step '{step}'")
                 s_opts = dict(step_options.get(step, {}) or step_options.get(step.lower(), {}) or {})
                 try:
+                    _runner_ref = getattr(pipe, "runner", None)
+                    if _runner_ref is not None and hasattr(self, "_dispatcher") and self._dispatcher is not None:
+                        _runner_ref._qt_dispatch_fn = lambda f, _d=self._dispatcher: _d.call(f, timeout=60.0)
                     if step.lower() == "export_macro":
                         pkg = pipe.export_macro(macro_name=args.get("macro_name") or proj.top_module)
                         extra["export_macro"] = pkg
@@ -1688,15 +1691,15 @@ class SilisMCPContext:
                         extra["openram"] = out_ram
                         if hasattr(proj, "get_generated_macros_info"):
                             extra["generated_macros"] = proj.get_generated_macros_info()
-                    elif step.lower() == "fps":
-                        step_res = self._run_qt_backend(lambda: pipe.run_fps())
+                    elif step.lower() in ("fps", "floorplan", "fp"):
+                        step_res = pipe.run_fps()
                     elif step.lower() in ("sta", "pat"):
-                        self._run_qt_backend(lambda: pipe.signoff("pat"))
+                        step_res = pipe.signoff("pat")
                     elif step.lower() == "drc":
-                        self._run_qt_backend(lambda: pipe.signoff("drc"))
+                        step_res = pipe.signoff("drc")
                     elif step.lower() == "antenna":
                         try:
-                            ant_rep = self._run_qt_backend(lambda: pipe.signoff("antenna"))
+                            ant_rep = pipe.signoff("antenna")
                             ant_clean = bool(getattr(ant_rep, "is_clean", False))
                             ant_cnt = int(getattr(ant_rep, "violations_count", 0))
                             ant_fp = getattr(ant_rep, "file_path", None)
@@ -1725,37 +1728,26 @@ class SilisMCPContext:
                             extra["status"] = "FAILED"
                             extra["ok"] = False
                     elif step.lower() == "dft":
-                        self._run_qt_backend(lambda kw=s_opts: pipe.dft(**kw))
+                        step_res = pipe.dft(**s_opts)
                     elif step.lower() == "lvs":
-                        self._run_qt_backend(lambda: pipe.lvs())
+                        step_res = pipe.lvs()
                     elif step.lower() == "gls":
-                        self._run_qt_backend(lambda: pipe.gls())
+                        step_res = pipe.gls()
                     elif step.lower() == "fill":
                         _fm = args.get("fill_masters") if args.get("fill_masters") is not None else s_opts.get("fill_masters")
                         _id = args.get("insert_decap") if args.get("insert_decap") is not None else s_opts.get("insert_decap", True)
-                        self._run_qt_backend(lambda fm=_fm, ins=bool(_id): pipe.fill(insert_decap=ins, fill_masters=fm))
+                        step_res = pipe.fill(insert_decap=bool(_id), fill_masters=_fm)
                     elif step.lower() == "tapeout":
-                        self._run_qt_backend(lambda: pipe.tapeout())
+                        step_res = pipe.tapeout()
                     elif step.lower() == "signoff_all":
                         for s_gate in ("pat", "drc", "antenna"):
-                            self._run_qt_backend(lambda sg=s_gate: pipe.signoff(sg))
-                        self._run_qt_backend(lambda: pipe.dft())
-                        self._run_qt_backend(lambda: pipe.lvs())
-                        self._run_qt_backend(lambda: pipe.gls())
-                        self._run_qt_backend(lambda: pipe.tapeout())
+                            pipe.signoff(s_gate)
+                        pipe.dft()
+                        pipe.lvs()
+                        pipe.gls()
+                        pipe.tapeout()
                     else:
-                        _runner = getattr(pipe, "runner", None)
-                        _norm_s = pipe._normalize_step(step) if hasattr(pipe, "_normalize_step") else step.lower()
-                        if (
-                            _runner is not None
-                            and hasattr(_runner, "dispatch_step")
-                            and hasattr(_runner, "wait_step")
-                            and _norm_s not in ("synthesis", "place", "cts", "route", "fill", "dft", "gds", "signoff", "lvs", "gls", "tapeout")
-                        ):
-                            _dinfo = self._run_qt_backend(lambda s=step: _runner.dispatch_step(s))
-                            step_res = _runner.wait_step(_dinfo)
-                        else:
-                            step_res = self._run_qt_backend(lambda s=step: pipe.run_step(s))
+                        step_res = pipe.run_step(step)
                 finally:
                     lp, tail = _harvest_stage_log(proj, step)
                     _runner_obj = getattr(pipe, "runner", None)

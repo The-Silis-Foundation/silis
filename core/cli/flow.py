@@ -15,9 +15,9 @@ import logging
 
 try:
     from PyQt6.QtWidgets import QApplication
-    from PyQt6.QtCore import QProcess
+    from PyQt6.QtCore import QProcess, QThread
 except ImportError:
-    QApplication = QProcess = None
+    QApplication = QProcess = QThread = None
 
 from . import tui_editor
 try:
@@ -136,6 +136,12 @@ def resolve_tcl_input(default_script, tcl_arg, title="ASIC TCL Script"):
 
     # Inline string
     return tcl_arg.replace("\\n", "\n")
+
+
+def _marker_emitted(text: str, marker: str) -> bool:
+    if not text or not marker:
+        return False
+    return bool(re.search(rf'(?m)^[ \t]*{re.escape(marker)}[ \t]*\r?$', text))
 
 
 class HeadlessASICRunner:
@@ -354,11 +360,14 @@ class HeadlessASICRunner:
 
             marker = getattr(self, "_current_step_marker", None)
             acc_txt = "".join(getattr(self, "_step_raw_log", []) or []) if getattr(self, "_step_raw_log", None) is not None else data
-            if marker and (marker in data or marker in acc_txt):
+            if marker and (_marker_emitted(data, marker) or _marker_emitted(acc_txt, marker)):
                 self._marker_seen = True
-                if not getattr(self, "_step_errors", None):
+                if not getattr(self, "_step_errors", None) and not getattr(self, "_had_error", False):
                     self._had_error = False
                 self.backend.cmd_active = False
+                _ev = getattr(self, "_cmd_done_event", None)
+                if _ev is not None:
+                    _ev.set()
             elif re.search(r'(?:^|\n)openroad>\s*$', data):
                 # Prompt received at the end of output chunk (only after real output following command echo).
                 cmd_start = getattr(self, "_cmd_start_time", 0)
@@ -366,6 +375,9 @@ class HeadlessASICRunner:
                     if "source " not in data.splitlines()[-1]:
                         self._had_error = True
                         self.backend.cmd_active = False
+                        _ev = getattr(self, "_cmd_done_event", None)
+                        if _ev is not None:
+                            _ev.set()
         except Exception as e:
             logging.error(f"Error in _streaming_read_stdout: {e}", exc_info=True)
             self._had_error = True
@@ -387,20 +399,8 @@ class HeadlessASICRunner:
                         break
 
     def execute_tcl(self, tcl_script, step_name="step"):
-        self._ensure_backend_running()
-        # Flush any residual output from prior commands
-        self.app.processEvents()
-        if self.backend.proc:
-            self.backend.proc.readAllStandardOutput()
-
+        import threading as _th
         marker = f"SILIS_{step_name.upper()}_DONE"
-        self._current_step_marker = marker
-        self._marker_seen = False
-        self._had_error = False
-        self._cmd_start_time = time.time()
-        self._term_len_at_start = len(self.backend.term_log.toPlainText()) if hasattr(self.backend.term_log, "toPlainText") else len(str(self.backend.term_log))
-        self.backend.cmd_active = True
-
         script_file = os.path.join(self.proj_dir, f"run_{step_name}.tcl").replace("\\", "/")
         fp_helper = os.path.join(REPO_ROOT, "backendflow", "floorplanner", "silis_fp.tcl").replace("\\", "/")
         if not os.path.exists(fp_helper):
@@ -453,11 +453,44 @@ if {[info commands gds] eq ""} {
             f.write(tcl_script)
             f.write(f'\nputs "{marker}"\n')
 
-        self.backend.proc.write(f"source \"{script_file}\"\n".encode())
-        self._wait_for_backend()
+        done_ev = _th.Event()
+
+        def _dispatch():
+            self._ensure_backend_running()
+            self.app.processEvents()
+            if self.backend.proc:
+                self.backend.proc.readAllStandardOutput()
+            self._current_step_marker = marker
+            self._marker_seen = False
+            self._had_error = False
+            self._step_errors = []
+            self._step_raw_log = []
+            self._cmd_done_event = done_ev
+            self._cmd_start_time = time.time()
+            self._term_len_at_start = len(self.backend.term_log.toPlainText()) if hasattr(self.backend.term_log, "toPlainText") else len(str(self.backend.term_log))
+            self.backend.cmd_active = True
+            self.backend.proc.write(f"source \"{script_file}\"\n".encode())
+
+        _qt_disp = getattr(self, "_qt_dispatch_fn", None)
+        _on_bg = self.app is not None and QThread.currentThread() != self.app.thread()
+        if _on_bg and callable(_qt_disp):
+            _qt_disp(_dispatch)
+            t_wait = time.time()
+            while time.time() - t_wait < 1800.0:
+                if done_ev.wait(timeout=0.1):
+                    break
+                if not getattr(self.backend, "cmd_active", False):
+                    break
+                if getattr(self, "_marker_seen", False) or getattr(self, "_had_error", False):
+                    break
+        else:
+            _dispatch()
+            self._wait_for_backend()
+
         success = (not getattr(self, "_had_error", False)) and getattr(self, "_marker_seen", False)
         self._current_step_marker = None
         self._marker_seen = False
+        self._cmd_done_event = None
         self.backend.cmd_active = False
         return success
 
@@ -472,9 +505,9 @@ if {[info commands gds] eq ""} {
                 # If idle and prompt returned or error encountered
                 cur_marker = getattr(self, "_current_step_marker", None)
                 acc_txt = "".join(getattr(self, "_step_raw_log", []) or []) if getattr(self, "_step_raw_log", None) is not None else ""
-                if cur_marker and cur_marker in acc_txt:
+                if cur_marker and _marker_emitted(acc_txt, cur_marker):
                     self._marker_seen = True
-                    if not getattr(self, "_step_errors", None):
+                    if not getattr(self, "_step_errors", None) and not getattr(self, "_had_error", False):
                         self._had_error = False
                     self.backend.cmd_active = False
                     break
@@ -483,9 +516,9 @@ if {[info commands gds] eq ""} {
                     if time.time() - cmd_start > 1.0:
                         full_txt = self.backend.term_log.toPlainText() if hasattr(self.backend.term_log, "toPlainText") else str(self.backend.term_log)
                         delta_txt = full_txt[getattr(self, "_term_len_at_start", 0):]
-                        if cur_marker in delta_txt:
+                        if _marker_emitted(delta_txt, cur_marker):
                             self._marker_seen = True
-                            if not getattr(self, "_step_errors", None):
+                            if not getattr(self, "_step_errors", None) and not getattr(self, "_had_error", False):
                                 self._had_error = False
                             self.backend.cmd_active = False
                             break
@@ -724,6 +757,12 @@ read_lef "{self.ide.active_pdk['lef']}"
 read_sdc "{sdc_path}"
 {upf_resume_cmd}{dom_areas_cmd}
 """
+            if getattr(self, "backend", None) is not None and getattr(self.backend, "proc", None) is not None:
+                try:
+                    if self.backend.proc.state() == QProcess.ProcessState.Running and hasattr(self.backend, "reset_backend"):
+                        self.backend.reset_backend()
+                except Exception:
+                    pass
             self.execute_tcl(tcl, "resume_init")
             self._design_loaded = True
             return True
@@ -825,9 +864,10 @@ set upf_file "{os.path.join(root, 'power', 'design.upf').replace(chr(92), '/')}"
 if {{$_cfg_upf ne "" && [file isfile "$_cfg_upf"]}} {{ set upf_file $_cfg_upf }}
 if {{![file isfile "$upf_file"]}} {{ set upf_file "{os.path.join(root, 'design.upf').replace(chr(92), '/')}" }}
 set shim_file "{os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'backendflow', 'shims', 'openroad_upf_shim.tcl')).replace('\\', '/')}"
-if {{[file isfile "$shim_file"] && [file isfile "$upf_file"]}} {{
+if {{![info exists ::SILIS_UPF_LOADED] && [file isfile "$shim_file"] && [file isfile "$upf_file"]}} {{
     source "$shim_file"
     read_upf -file "$upf_file"
+    set ::SILIS_UPF_LOADED 1
 }}
 
 set block [::ord::get_db_block]

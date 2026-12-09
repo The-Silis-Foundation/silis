@@ -2753,7 +2753,7 @@ class Pipeline:
         lines.append(f'if {{[file exists "{shim_path}"]}} {{ source "{shim_path}" }}')
         if upf_f and os.path.isfile(upf_f):
             upf_f_tcl = os.path.abspath(upf_f).replace("\\", "/")
-            lines.append(f'if {{[file exists "{upf_f_tcl}"]}} {{ source "{upf_f_tcl}" }}')
+            lines.append(f'if {{![info exists ::SILIS_UPF_LOADED] && [file exists "{upf_f_tcl}"]}} {{ source "{upf_f_tcl}"; set ::SILIS_UPF_LOADED 1 }}')
 
         # 1. VOLTAGE ISLAND PHYSICAL AREAS (IEEE 1801 UPF)
         lines.append("# === 1. VOLTAGE ISLAND PHYSICAL AREAS ===")
@@ -2871,6 +2871,9 @@ class Pipeline:
             lines.extend([
                 "# === 5. BLOCK PIN PLACEMENT ===",
                 self._make_tracks_cmd(),
+            ])
+            lines.extend(self._build_block_pin_constraint_lines(io_spec))
+            lines.extend([
                 f'place_pins -hor_layers "{hor_lyr}" -ver_layers "{ver_lyr}" -corner_avoidance {corn_avoid} -min_distance {min_dist}',
                 "",
             ])
@@ -3540,16 +3543,75 @@ class Pipeline:
             cmds.append(f'source "{rc}"')
         return "\n".join(cmds)
 
+    def _build_block_pin_constraint_lines(self, io_spec: Dict[str, Any]) -> List[str]:
+        """Parses pin_order_file and pin_constraints into OpenROAD set_io_pin_constraint commands."""
+        edge_map = {
+            "n": "top", "north": "top", "top": "top",
+            "s": "bottom", "south": "bottom", "bottom": "bottom",
+            "e": "right", "east": "right", "right": "right",
+            "w": "left", "west": "left", "left": "left",
+        }
+        by_edge: Dict[str, List[str]] = {"top": [], "bottom": [], "right": [], "left": []}
+
+        pof = io_spec.get("pin_order_file")
+        if pof and isinstance(pof, str):
+            pof_path = pof if os.path.isabs(pof) else os.path.join(self.project.root_dir, pof)
+            if os.path.isfile(pof_path):
+                cur_edge = None
+                try:
+                    with open(pof_path, "r", encoding="utf-8", errors="ignore") as f:
+                        for raw in f:
+                            ln = raw.strip()
+                            if not ln:
+                                continue
+                            if ln.startswith("#"):
+                                tag = ln.lstrip("#").strip().lower()
+                                if tag in edge_map:
+                                    cur_edge = edge_map[tag]
+                                continue
+                            if cur_edge:
+                                by_edge[cur_edge].append(ln)
+                except Exception:
+                    pass
+
+        for pc in (io_spec.get("pin_constraints") or []):
+            if not isinstance(pc, dict):
+                continue
+            raw_edge = str(pc.get("edge") or pc.get("region") or "").strip().lower()
+            edge = edge_map.get(raw_edge)
+            if not edge:
+                continue
+            pins = pc.get("pins") or ([pc["pin"]] if pc.get("pin") else [])
+            if isinstance(pins, str):
+                pins = pins.split()
+            for p in pins:
+                ps = str(p).strip()
+                if ps:
+                    by_edge[edge].append(ps)
+
+        out: List[str] = []
+        for edge in ("top", "bottom", "left", "right"):
+            pins = list(dict.fromkeys(by_edge[edge]))
+            if pins:
+                pin_list = " ".join(pins)
+                out.append(f'catch {{ set_io_pin_constraint -pin_names {{{pin_list}}} -region {edge}:* }}')
+        return out
+
     def run_fps(self, tcl_out_path: Optional[str] = None, fresh: bool = True) -> bool:
         """
         Unified FloorPlan Synthesis (FPS) Orchestrator.
         Synthesizes all declared physical specifications into a single run_floorplan.tcl script,
         and executes OpenROAD in one holistic pass.
         """
-        tcl_script = self.render_fps_tcl()
         out_script = tcl_out_path or os.path.join(self.project.root_dir, "run_floorplan.tcl")
-        with open(out_script, "w") as f:
-            f.write(tcl_script)
+        spec = getattr(self, "_spec_fps", {}) or {}
+        if not spec.get("floorplan") and os.path.isfile(out_script):
+            with open(out_script, "r", encoding="utf-8", errors="ignore") as f:
+                tcl_script = f.read()
+        else:
+            tcl_script = self.render_fps_tcl()
+            with open(out_script, "w") as f:
+                f.write(tcl_script)
 
         spec = getattr(self, "_spec_fps", {})
         fp_spec = spec.get("floorplan", {})
@@ -3625,7 +3687,11 @@ class Pipeline:
         # Unified FPS executes full initialize_floorplan from netlist, so ensure design is cleanly initialized from netlist (not resuming old temp.def)
         if fresh or not getattr(self.runner, "_design_loaded", False):
             if hasattr(self.backend, "reset_backend"):
-                self.backend.reset_backend()
+                _qt_disp = getattr(self.runner, "_qt_dispatch_fn", None)
+                if callable(_qt_disp):
+                    _qt_disp(self.backend.reset_backend)
+                else:
+                    self.backend.reset_backend()
             self.runner._design_loaded = False
             self._init_db()
             self.runner._design_loaded = True

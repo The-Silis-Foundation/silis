@@ -222,7 +222,7 @@ proc create_region {args} {
             proc _silis_strip_clears_macros {blk dbu sx1 sy1 sx2 sy2} {
                 foreach mi [$blk getInsts] {
                     set m [$mi getMaster]
-                    if {[$m getType] eq "BLOCK" || [$mi getType] eq "MACRO"} {
+                    if {[$m getType] eq "BLOCK" || [$m getType] eq "MACRO"} {
                         set mb [$mi getBBox]
                         set mx1 [expr {[$mb xMin] / $dbu}]
                         set my1 [expr {[$mb yMin] / $dbu}]
