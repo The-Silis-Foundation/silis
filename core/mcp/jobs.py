@@ -216,8 +216,17 @@ class MCPJobManager:
 
                         res = fn(_prog_with_loader, cancel_ev)
                         self.release_project_lock(norm_proj, job_id)
+                        res_failed = isinstance(res, dict) and (
+                            res.get("ok") is False or str(res.get("status", "")).upper() == "FAILED"
+                        )
                         with self._lock:
-                            rec["status"] = "CANCELLED" if cancel_ev.is_set() else "DONE"
+                            if cancel_ev.is_set():
+                                rec["status"] = "CANCELLED"
+                            elif res_failed:
+                                rec["status"] = "FAILED"
+                                rec["error"] = res.get("error") or "Job returned FAILED"
+                            else:
+                                rec["status"] = "DONE"
                             rec["progress_pct"] = 100.0 if rec["status"] == "DONE" else rec["progress_pct"]
                             rec["result"] = res
                             rec["finished_at"] = time.time()

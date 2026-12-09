@@ -636,7 +636,8 @@ Pattern "silis_patterns" {{
         """
         Exports a self-checking Verilog testbench validating the ATPG patterns.
         """
-        chain_len = max(len(self.scan_cells), 1)
+        pats = self.test_patterns[:16]
+        chain_len = max([len(self.scan_cells)] + [len(p["scan_vector"]) for p in pats] + [1])
         tb = f"""`timescale 1ns/1ps
 // Silis Auto-Generated ATPG Self-Checking Simulation Testbench
 // Module: {self.top_module}
@@ -651,6 +652,8 @@ module {self.top_module}_atpg_tb;
   integer p_idx;
   integer bit_idx;
   integer total_errors;
+  reg [{chain_len - 1}:0] stim_vec;
+  reg [{chain_len - 1}:0] exp_vec;
 
   {self.top_module} u_dut (
     .{self.scan_clk_port}(clk),
@@ -669,6 +672,8 @@ module {self.top_module}_atpg_tb;
     scan_in = 0;
     scan_en = 0;
     total_errors = 0;
+    stim_vec = {chain_len}'b0;
+    exp_vec = {{{chain_len}{{1'bx}}}};
 
     #20;
     $display("=== STARTING ATPG PRODUCTION PATTERN VALIDATION ===");
@@ -676,14 +681,27 @@ module {self.top_module}_atpg_tb;
 
     // Loop through ATPG patterns
 """
-        for i, pat in enumerate(self.test_patterns[:16]):
+        for pat in pats:
             vec = pat["scan_vector"]
+            n_bits = len(vec)
+            raw_exp = pat.get("expected_response")
+            if raw_exp is None:
+                exp_str = "x" * n_bits
+            else:
+                exp_str = (str(raw_exp) + ("x" * n_bits))[:n_bits]
             tb += f"""
-    // Pattern {pat['pattern_id']}
+    // Pattern {pat['pattern_id']} ({n_bits} bits)
+    stim_vec[{n_bits - 1}:0] = {n_bits}'b{vec};
+    exp_vec[{n_bits - 1}:0] = {n_bits}'b{exp_str};
     scan_en = 1;
-    for (bit_idx = 0; bit_idx < {min(len(vec), 8)}; bit_idx = bit_idx + 1) begin
-      scan_in = {1 if vec[0] == '1' else 0};
+    for (bit_idx = 0; bit_idx < {n_bits}; bit_idx = bit_idx + 1) begin
+      scan_in = stim_vec[bit_idx];
       @(posedge clk);
+      #1;
+      if (exp_vec[bit_idx] !== 1'bx && scan_out !== exp_vec[bit_idx]) begin
+        total_errors = total_errors + 1;
+        $display("[ATPG MISMATCH] pattern=%0d bit=%0d exp=%b got=%b", {pat['pattern_id']}, bit_idx, exp_vec[bit_idx], scan_out);
+      end
     end
     scan_en = 0;
     @(posedge clk); // Capture cycle

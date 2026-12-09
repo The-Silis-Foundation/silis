@@ -1689,7 +1689,7 @@ class SilisMCPContext:
                         if hasattr(proj, "get_generated_macros_info"):
                             extra["generated_macros"] = proj.get_generated_macros_info()
                     elif step.lower() == "fps":
-                        self._run_qt_backend(lambda: pipe.run_fps())
+                        step_res = self._run_qt_backend(lambda: pipe.run_fps())
                     elif step.lower() in ("sta", "pat"):
                         self._run_qt_backend(lambda: pipe.signoff("pat"))
                     elif step.lower() == "drc":
@@ -1744,14 +1744,37 @@ class SilisMCPContext:
                         self._run_qt_backend(lambda: pipe.gls())
                         self._run_qt_backend(lambda: pipe.tapeout())
                     else:
-                        self._run_qt_backend(lambda s=step: pipe.run_step(s))
+                        _runner = getattr(pipe, "runner", None)
+                        _norm_s = pipe._normalize_step(step) if hasattr(pipe, "_normalize_step") else step.lower()
+                        if (
+                            _runner is not None
+                            and hasattr(_runner, "dispatch_step")
+                            and hasattr(_runner, "wait_step")
+                            and _norm_s not in ("synthesis", "place", "cts", "route", "fill", "dft", "gds", "signoff", "lvs", "gls", "tapeout")
+                        ):
+                            _dinfo = self._run_qt_backend(lambda s=step: _runner.dispatch_step(s))
+                            step_res = _runner.wait_step(_dinfo)
+                        else:
+                            step_res = self._run_qt_backend(lambda s=step: pipe.run_step(s))
                 finally:
                     lp, tail = _harvest_stage_log(proj, step)
                     if lp or tail:
                         prog(((idx + 1) / n) * 100.0, f"Finished step '{step}'", log_path=lp, raw_lines=tail)
+                _failed_res = (
+                    (step_res is False)
+                    or (isinstance(step_res, dict) and (step_res.get("ok") is False or str(step_res.get("status", "")).upper() == "FAILED"))
+                    or (extra.get("ok") is False)
+                    or (str(extra.get("status", "")).upper() == "FAILED")
+                )
+                if _failed_res:
+                    extra["ok"] = False
+                    extra["status"] = "FAILED"
+                    record_flow_stage(proj, step, status="FAILED")
+                    raise RuntimeError(f"Step '{step}' failed (see {lp or 'stage log'})")
                 try:
-                    _step_ok = extra.get("ok", True) is not False
-                    record_flow_stage(proj, step, status="DONE" if _step_ok else "FAILED")
+                    _step_ok = True
+                    record_flow_stage(proj, step, status="DONE")
+                    step_res = None
                     if step.lower() in ("synth", "synthesis"):
                         _sc = scan_stage_log(proj, "synth")
                         if self.ide is not None and hasattr(self.ide, "on_mcp_diagnostics"):
@@ -1788,7 +1811,9 @@ class SilisMCPContext:
                     "floorplan", "fps", "fp", "init", "tapcells", "pdn", "iopins", "io_pins", "pins",
                     "place", "cts", "clock", "route", "routing", "fill", "decap", "gds", "stream",
                 ):
-                    self._run_gui(lambda: self.ide.refresh_layout_viewers(), wait=False)
+                    _fp_def = os.path.join(proj.root_dir, "results", f"{proj.top_module}_floorplan.def")
+                    _fresh_def = _fp_def if (step.lower() in ("floorplan", "fps", "fp") and os.path.isfile(_fp_def)) else proj.get_def()
+                    self._run_gui(lambda _d=_fresh_def: self.ide.refresh_layout_viewers(def_path=_d), wait=False)
             if self.ide is not None:
                 self._run_gui(lambda: setattr(self.ide, "_mcp_job_active", False), wait=False)
             gv = _route_for_step(steps[-1])

@@ -1948,7 +1948,43 @@ puts "SILIS_INIT_DONE"
             except Exception as e:
                 return f"# Error loading {filename}: {e}"
 
-        if step_name in ("FP Studio", "Floorplan"): 
+        if step_name in ("FP Studio", "Floorplan"):
+            proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
+            base = self.ide.get_context()[1] or "design"
+            run_fp_tcl = os.path.join(proj_root, "run_floorplan.tcl")
+            fps_spec_json = os.path.join(proj_root, "floorplan", "fps_spec.json")
+            if bypass_prompt or getattr(self.ide, 'headless', False):
+                if os.path.isfile(fps_spec_json) and (
+                    not os.path.isfile(run_fp_tcl)
+                    or os.path.getmtime(fps_spec_json) > os.path.getmtime(run_fp_tcl)
+                ):
+                    try:
+                        from sdk.pipeline import Pipeline
+                        from sdk.project import Project
+                        _proj = Project(proj_root)
+                        _pipe = Pipeline(_proj)
+                        _tcl = _pipe.render_fps_tcl()
+                        if _tcl:
+                            with open(run_fp_tcl, "w", encoding="utf-8") as _tf:
+                                _tf.write(_tcl)
+                    except Exception:
+                        pass
+                if os.path.isfile(run_fp_tcl):
+                    fp_def = os.path.join(results_dir, f"{base}_floorplan.def").replace("\\", "/")
+                    fp_odb = os.path.join(results_dir, "floorplan.odb").replace("\\", "/")
+                    fp_log = os.path.join(reports_dir, "floorplan.log").replace("\\", "/")
+                    tcl_abs = run_fp_tcl.replace("\\", "/")
+                    cmd = (
+                        f'log_begin "{fp_log}"; '
+                        f'source "{tcl_abs}"; '
+                        f'write_def "{fp_def}"; '
+                        f'write_def "{def_abs_path}"; '
+                        f'write_db "{fp_odb}"; '
+                        f'log_end; '
+                        f'puts "SILIS_FLOORPLAN_DONE"'
+                    )
+                    self.send_command_internal(cmd)
+                    return
             self.floorplanner_dialog = InteractiveFloorplannerWidget(self.ide.project_config, self.pdk_mgr, self)
             if bypass_prompt or getattr(self.ide, 'headless', False):
                 self.floorplanner_dialog.init_floorplan()
@@ -2340,6 +2376,9 @@ foreach net [$blk getNets] {
         if self.pending_init and ("OpenROAD" in data or "openroad>" in data): self.send_command_internal(self.pending_init); self.pending_init = None
         if self.cmd_active and "openroad>" in data: 
             self.cmd_active = False
+            ev = getattr(self, "_step_done_event", None)
+            if ev is not None:
+                ev.set()
             self.force_refresh_view()
             if hasattr(self.ide, "refresh_layout_viewers"):
                 self.ide.refresh_layout_viewers()
@@ -2535,6 +2574,9 @@ foreach net [$blk getNets] {
                 self.proc.waitForStarted(1500)
         if self.proc and self.proc.state() == QProcess.ProcessState.Running: 
             self.cmd_active = True
+            ev = getattr(self, "_step_done_event", None)
+            if ev is not None:
+                ev.clear()
             self.start_spinner()
             self.proc.write(f"{cmd}\n".encode())
         else:

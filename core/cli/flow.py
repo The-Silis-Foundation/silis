@@ -1246,6 +1246,69 @@ close $fp
         print(f"[SUCCESS] Step {step_name} completed.")
         return True
 
+    def dispatch_step(self, step_name, tcl_arg=None):
+        """
+        Dispatches a BackendWidget step on the Qt main thread and returns immediately
+        without blocking the Qt event loop while OpenROAD executes.
+        """
+        import threading as _th
+        gui_step_map = {
+            "init": "Init", "tapcells": "Tapcells", "floorplan": "Floorplan", "fp": "Floorplan",
+            "pdn": "PDN", "iopins": "IO Pins", "place": "Place", "cts": "CTS", "route": "Route",
+            "fill": "Fill", "antenna": "Antenna", "sta": "PAT", "pat": "PAT", "dft": "DFT",
+            "gds": "GDS", "lvs": "LVS", "gls": "GLS", "sdf": "SDF", "tapeout": "Tapeout",
+        }
+        gui_step = gui_step_map.get(step_name.lower(), step_name.capitalize())
+        print(f"[SILIS] Dispatched step '{gui_step}' via BackendWidget...")
+        self.app.processEvents()
+        if self.backend.proc:
+            self.backend.proc.readAllStandardOutput()
+
+        step_tag = gui_step.lower().replace(" ", "_")
+        marker = f"SILIS_{step_tag.upper()}_DONE"
+        self._current_step_marker = marker
+        self._marker_seen = False
+        self._had_error = False
+        self._step_errors = []
+        self._cmd_start_time = time.time()
+        ev = getattr(self.backend, "_step_done_event", None)
+        if ev is None:
+            ev = _th.Event()
+            self.backend._step_done_event = ev
+        ev.clear()
+        self.backend.cmd_active = True
+        self.backend.run_flow_step(gui_step, bypass_prompt=True)
+        return {"step_name": step_name, "gui_step": gui_step, "marker": marker, "event": ev}
+
+    def wait_step(self, dispatch_info, timeout_sec=1800):
+        """
+        Waits on a background thread for a dispatched BackendWidget step to complete,
+        never holding the Qt main thread.
+        """
+        step_name = dispatch_info["step_name"]
+        ev = dispatch_info["event"]
+        t0 = time.time()
+        while time.time() - t0 < timeout_sec:
+            if ev.wait(timeout=0.1):
+                break
+            if not getattr(self.backend, "cmd_active", False):
+                break
+            if getattr(self, "_marker_seen", False) or getattr(self, "_had_error", False):
+                break
+        has_err = getattr(self, "_had_error", False)
+        marker_ok = getattr(self, "_marker_seen", False)
+        step_errs = list(getattr(self, "_step_errors", []) or [])
+        if marker_ok and not step_errs:
+            has_err = False
+        self._current_step_marker = None
+        self._marker_seen = False
+        self.backend.cmd_active = False
+        if has_err or not marker_ok:
+            print(f"[ERR] Step {step_name} failed due to errors.")
+            return False
+        print(f"[SUCCESS] Step {step_name} completed.")
+        return True
+
     def run_fill(self):
         return self.run_step("fill")
 
