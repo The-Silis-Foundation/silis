@@ -319,7 +319,10 @@ class SilisSchematic(QWidget):
                 try:
                     page = self.native_fast_view.page()
                     if page is not None and hasattr(page, "runJavaScript"):
-                        page.runJavaScript(f"window._silisRequestedTop = {json.dumps(resolved_mod)};")
+                        page.runJavaScript(
+                            f"window._silisRequestedTop = {json.dumps(resolved_mod)}; "
+                            f"window._silisRequestedMode = {json.dumps(mode)};"
+                        )
                 except Exception:
                     pass
             self.fast_view.load_json(path, resolved_mod, mode)

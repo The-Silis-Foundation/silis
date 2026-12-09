@@ -8599,6 +8599,103 @@
         }
         return mout;
       }
+      function _collapse_core_primitives_in_block_mode(output) {
+        if (!output || !output.devices || !Array.isArray(output.connectors))
+          return output;
+        const keepTopTypes = new Set(["Input", "Output", "Clock", "Subcircuit"]);
+        let subCount = 0;
+        const groupedIds = new Set();
+        let primCount = 0;
+        for (const [dname, dev] of Object.entries(output.devices)) {
+          if (!dev) continue;
+          if (dev.type === "Subcircuit") {
+            subCount++;
+          } else if (!keepTopTypes.has(dev.type)) {
+            groupedIds.add(dname);
+            if (dev.type !== "Constant") primCount++;
+          }
+        }
+        if (subCount < 1 || primCount <= 25)
+          return output;
+
+        const subId = "Core_Logic_Control";
+        const instId = "core_logic_inst";
+        const subCirc = { devices: {}, connectors: [] };
+        for (const dname of groupedIds) {
+          subCirc.devices[dname] = output.devices[dname];
+          delete output.devices[dname];
+        }
+
+        const topConnectors = [];
+        const inPorts = new Map();
+        const outPorts = new Map();
+        let inIdx = 0;
+        let outIdx = 0;
+        let portOrder = 0;
+
+        for (const conn of output.connectors) {
+          const fromIn = conn.from && groupedIds.has(conn.from.id);
+          const toIn = conn.to && groupedIds.has(conn.to.id);
+          if (!fromIn && !toIn) {
+            topConnectors.push(conn);
+          } else if (fromIn && toIn) {
+            subCirc.connectors.push(conn);
+          } else if (!fromIn && toIn) {
+            const key = `${conn.from.id}:${conn.from.port}`;
+            let pname = inPorts.get(key);
+            if (!pname) {
+              const base = conn.name && !subCirc.devices[conn.name] ? String(conn.name) : `in_${inIdx++}`;
+              pname = subCirc.devices[base] ? `in_${inIdx++}` : base;
+              inPorts.set(key, pname);
+              subCirc.devices[pname] = {
+                type: "Input",
+                net: pname,
+                label: pname,
+                order: portOrder++,
+                bits: 1
+              };
+              const topConn = { from: conn.from, to: { id: instId, port: pname } };
+              if (conn.name) topConn.name = conn.name;
+              topConnectors.push(topConn);
+            }
+            const subConn = { from: { id: pname, port: "out" }, to: conn.to };
+            if (conn.name) subConn.name = conn.name;
+            subCirc.connectors.push(subConn);
+          } else {
+            const key = `${conn.from.id}:${conn.from.port}`;
+            let pname = outPorts.get(key);
+            if (!pname) {
+              const base = conn.name && !subCirc.devices[conn.name] ? String(conn.name) : `out_${outIdx++}`;
+              pname = subCirc.devices[base] ? `out_${outIdx++}` : base;
+              outPorts.set(key, pname);
+              subCirc.devices[pname] = {
+                type: "Output",
+                net: pname,
+                label: pname,
+                order: portOrder++,
+                bits: 1
+              };
+              const subConn = { from: conn.from, to: { id: pname, port: "in" } };
+              if (conn.name) subConn.name = conn.name;
+              subCirc.connectors.push(subConn);
+            }
+            const topConn = { from: { id: instId, port: pname }, to: conn.to };
+            if (conn.name) topConn.name = conn.name;
+            topConnectors.push(topConn);
+          }
+        }
+
+        output.devices[instId] = {
+          type: "Subcircuit",
+          label: subId,
+          celltype: subId
+        };
+        output.connectors = topConnectors;
+        if (!output.subcircuits) output.subcircuits = {};
+        output.subcircuits[subId] = subCirc;
+        return output;
+      }
+
       function yosys2digitaljs(obj, options = {}) {
         const portmaps = order_ports(obj);
         const out = yosys_to_digitaljs(obj, portmaps, options);
@@ -8621,6 +8718,9 @@
         for (const x of Object.keys(out))
           if (x !== toplevel)
             output.subcircuits[x] = out[x];
+        if (!options || options.mode !== "gate") {
+          _collapse_core_primitives_in_block_mode(output);
+        }
         return output;
       }
       function io_ui(output) {

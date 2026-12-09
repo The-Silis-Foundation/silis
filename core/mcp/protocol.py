@@ -18,6 +18,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import threading
 
+try:
+    from core.debug_trace import emit_terminal_line as _emit_term_line
+except ImportError:
+    try:
+        from silis.core.debug_trace import emit_terminal_line as _emit_term_line
+    except ImportError:
+        def _emit_term_line(msg):
+            sys.stderr.write(str(msg).rstrip("\n") + "\n")
+            sys.stderr.flush()
+
 from .security import (
     ALLOWED_AI_HOSTS,
     TokenBucketRateLimiter,
@@ -250,7 +260,7 @@ class SilisMCPServer:
                     act = targs.get("action") if isinstance(targs, dict) else None
                     ok_flag = not bool(isinstance(result, dict) and result.get("isError"))
                     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                    sys.stderr.write(f"[REMOTE-MCP] {ts} tool={tname} action={act} ok={ok_flag}\n")
+                    _emit_term_line(f"[REMOTE-MCP] {ts} tool={tname} action={act} ok={ok_flag}")
                     sys.stderr.flush()
             elif method == "resources/list":
                 result = {"resources": self.context.list_resources()}
@@ -317,12 +327,12 @@ class SilisMCPServer:
                         else _is_local_origin(origin, mcp_srv._allowed_origins)
                     )
                     if not ok_orig:
-                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 403 (forbidden_origin)", file=sys.stderr, flush=True)
+                        _emit_term_line(f"[REMOTE-MCP] {self.command} {req_path} -> 403 (forbidden_origin)")
                         self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden cross-origin request"}})
                         return False
                 host_hdr = self.headers.get("Host")
                 if host_hdr and not _is_allowed_host(host_hdr, mcp_srv._allowed_hosts):
-                    print(f"[REMOTE-MCP] {self.command} {req_path} -> 403 (forbidden_host)", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] {self.command} {req_path} -> 403 (forbidden_host)")
                     self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": "Forbidden Host header"}})
                     return False
                 if require_auth and (mcp_srv.token or mcp_srv.oauth_provider):
@@ -338,7 +348,7 @@ class SilisMCPServer:
                         ok_oauth = False
                         auth_reason = "missing_oauth_provider"
                     if not (ok_static or ok_oauth):
-                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 401 (unauthorized: {auth_reason})", file=sys.stderr, flush=True)
+                        _emit_term_line(f"[REMOTE-MCP] {self.command} {req_path} -> 401 (unauthorized: {auth_reason})")
                         hdrs: Dict[str, str] = {}
                         if mcp_srv.oauth_provider:
                             hdrs["WWW-Authenticate"] = f'Bearer resource_metadata="{mcp_srv.oauth_provider.issuer}/.well-known/oauth-protected-resource{mcp_srv.mcp_path}"'
@@ -346,7 +356,7 @@ class SilisMCPServer:
                         return False
                 if require_auth and mcp_srv.remote_mode:
                     if not mcp_srv._rate_limiter.allow():
-                        print(f"[REMOTE-MCP] {self.command} {req_path} -> 429 (rate_limited)", file=sys.stderr, flush=True)
+                        _emit_term_line(f"[REMOTE-MCP] {self.command} {req_path} -> 429 (rate_limited)")
                         self._send_json(429, {"jsonrpc": "2.0", "id": None, "error": {"code": -32029, "message": "Rate limit exceeded (60 req/min, burst 20)."}})
                         return False
                 return True
@@ -451,7 +461,7 @@ class SilisMCPServer:
                 if (path == "/.well-known/oauth-protected-resource" or path.startswith("/.well-known/oauth-protected-resource/")) and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
-                    print(f"[REMOTE-MCP] {method_lbl} {path} -> 200", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] {method_lbl} {path} -> 200")
                     self._send_json(200, mcp_srv.oauth_provider.protected_resource_metadata(), send_body=send_body)
                     return
                 if (
@@ -461,7 +471,7 @@ class SilisMCPServer:
                 ) and mcp_srv.oauth_provider:
                     if not self._check_security(require_auth=False):
                         return
-                    print(f"[REMOTE-MCP] {method_lbl} {path} -> 200", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] {method_lbl} {path} -> 200")
                     self._send_json(200, mcp_srv.oauth_provider.authorization_server_metadata(), send_body=send_body)
                     return
                 if path == "/oauth/authorize" and mcp_srv.oauth_provider:
@@ -473,25 +483,25 @@ class SilisMCPServer:
                         try:
                             validate_ai_redirect_uri(redir, extra_hosts=mcp_srv.oauth_provider.allowed_ai_hosts)
                         except Exception as exc:
-                            print(f"[REMOTE-MCP] {method_lbl} /oauth/authorize -> 400: {exc}", file=sys.stderr, flush=True)
+                            _emit_term_line(f"[REMOTE-MCP] {method_lbl} /oauth/authorize -> 400: {exc}")
                             self._send_html(400, mcp_srv.oauth_provider.render_authorize_page(q, str(exc)), send_body=send_body)
                             return
-                    print(f"[REMOTE-MCP] {method_lbl} /oauth/authorize -> 200", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] {method_lbl} /oauth/authorize -> 200")
                     self._send_html(200, mcp_srv.oauth_provider.render_authorize_page(q), send_body=send_body)
                     return
 
                 if not self._check_security():
                     return
                 if path == "/health":
-                    print(f"[REMOTE-MCP] {method_lbl} /health -> 200", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] {method_lbl} /health -> 200")
                     self._send_json(200, {"status": "ok", "server": mcp_srv.server_name, "port": mcp_srv.port}, send_body=send_body)
                     return
                 if not (path == mcp_srv.mcp_path or path.startswith(mcp_srv.mcp_path + "/")):
-                    print(f"[REMOTE-MCP] {method_lbl} {path} -> 404", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] {method_lbl} {path} -> 404")
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}}, send_body=send_body)
                     return
                 if not send_body:
-                    print(f"[REMOTE-MCP] HEAD {path} -> 200", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] HEAD {path} -> 200")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Content-Length", "0")
@@ -558,17 +568,17 @@ class SilisMCPServer:
                     body_bytes, body_err = self._read_request_body()
                     if body_err is not None or body_bytes is None:
                         err_code, err_desc = body_err or (400, "invalid_request")
-                        print(f"[REMOTE-MCP] POST {path} -> {err_code} ({err_desc})", file=sys.stderr, flush=True)
+                        _emit_term_line(f"[REMOTE-MCP] POST {path} -> {err_code} ({err_desc})")
                         self._send_json(err_code, {"error": "invalid_request", "error_description": err_desc})
                         return
                     if path == "/oauth/register":
                         try:
                             reg_in = json.loads(body_bytes.decode("utf-8") or "{}")
                             reg_out = mcp_srv.oauth_provider.register_client(reg_in)
-                            print(f"[REMOTE-MCP] POST /oauth/register -> 201 (client_id={reg_out.get('client_id')})", file=sys.stderr, flush=True)
+                            _emit_term_line(f"[REMOTE-MCP] POST /oauth/register -> 201 (client_id={reg_out.get('client_id')})")
                             self._send_json(201, reg_out)
                         except Exception as exc:
-                            print(f"[REMOTE-MCP] /oauth/register rejected (400): {exc}", file=sys.stderr, flush=True)
+                            _emit_term_line(f"[REMOTE-MCP] /oauth/register rejected (400): {exc}")
                             self._send_json(400, {"error": "invalid_client_metadata", "error_description": str(exc)})
                         return
                     ctype = (self.headers.get("Content-Type") or "").lower()
@@ -581,7 +591,7 @@ class SilisMCPServer:
                         form = {k: v[0] for k, v in urllib.parse.parse_qs(body_bytes.decode("utf-8", errors="replace")).items()}
                     if path == "/oauth/authorize":
                         code_st, html_out, redir_loc = mcp_srv.oauth_provider.handle_authorize_post(form)
-                        print(f"[REMOTE-MCP] POST /oauth/authorize -> {code_st}", file=sys.stderr, flush=True)
+                        _emit_term_line(f"[REMOTE-MCP] POST /oauth/authorize -> {code_st}")
                         if code_st == 302 and redir_loc:
                             self.send_response(302)
                             self.send_header("Location", redir_loc)
@@ -594,14 +604,14 @@ class SilisMCPServer:
                     if path == "/oauth/token":
                         st_code, tok_body = mcp_srv.oauth_provider.exchange_token(form, auth_header=auth_hdr)
                         if st_code >= 400:
-                            print(f"[REMOTE-MCP] /oauth/token rejected ({st_code}): {tok_body.get('error')}: {tok_body.get('error_description', '')}", file=sys.stderr, flush=True)
+                            _emit_term_line(f"[REMOTE-MCP] /oauth/token rejected ({st_code}): {tok_body.get('error')}: {tok_body.get('error_description', '')}")
                         else:
-                            print(f"[REMOTE-MCP] POST /oauth/token -> {st_code}", file=sys.stderr, flush=True)
+                            _emit_term_line(f"[REMOTE-MCP] POST /oauth/token -> {st_code}")
                         self._send_json(st_code, tok_body)
                         return
                     if path == "/oauth/revoke":
                         st_code, rev_body = mcp_srv.oauth_provider.revoke_token(form, auth_header=auth_hdr)
-                        print(f"[REMOTE-MCP] POST /oauth/revoke -> {st_code}", file=sys.stderr, flush=True)
+                        _emit_term_line(f"[REMOTE-MCP] POST /oauth/revoke -> {st_code}")
                         self._send_json(st_code, rev_body)
                         return
 
@@ -614,7 +624,7 @@ class SilisMCPServer:
                 raw, body_err = self._read_request_body()
                 if body_err is not None or raw is None:
                     err_code, err_msg = body_err or (400, "Invalid request body")
-                    print(f"[REMOTE-MCP] POST {path} -> {err_code} ({err_msg})", file=sys.stderr, flush=True)
+                    _emit_term_line(f"[REMOTE-MCP] POST {path} -> {err_code} ({err_msg})")
                     self._send_json(err_code, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": err_msg}})
                     return
                 if not raw:

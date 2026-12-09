@@ -231,7 +231,8 @@
                     topName = Object.keys(mods)[0] || 'top';
                 }
 
-                const digitaljsData = window.processYosys(yosysData, { top: topName });
+                const reqMode = window._silisRequestedMode || 'block';
+                const digitaljsData = window.processYosys(yosysData, { top: topName, mode: reqMode });
 
                 if (!digitaljsData.devices && digitaljsData.subcircuits) {
                     let topKey = topName;

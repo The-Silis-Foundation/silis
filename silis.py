@@ -1237,7 +1237,15 @@ class SilisIDE(QMainWindow):
             if hasattr(self, 'backend_widget') and self.backend_widget:
                 self.backend_widget.force_refresh_view()
             if hasattr(self, 'tab_waves') and self.tab_waves:
-                self.tab_waves.auto_load()
+                cwd_str = getattr(self, "cwd", "") or ""
+                has_proj = bool(getattr(self, "project_config", None)) or (
+                    os.path.isdir(cwd_str) and (
+                        os.path.isfile(os.path.join(cwd_str, "silis.silisproj"))
+                        or any(f.endswith(".silisproj") for f in os.listdir(cwd_str))
+                    )
+                )
+                if not (getattr(self, "agent_mode", False) and not has_proj):
+                    self.tab_waves.auto_load()
         except Exception as e:
             pass
 
@@ -4560,6 +4568,12 @@ if __name__ == "__main__":
         os.environ["SILIS_DEBUG"] = "1"
         sys.argv = [a for a in sys.argv if a != "--debug"]
 
+    if os.environ.get("SILIS_DEBUG") != "1":
+        _existing_rules = os.environ.get("QT_LOGGING_RULES", "").strip()
+        _suppress = "qt.webenginecontext.debug=false;qt.webenginecontext.info=false"
+        if _suppress not in _existing_rules:
+            os.environ["QT_LOGGING_RULES"] = f"{_existing_rules};{_suppress}" if _existing_rules else _suppress
+
     if "--headless" in sys.argv and not os.environ.get("QT_QPA_PLATFORM"):
         os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
@@ -4808,13 +4822,17 @@ if __name__ == "__main__":
             if mcp_tunnel and sys.stdin and sys.stdin.isatty():
                 import threading as _th
                 def _mcp_reroll_prompt_loop(_srv=mcp_server, _pub=pub_url, _win=window, _ctx=mcp_ctx):
+                    from core.debug_trace import pause_terminal_output, resume_terminal_output
                     while True:
+                        pause_terminal_output()
                         try:
                             ans = input("Can't connect? Re-roll MCP server address & reset pairing? [y/N]: ").strip().lower()
                         except EOFError:
                             break
                         except Exception:
                             break
+                        finally:
+                            resume_terminal_output()
                         if ans in ("y", "yes"):
                             rr = _srv.reroll_mcp_endpoint()
                             new_url = f"{_pub}{rr['mcp_path']}"
