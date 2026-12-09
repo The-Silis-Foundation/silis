@@ -135,6 +135,24 @@ proc create_region {args} {
     set x2 [_silis_snap [lindex $box 2]]
     set y2 [_silis_snap [lindex $box 3]]
 
+    # Clamp region strictly inset from core bounds (>= 4 site widths / 2 row heights)
+    # so OpenROAD dpl::Opendp::brickPlace2 never indexes flush on row_site_count (Signal 11).
+    set core_rect [$block getCoreArea]
+    set core_llx [expr {[$core_rect xMin] / $dbu}]
+    set core_lly [expr {[$core_rect yMin] / $dbu}]
+    set core_urx [expr {[$core_rect xMax] / $dbu}]
+    set core_ury [expr {[$core_rect yMax] / $dbu}]
+    set inset_x 1.84
+    set inset_y 5.44
+    set safe_x1 [_silis_snap [expr {$core_llx + $inset_x}]]
+    set safe_y1 [_silis_snap [expr {$core_lly + $inset_y}]]
+    set safe_x2 [_silis_snap [expr {$core_urx - $inset_x}]]
+    set safe_y2 [_silis_snap [expr {$core_ury - $inset_y}]]
+    if {$x1 < $safe_x1} { set x1 $safe_x1 }
+    if {$y1 < $safe_y1} { set y1 $safe_y1 }
+    if {$x2 > $safe_x2} { set x2 $safe_x2 }
+    if {$y2 > $safe_y2} { set y2 $safe_y2 }
+
     set x1_dbu [expr {int($x1 * $dbu)}]
     set y1_dbu [expr {int($y1 * $dbu)}]
     set x2_dbu [expr {int($x2 * $dbu)}]
@@ -196,25 +214,42 @@ proc create_region {args} {
         set hb [lindex $halo 2]; set ht [lindex $halo 3]
 
         if {$hl > 0 || $hr > 0 || $hb > 0 || $ht > 0} {
-            set bx1 [_silis_snap [expr {$x1 - $hl}]]
-            set by1 [_silis_snap [expr {$y1 - $hb}]]
-            set bx2 [_silis_snap [expr {$x2 + $hr}]]
-            set by2 [_silis_snap [expr {$y2 + $ht}]]
+            set bx1 [_silis_snap [expr {max($core_llx, $x1 - $hl)}]]
+            set by1 [_silis_snap [expr {max($core_lly, $y1 - $hb)}]]
+            set bx2 [_silis_snap [expr {min($core_urx, $x2 + $hr)}]]
+            set by2 [_silis_snap [expr {min($core_ury, $y2 + $ht)}]]
+
+            proc _silis_strip_clears_macros {blk dbu sx1 sy1 sx2 sy2} {
+                foreach mi [$blk getInsts] {
+                    set m [$mi getMaster]
+                    if {[$m getType] eq "BLOCK" || [$mi getType] eq "MACRO"} {
+                        set mb [$mi getBBox]
+                        set mx1 [expr {[$mb xMin] / $dbu}]
+                        set my1 [expr {[$mb yMin] / $dbu}]
+                        set mx2 [expr {[$mb xMax] / $dbu}]
+                        set my2 [expr {[$mb yMax] / $dbu}]
+                        if {$sx1 < $mx2 && $sx2 > $mx1 && $sy1 < $my2 && $sy2 > $my1} {
+                            return 0
+                        }
+                    }
+                }
+                return 1
+            }
 
             # Left strip
-            if {$hl > 0 && $bx1 < $x1} {
+            if {$hl > 0 && $bx1 < $x1 && [_silis_strip_clears_macros $block $dbu $bx1 $by1 $x1 $by2]} {
                 catch { ::create_blockage -soft -region [list $bx1 $by1 $x1 $by2] }
             }
             # Right strip
-            if {$hr > 0 && $x2 < $bx2} {
+            if {$hr > 0 && $x2 < $bx2 && [_silis_strip_clears_macros $block $dbu $x2 $by1 $bx2 $by2]} {
                 catch { ::create_blockage -soft -region [list $x2 $by1 $bx2 $by2] }
             }
             # Bottom strip
-            if {$hb > 0 && $by1 < $y1} {
+            if {$hb > 0 && $by1 < $y1 && [_silis_strip_clears_macros $block $dbu $x1 $by1 $x2 $y1]} {
                 catch { ::create_blockage -soft -region [list $x1 $by1 $x2 $y1] }
             }
             # Top strip
-            if {$ht > 0 && $y2 < $by2} {
+            if {$ht > 0 && $y2 < $by2 && [_silis_strip_clears_macros $block $dbu $x1 $y2 $x2 $by2]} {
                 catch { ::create_blockage -soft -region [list $x1 $y2 $x2 $by2] }
             }
             puts "\[SILIS\] Added 4-strip soft halo keepout around region '$reg_name' (L:$hl R:$hr B:$hb T:$ht)."

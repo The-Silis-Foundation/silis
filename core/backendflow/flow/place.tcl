@@ -22,6 +22,13 @@
 # physical boundary) while eliminating the RePlAce gradient instability.
 # =============================================================================
 
+if {[info commands NULL] eq ""} {
+    proc NULL {args} { return "NULL" }
+}
+if {![info exists ::NULL]} {
+    set ::NULL "NULL"
+}
+
 set block [::ord::get_db_block]
 set tech  [::ord::get_db_tech]
 set dbu   [$tech getDbUnitsPerMicron]

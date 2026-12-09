@@ -1308,8 +1308,52 @@ class Pipeline:
         import json
         path = os.path.join(self.project.results_dir, ".silis_fps_power.json")
         if os.path.isfile(path):
-            with open(path, "r") as f:
-                return json.load(f)
+            cache_mtime = os.path.getmtime(path)
+            # Invalidate stale cache if fps_spec.json or domain_areas.tcl was updated or cleared
+            fps_spec_p = os.path.join(self.project.root_dir, "floorplan", "fps_spec.json")
+            da_cands = [
+                os.path.join(self.project.power_dir, "domain_areas.tcl"),
+                os.path.join(self.project.results_dir, "domain_areas.tcl"),
+            ]
+            stale = False
+            if os.path.isfile(fps_spec_p) and os.path.getmtime(fps_spec_p) > cache_mtime:
+                stale = True
+            existing_da = [p for p in da_cands if os.path.isfile(p)]
+            if not existing_da:
+                stale = True
+            else:
+                for da_p in existing_da:
+                    if os.path.getmtime(da_p) > cache_mtime or os.path.getsize(da_p) == 0:
+                        stale = True
+                        break
+            if not stale:
+                try:
+                    with open(path, "r") as f:
+                        cached = json.load(f)
+                    # Clamp any cached active_pds boxes strictly inside current die/core bounds
+                    if os.path.isfile(fps_spec_p):
+                        with open(fps_spec_p, "r") as ff:
+                            _fp = (json.load(ff) or {}).get("floorplan", {})
+                        _da = _fp.get("die_area")
+                        _cm = _fp.get("core_margin", 20.0)
+                        if isinstance(_da, list) and len(_da) == 4:
+                            if isinstance(_cm, (int, float)):
+                                cl = cr = cb = ct = float(_cm)
+                            elif isinstance(_cm, list) and len(_cm) == 4:
+                                cl, cr, cb, ct = [float(x) for x in _cm]
+                            else:
+                                cl = cr = cb = ct = 20.0
+                            cx1, cy1, cx2, cy2 = _da[0] + cl, _da[1] + cb, _da[2] - cr, _da[3] - ct
+                            for pd in (cached.get("active_pds") or []):
+                                bx = pd.get("box")
+                                if isinstance(bx, list) and len(bx) == 4:
+                                    if bx[2] > cx2 or bx[3] > cy2 or bx[0] < cx1 or bx[1] < cy1:
+                                        stale = True
+                                        break
+                    if not stale:
+                        return cached
+                except Exception:
+                    pass
         return self._resolve_power_and_shifter_config()
 
     def _build_padring_lines(
@@ -1785,30 +1829,30 @@ class Pipeline:
                     "            }",
                     "        }",
                     "    }",
-                    "    set _avail_w [expr {max(10.0, $_rx2 - $_rx1 - 16.0)}]",
+                    "    set _avail_w [expr {max(10.0, $_rx2 - $_rx1 - 24.0)}]",
                     "    if {$_cols > 1 && ($_cols - 1) * $_pitch > $_avail_w} { set _pitch [expr {$_avail_w / double($_cols - 1)}] }",
                     "    set _span [expr {($_cols - 1) * $_pitch}]",
                     "    if {$_cell_cnt > 0} {",
                     "        set _cog_x [expr {$_total_x / $_cell_cnt}]",
                     "        set _start_x [expr {$_cog_x - ($_span / 2.0)}]",
-                    "        if {$_start_x < [expr {$_rx1 + 8.0}]} { set _start_x [expr {$_rx1 + 8.0}] }",
-                    "        if {$_start_x + $_span > [expr {$_rx2 - 8.0}]} { set _start_x [expr {$_rx2 - 8.0 - $_span}] }",
+                    "        if {$_start_x < [expr {$_rx1 + 12.0}]} { set _start_x [expr {$_rx1 + 12.0}] }",
+                    "        if {$_start_x + $_span > [expr {$_rx2 - 12.0}]} { set _start_x [expr {$_rx2 - 12.0 - $_span}] }",
                     "    } else {",
-                    "        set _start_x [expr {$_rx1 + 8.0}]",
+                    "        set _start_x [expr {$_rx1 + 12.0}]",
                     "    }",
                 ])
             else:
                 lines.extend([
-                    "    set _avail_w [expr {max(10.0, $_rx2 - $_rx1 - 16.0)}]",
+                    "    set _avail_w [expr {max(10.0, $_rx2 - $_rx1 - 24.0)}]",
                     "    if {$_cols > 1 && ($_cols - 1) * $_pitch > $_avail_w} { set _pitch [expr {$_avail_w / double($_cols - 1)}] }",
-                    "    set _start_x [expr {$_rx1 + 8.0}]",
+                    "    set _start_x [expr {$_rx1 + 12.0}]",
                 ])
 
             lines.extend([
                 "    set _sw_boxes {}",
                 "    for {set _c 0} {$_c < $_cols} {incr _c} {",
                 "        set _raw_x [expr {$_start_x + $_c * $_pitch}]",
-                "        if {$_raw_x > [expr {$_rx2 - 5.0}]} { break }",
+                "        if {$_raw_x > [expr {$_rx2 - 12.0}]} { break }",
                 f"        for {{set _raw_y [expr {{$_ry1 + {_row_h:.6g}}}]}} {{$_raw_y < [expr {{$_ry2 - 6.0}}]}} {{set _raw_y [expr {{$_raw_y + {_step_y:.6g}}}]}} {{",
                 f"            set _snapped [_silis_snap_row_xy $_blk $_raw_x $_raw_y {sw_w:.3f} 1]",
                 "            set _sx [lindex $_snapped 0]; set _sy [lindex $_snapped 1]",
@@ -3092,7 +3136,10 @@ class Pipeline:
                     _dro = min(_dom_ro, float(ring_off))
                     lines.append(f'add_pdn_ring -grid {{{grid_n}}} -layers "{ring_v} {ring_h}" -widths {{{_drw} {_drh}}} -spacings {{{_dom_rs} {_dom_rs}}} -core_offsets {{{_dro} {_dro}}}')
                 _dom_ext = "-extend_to_boundary" if d_pwr != "VDD" else "-extend_to_core_ring"
-                _dom_vp = max(float(s_pitch), (2.0 * float(s_width)) + (2.0 * max(1.0, float(_dom_rs))))
+                _min_legal_vp = (2.0 * float(s_width)) + (2.0 * max(1.0, float(_dom_rs)))
+                _dom_vp = max(float(s_pitch), _min_legal_vp)
+                if spd.get("enable_physical_switch"):
+                    _dom_vp = max(_min_legal_vp, min(float(_dom_vp), 12.0))
                 lines.extend([
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_bot -width {{{r_width_val}}} -followpins',
                     f'add_pdn_stripe -grid {{{grid_n}}} -layer $_pdn_top -width {{{s_width}}} -pitch {{{_dom_vp}}} -offset {{{s_offset}}} {_dom_ext} -nets {{{d_pwr}}}',
