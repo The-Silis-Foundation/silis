@@ -8599,6 +8599,34 @@
         }
         return mout;
       }
+      function _infer_endpoint_bits(devMap, subMap, ep) {
+        if (!ep || !ep.id) return 1;
+        const dev = devMap && devMap[ep.id];
+        if (!dev) return 1;
+        if (dev.type === "Subcircuit" && subMap && subMap[dev.celltype]) {
+          const sdev = subMap[dev.celltype].devices && subMap[dev.celltype].devices[ep.port];
+          if (sdev && typeof sdev.bits === "number" && sdev.bits > 0) return sdev.bits;
+        }
+        if (typeof dev.bits === "number" && dev.bits > 0) return dev.bits;
+        if (dev.bits && typeof dev.bits === "object") {
+          const pb = dev.bits[ep.port];
+          if (typeof pb === "number" && pb > 0) return pb;
+          if (ep.port === "out" && typeof dev.bits.out === "number" && dev.bits.out > 0) return dev.bits.out;
+          if (ep.port === "in" && typeof dev.bits.in === "number" && dev.bits.in > 0) return dev.bits.in;
+        }
+        if (dev.type === "BusSlice" && dev.slice && typeof dev.slice.count === "number" && dev.slice.count > 0) {
+          return dev.slice.count;
+        }
+        if (dev.type === "BusGroup" && Array.isArray(dev.groups)) {
+          const sum = dev.groups.reduce((a, b) => a + (Number(b) || 0), 0);
+          if (sum > 0) return sum;
+        }
+        if (dev.type === "Constant" && typeof dev.constant === "string" && dev.constant.length > 0) {
+          return dev.constant.length;
+        }
+        return 1;
+      }
+
       function _collapse_core_primitives_in_block_mode(output) {
         if (!output || !output.devices || !Array.isArray(output.connectors))
           return output;
@@ -8647,12 +8675,13 @@
               const base = conn.name && !subCirc.devices[conn.name] ? String(conn.name) : `in_${inIdx++}`;
               pname = subCirc.devices[base] ? `in_${inIdx++}` : base;
               inPorts.set(key, pname);
+              const bw = _infer_endpoint_bits(output.devices, output.subcircuits, conn.from);
               subCirc.devices[pname] = {
                 type: "Input",
                 net: pname,
                 label: pname,
                 order: portOrder++,
-                bits: 1
+                bits: bw
               };
               const topConn = { from: conn.from, to: { id: instId, port: pname } };
               if (conn.name) topConn.name = conn.name;
@@ -8668,12 +8697,13 @@
               const base = conn.name && !subCirc.devices[conn.name] ? String(conn.name) : `out_${outIdx++}`;
               pname = subCirc.devices[base] ? `out_${outIdx++}` : base;
               outPorts.set(key, pname);
+              const bw = _infer_endpoint_bits(subCirc.devices, output.subcircuits, conn.from);
               subCirc.devices[pname] = {
                 type: "Output",
                 net: pname,
                 label: pname,
                 order: portOrder++,
-                bits: 1
+                bits: bw
               };
               const subConn = { from: conn.from, to: { id: pname, port: "in" } };
               if (conn.name) subConn.name = conn.name;

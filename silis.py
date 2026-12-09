@@ -3,6 +3,14 @@ import datetime
 import os
 import sys
 
+if "--debug" in sys.argv:
+    os.environ["SILIS_DEBUG"] = "1"
+elif os.environ.get("SILIS_DEBUG") != "1":
+    _existing_rules = os.environ.get("QT_LOGGING_RULES", "").strip()
+    _suppress = "qt.webenginecontext*=false;qt.webengine*=false"
+    if _suppress not in _existing_rules:
+        os.environ["QT_LOGGING_RULES"] = f"{_existing_rules};{_suppress}" if _existing_rules else _suppress
+
 # Bootstrap repository root and core package paths
 _REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 _CORE_DIR = os.path.join(_REPO_ROOT, "core")
@@ -4533,6 +4541,33 @@ class SilisIDE(QMainWindow):
         if not any(os.path.isfile(c) and os.access(c, os.X_OK) for c in sta_cands) and not shutil.which("sta"):
             self.log_system("OpenSTA not found!", "ERR")
 
+def _run_mcp_reroll_prompt(srv, pub_url, win=None, ctx=None, input_fn=input):
+    from core.debug_trace import pause_terminal_output, resume_terminal_output
+    while True:
+        pause_terminal_output()
+        try:
+            ans = input_fn("Can't connect? Re-roll MCP server address & reset pairing? [y/N]: ").strip().lower()
+        except (EOFError, Exception):
+            print("", flush=True)
+            break
+        finally:
+            resume_terminal_output()
+        if ans in ("y", "yes"):
+            rr = srv.reroll_mcp_endpoint()
+            new_url = f"{pub_url}{rr['mcp_path']}"
+            print(f"Remote MCP URL : {new_url}", flush=True)
+            print(f"Pairing Code   : {rr['pin_display']} (expires in 10 min, single-use, 5-attempt lockout)", flush=True)
+            try:
+                _msg = f"Re-rolled Remote MCP URL : {new_url} | Pairing Code : {rr['pin_display']}"
+                if ctx is not None and hasattr(ctx, "_dispatcher"):
+                    ctx._dispatcher.post(lambda _m=_msg: win.log_system(_m, "SYS"))
+            except Exception:
+                pass
+        else:
+            print("", flush=True)
+            break
+
+
 if __name__ == "__main__":
     import sys
     from core.cli.main import handle_cli
@@ -4821,30 +4856,11 @@ if __name__ == "__main__":
             window.log_system(f"Remote MCP URL : {pub_url}{oauth_prov.mcp_path} | Pairing Code : {oauth_prov.pin_display}", "SYS")
             if mcp_tunnel and sys.stdin and sys.stdin.isatty():
                 import threading as _th
-                def _mcp_reroll_prompt_loop(_srv=mcp_server, _pub=pub_url, _win=window, _ctx=mcp_ctx):
-                    from core.debug_trace import pause_terminal_output, resume_terminal_output
-                    while True:
-                        pause_terminal_output()
-                        try:
-                            ans = input("Can't connect? Re-roll MCP server address & reset pairing? [y/N]: ").strip().lower()
-                        except EOFError:
-                            break
-                        except Exception:
-                            break
-                        finally:
-                            resume_terminal_output()
-                        if ans in ("y", "yes"):
-                            rr = _srv.reroll_mcp_endpoint()
-                            new_url = f"{_pub}{rr['mcp_path']}"
-                            print(f"Remote MCP URL : {new_url}", flush=True)
-                            print(f"Pairing Code   : {rr['pin_display']} (expires in 10 min, single-use, 5-attempt lockout)", flush=True)
-                            try:
-                                _msg = f"Re-rolled Remote MCP URL : {new_url} | Pairing Code : {rr['pin_display']}"
-                                if hasattr(_ctx, "_dispatcher"):
-                                    _ctx._dispatcher.post(lambda _m=_msg: _win.log_system(_m, "SYS"))
-                            except Exception:
-                                pass
-                _th.Thread(target=_mcp_reroll_prompt_loop, name="silis_mcp_reroll_prompt", daemon=True).start()
+                _th.Thread(
+                    target=lambda _srv=mcp_server, _pub=pub_url, _win=window, _ctx=mcp_ctx: _run_mcp_reroll_prompt(_srv, _pub, _win, _ctx),
+                    name="silis_mcp_reroll_prompt",
+                    daemon=True,
+                ).start()
     
     # If standalone backend mode requested via --bend / --backend
     if launch_backend_standalone:
