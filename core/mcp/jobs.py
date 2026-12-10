@@ -78,6 +78,7 @@ class MCPJobManager:
 
     def __init__(self, progress_cb: Optional[Callable[[str, float, str], None]] = None):
         self._lock = threading.RLock()
+        self._lock_cond = threading.Condition(self._lock)
         self._flow_lock = threading.RLock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._active_project_locks: Dict[str, Dict[str, str]] = {}
@@ -89,30 +90,58 @@ class MCPJobManager:
             return None
         return os.path.realpath(str(project_dir))
 
-    def acquire_project_lock(self, project_dir: Optional[str], owner_id: str, stage: str) -> Optional[str]:
-        """Acquire per-project single-writer lock. Raises RuntimeError if another writer is active."""
+    def acquire_project_lock(
+        self,
+        project_dir: Optional[str],
+        owner_id: str,
+        stage: str,
+        wait_timeout: float = 0.0,
+        is_flow: Optional[bool] = None,
+    ) -> Optional[str]:
+        """Acquire per-project single-writer lock.
+
+        Fast metadata calls can pass ``wait_timeout > 0`` to serialize cleanly
+        when another fast metadata call holds the lock, while still failing fast
+        if a long-running flow job holds the lock.
+        """
         norm = self._norm_project_dir(project_dir)
         if not norm:
             return None
-        with self._lock:
-            existing = self._active_project_locks.get(norm)
-            if existing and existing.get("owner_id") != owner_id:
-                raise RuntimeError(
-                    f"Project '{norm}' is locked by active {existing.get('stage', 'job')} "
-                    f"(job_id={existing.get('owner_id')}). Wait for completion or cancel it first."
-                )
-            self._active_project_locks[norm] = {"owner_id": owner_id, "stage": stage}
-        return norm
+        owner_is_flow = bool(is_flow) if is_flow is not None else (not str(owner_id).startswith("sync_"))
+        deadline = time.monotonic() + max(0.0, float(wait_timeout or 0.0))
+        with self._lock_cond:
+            while True:
+                existing = self._active_project_locks.get(norm)
+                if not existing or existing.get("owner_id") == owner_id:
+                    self._active_project_locks[norm] = {
+                        "owner_id": owner_id,
+                        "stage": stage,
+                        "is_flow": "1" if owner_is_flow else "0",
+                    }
+                    return norm
+                if existing.get("is_flow") == "1" or wait_timeout <= 0.0:
+                    raise RuntimeError(
+                        f"Project '{norm}' is locked by active {existing.get('stage', 'job')} "
+                        f"(job_id={existing.get('owner_id')}). Wait for completion or cancel it first."
+                    )
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise RuntimeError(
+                        f"Project '{norm}' is locked by active {existing.get('stage', 'job')} "
+                        f"(job_id={existing.get('owner_id')}). Wait for completion or cancel it first."
+                    )
+                self._lock_cond.wait(timeout=min(0.1, rem))
 
     def release_project_lock(self, project_dir: Optional[str], owner_id: str) -> None:
         """Release per-project single-writer lock if held by owner_id."""
         norm = self._norm_project_dir(project_dir)
         if not norm:
             return
-        with self._lock:
+        with self._lock_cond:
             existing = self._active_project_locks.get(norm)
             if existing and existing.get("owner_id") == owner_id:
                 self._active_project_locks.pop(norm, None)
+                self._lock_cond.notify_all()
 
     def _trim_jobs_locked(self, max_finished: int = 100) -> None:
         finished_ids = [
@@ -147,7 +176,7 @@ class MCPJobManager:
         Blocks up to wait_seconds; returns final result if finished, else RUNNING handle.
         """
         job_id = f"job_{uuid.uuid4().hex[:10]}"
-        norm_proj = self.acquire_project_lock(project_dir, job_id, name)
+        norm_proj = self.acquire_project_lock(project_dir, job_id, name, is_flow=True)
         done_ev = threading.Event()
         cancel_ev = threading.Event()
         rec: Dict[str, Any] = {
@@ -169,6 +198,9 @@ class MCPJobManager:
             "_live_tail_fn": None,
             "_done_ev": done_ev,
             "_cancel_ev": cancel_ev,
+            "_approval_ev": None,
+            "_approval_approved": False,
+            "approval_timeout_s": None,
         }
         with self._lock:
             self._jobs[job_id] = rec
@@ -309,9 +341,102 @@ class MCPJobManager:
 
     def _get_active_job_id_locked(self) -> Optional[str]:
         for jid, r in self._jobs.items():
-            if r.get("status") == "RUNNING":
+            if r.get("status") in ("RUNNING", "AWAITING_APPROVAL"):
                 return jid
         return None
+
+    def get_worker_telemetry(self) -> Dict[str, Any]:
+        with self._lock:
+            queue_depth = sum(1 for r in self._jobs.values() if r.get("status") == "PENDING")
+            active_jid = self._get_active_job_id_locked()
+            worker_state = "idle"
+            if active_jid:
+                rec = self._jobs[active_jid]
+                if rec.get("_cancel_ev") is not None and rec["_cancel_ev"].is_set():
+                    worker_state = "cancelling"
+                elif rec.get("status") == "AWAITING_APPROVAL":
+                    worker_state = "awaiting_approval"
+                else:
+                    worker_state = "running"
+            elif queue_depth > 0:
+                worker_state = "running"
+            return {
+                "queue_depth": queue_depth,
+                "active_job_id": active_jid,
+                "worker_state": worker_state,
+            }
+
+    def await_approval(
+        self,
+        job_id: str,
+        message: str,
+        approval_timeout_s: float = 120.0,
+        approve_fn: Optional[Callable[[threading.Event], bool]] = None,
+    ) -> bool:
+        """Pause a running job in explicit AWAITING_APPROVAL state until approved, cancelled, or timed out."""
+        timeout_s = max(0.05, float(approval_timeout_s))
+        approval_ev = threading.Event()
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if not rec:
+                raise KeyError(f"Unknown job_id '{job_id}'")
+            cancel_ev = rec["_cancel_ev"]
+            if cancel_ev.is_set():
+                return False
+            rec["status"] = "AWAITING_APPROVAL"
+            rec["message"] = str(message or "Awaiting local GUI approval")
+            rec["approval_timeout_s"] = timeout_s
+            rec["_approval_ev"] = approval_ev
+            rec["_approval_approved"] = False
+            rec["_kill_hooks"].append(approval_ev.set)
+
+        if approve_fn is not None:
+            def _run_approve():
+                try:
+                    ok = bool(approve_fn(cancel_ev))
+                except Exception:
+                    ok = False
+                self.resolve_approval(job_id, ok)
+
+            threading.Thread(target=_run_approve, name=f"silis_approve_{job_id}", daemon=True).start()
+
+        deadline = time.monotonic() + timeout_s
+        while not approval_ev.is_set() and not cancel_ev.is_set():
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            approval_ev.wait(timeout=min(0.05, rem))
+
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if not rec:
+                return False
+            rec["_approval_ev"] = None
+            rec["approval_timeout_s"] = None
+            if cancel_ev.is_set():
+                rec["status"] = "CANCELLED"
+                rec["message"] = "Cancelled while awaiting local approval"
+                return False
+            if not approval_ev.is_set():
+                rec["status"] = "FAILED"
+                rec["error"] = f"TimeoutError: Timed out after {timeout_s:.1f}s awaiting local approval: {message}"
+                raise TimeoutError(f"Timed out after {timeout_s:.1f}s awaiting local approval: {message}")
+            approved = bool(rec.get("_approval_approved", False))
+            if approved:
+                rec["status"] = "RUNNING"
+                rec["message"] = "Local approval granted"
+            return approved
+
+    def resolve_approval(self, job_id: str, approved: bool) -> bool:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if not rec:
+                return False
+            rec["_approval_approved"] = bool(approved)
+            ev = rec.get("_approval_ev")
+            if ev is not None:
+                ev.set()
+            return True
 
     def get_status(self, job_id: str, tail_lines: int = 10) -> Dict[str, Any]:
         n_tail = max(1, int(tail_lines))
@@ -322,7 +447,7 @@ class MCPJobManager:
             rec = self._jobs.get(job_id)
             if not rec:
                 raise KeyError(f"Unknown job_id '{job_id}'")
-            is_running = rec["status"] == "RUNNING"
+            is_running = rec["status"] in ("RUNNING", "AWAITING_APPROVAL")
             live_fn = rec.get("_live_tail_fn") if is_running else None
             log_path = rec.get("log_path")
 
@@ -344,13 +469,14 @@ class MCPJobManager:
                 except Exception:
                     pass
 
+        telemetry = self.get_worker_telemetry()
         with self._lock:
             rec = self._jobs.get(job_id)
             if not rec:
                 raise KeyError(f"Unknown job_id '{job_id}'")
             end_t = rec["finished_at"] or time.time()
             tail_out = live_lines if live_lines else rec["log_tail"][-n_tail:]
-            return {
+            out = {
                 "job_id": rec["job_id"],
                 "name": rec["name"],
                 "status": rec["status"],
@@ -362,7 +488,11 @@ class MCPJobManager:
                 "error_decoded": rec["error_decoded"],
                 "log_path": log_path or rec.get("log_path"),
                 "log_tail": tail_out,
+                **telemetry,
             }
+            if rec.get("approval_timeout_s") is not None:
+                out["approval_timeout_s"] = rec["approval_timeout_s"]
+            return out
 
     def list_jobs(self) -> List[Dict[str, Any]]:
         with self._lock:
@@ -371,7 +501,7 @@ class MCPJobManager:
 
     def is_busy(self) -> bool:
         with self._lock:
-            return any(r["status"] == "RUNNING" for r in self._jobs.values())
+            return any(r["status"] in ("RUNNING", "AWAITING_APPROVAL") for r in self._jobs.values())
 
     @staticmethod
     def _terminate_proc(proc: Any) -> None:
@@ -408,10 +538,12 @@ class MCPJobManager:
             if not rec:
                 raise KeyError(f"Unknown job_id '{job_id}'")
             rec["_cancel_ev"].set()
+            if rec.get("_approval_ev") is not None:
+                rec["_approval_ev"].set()
             procs = list(rec.get("_procs") or [])
             hooks = list(rec.get("_kill_hooks") or [])
             proj_dir = rec.get("_project_dir")
-            if rec["status"] in ("PENDING", "RUNNING"):
+            if rec["status"] in ("PENDING", "RUNNING", "AWAITING_APPROVAL"):
                 rec["status"] = "CANCELLED"
                 rec["message"] = "Cancelled"
                 rec["finished_at"] = time.time()

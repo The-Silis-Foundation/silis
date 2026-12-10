@@ -215,6 +215,24 @@ class SDCBuilder:
         self.raw_commands.append(tcl_cmd.strip())
         return self
 
+    def _format_port_target(self, p: str, is_input: bool = False) -> str:
+        """Format a port or Tcl collection target cleanly for OpenSTA."""
+        ps = str(p or "").strip()
+        if ps in ("[all_inputs]", "all_inputs"):
+            clk_pins = []
+            for cdata in self.clocks.values():
+                cp = str(cdata.get("pin") or "").strip()
+                if cp and cp not in clk_pins:
+                    clk_pins.append(cp)
+            if clk_pins:
+                return f"[remove_from_collection [all_inputs] [get_ports {{{' '.join(clk_pins)}}}]]"
+            return "[all_inputs]"
+        if ps in ("[all_outputs]", "all_outputs"):
+            return "[all_outputs]"
+        if ps.startswith("[") and ps.endswith("]"):
+            return ps
+        return f"[get_ports {{{ps}}}]"
+
     def to_string(self) -> str:
         """Serializes the constraints into clean, standard SDC format."""
         lines = [
@@ -250,18 +268,21 @@ class SDCBuilder:
         for item in self.input_delays:
             flag = "-max" if item["max"] and not item["min"] else ("-min" if item["min"] and not item["max"] else "")
             for p in item["pins"]:
-                lines.append(f"set_input_delay {flag} {item['val']:.3f} -clock [get_clocks {item['clock']}] [get_ports {{{p}}}]")
+                target = self._format_port_target(p, is_input=True)
+                lines.append(f"set_input_delay {flag} {item['val']:.3f} -clock [get_clocks {item['clock']}] {target}")
 
         # 4. Output Delays
         for item in self.output_delays:
             flag = "-max" if item["max"] and not item["min"] else ("-min" if item["min"] and not item["max"] else "")
             for p in item["pins"]:
-                lines.append(f"set_output_delay {flag} {item['val']:.3f} -clock [get_clocks {item['clock']}] [get_ports {{{p}}}]")
+                target = self._format_port_target(p, is_input=False)
+                lines.append(f"set_output_delay {flag} {item['val']:.3f} -clock [get_clocks {item['clock']}] {target}")
 
         # 5. Loads
         for ld in self.loads:
             for p in ld["pins"]:
-                lines.append(f"set_load {ld['val']:.3f} [get_ports {{{p}}}]")
+                target = self._format_port_target(p, is_input=False)
+                lines.append(f"set_load {ld['val']:.3f} {target}")
 
         # 6. False Paths
         for fp in self.false_paths:

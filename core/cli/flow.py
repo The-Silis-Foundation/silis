@@ -472,11 +472,20 @@ if {[info commands gds] eq ""} {
             self.backend.proc.write(f"source \"{script_file}\"\n".encode())
 
         _qt_disp = getattr(self, "_qt_dispatch_fn", None)
+        _cancel_ev = getattr(self, "_cancel_ev", None)
         _on_bg = self.app is not None and QThread.currentThread() != self.app.thread()
         if _on_bg and callable(_qt_disp):
             _qt_disp(_dispatch)
             t_wait = time.time()
             while time.time() - t_wait < 1800.0:
+                if _cancel_ev is not None and _cancel_ev.is_set():
+                    self._had_error = True
+                    try:
+                        if self.backend and self.backend.proc:
+                            self.backend.proc.terminate()
+                    except Exception:
+                        pass
+                    break
                 if done_ev.wait(timeout=0.1):
                     break
                 if not getattr(self.backend, "cmd_active", False):

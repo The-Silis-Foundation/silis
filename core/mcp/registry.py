@@ -265,14 +265,14 @@ class SilisMCPContext:
                         self.ide.statusBar().showMessage(f"[MCP {job_id}] {pct:.0f}% - {msg}" if busy else f"[MCP {job_id}] {msg}", 0 if busy else 4000)
             self._run_gui(_sync_ui, wait=False)
 
-    def _run_gui(self, fn: Callable[[], Any], wait: bool = True) -> Any:
+    def _run_gui(self, fn: Callable[[], Any], wait: bool = True, timeout: float = 10.0) -> Any:
         if self.ide is None:
             return None
         if not wait:
             self._dispatcher.post(fn)
             return None
         try:
-            res = self._dispatcher.call(fn, timeout=15.0)
+            res = self._dispatcher.call(fn, timeout=float(timeout))
             self._last_gui_sync_timeout = False
             return res
         except TimeoutError:
@@ -280,6 +280,26 @@ class SilisMCPContext:
             return None
         except Exception:
             return None
+
+    def request_local_approval(
+        self,
+        job_id: Optional[str],
+        message: str,
+        approval_timeout_s: float = 120.0,
+        approve_fn: Optional[Callable[[threading.Event], bool]] = None,
+    ) -> bool:
+        """Pause an active MCP job in AWAITING_APPROVAL state while waiting for local user confirmation."""
+        if job_id:
+            return self.jobs.await_approval(
+                job_id,
+                message=message,
+                approval_timeout_s=approval_timeout_s,
+                approve_fn=approve_fn,
+            )
+        if approve_fn is None:
+            return True
+        ev = threading.Event()
+        return bool(approve_fn(ev))
 
     def _run_qt_backend(self, fn: Callable[[], Any], timeout: float = 1800.0) -> Any:
         """
@@ -1614,6 +1634,16 @@ class SilisMCPContext:
                     runner = getattr(pipe, "runner", None)
                     backend = getattr(runner, "backend", None) if runner else None
                     proc = getattr(backend, "proc", None) if backend else None
+                    if runner is not None:
+                        ev = getattr(runner, "_cmd_done_event", None)
+                        if ev is not None:
+                            try:
+                                ev.set()
+                            except Exception:
+                                pass
+                        runner._design_loaded = False
+                    if backend is not None:
+                        backend.cmd_active = False
                     if proc is not None:
                         def _do_kill():
                             try:
@@ -1622,10 +1652,6 @@ class SilisMCPContext:
                                     proc.kill()
                             except Exception:
                                 pass
-                            if backend is not None:
-                                backend.cmd_active = False
-                            if runner is not None:
-                                runner._design_loaded = False
                         self._run_gui(_do_kill, wait=False)
                 self.jobs.register_kill_hook(_active_jid, _kill_backend)
 
@@ -1638,8 +1664,10 @@ class SilisMCPContext:
                 s_opts = dict(step_options.get(step, {}) or step_options.get(step.lower(), {}) or {})
                 try:
                     _runner_ref = getattr(pipe, "runner", None)
-                    if _runner_ref is not None and hasattr(self, "_dispatcher") and self._dispatcher is not None:
-                        _runner_ref._qt_dispatch_fn = lambda f, _d=self._dispatcher: _d.call(f, timeout=60.0)
+                    if _runner_ref is not None:
+                        _runner_ref._cancel_ev = cancel
+                        if hasattr(self, "_dispatcher") and self._dispatcher is not None:
+                            _runner_ref._qt_dispatch_fn = lambda f, _d=self._dispatcher: _d.call(f, timeout=60.0)
                     if step.lower() == "export_macro":
                         pkg = pipe.export_macro(macro_name=args.get("macro_name") or proj.top_module)
                         extra["export_macro"] = pkg
@@ -1861,21 +1889,29 @@ class SilisMCPContext:
             except Exception:
                 pass
         if action == "list":
-            return {"ok": True, "jobs": self.jobs.list_jobs(), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
+            telemetry = self.jobs.get_worker_telemetry()
+            return {"ok": True, "jobs": self.jobs.list_jobs(), "flow_state": compute_flow_state(proj, pipe), **telemetry, **qor_gates}
         if action not in ("status", "wait", "cancel", "kill"):
             raise ValueError(f"Unsupported job_control action '{action}'. Use 'status', 'wait', 'list', or 'cancel'/'kill'.")
         jid = args["job_id"]
         if action in ("cancel", "kill"):
-            return {"ok": True, "job": self.jobs.cancel(jid), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
+            j_res = self.jobs.cancel(jid)
+            telemetry = self.jobs.get_worker_telemetry()
+            return {"ok": True, "job": j_res, "flow_state": compute_flow_state(proj, pipe), **telemetry, **qor_gates}
         if action == "wait":
             timeout_s = max(1.0, min(180.0, float(args.get("timeout_s", 30.0))))
+            j_res = self.jobs.wait(jid, timeout_s=timeout_s, tail_lines=int(args.get("tail_lines", 10)))
+            telemetry = self.jobs.get_worker_telemetry()
             return {
                 "ok": True,
-                "job": self.jobs.wait(jid, timeout_s=timeout_s, tail_lines=int(args.get("tail_lines", 10))),
+                "job": j_res,
                 "flow_state": compute_flow_state(proj, pipe),
+                **telemetry,
                 **qor_gates,
             }
-        return {"ok": True, "job": self.jobs.get_status(jid, tail_lines=int(args.get("tail_lines", 10))), "flow_state": compute_flow_state(proj, pipe), **qor_gates}
+        j_res = self.jobs.get_status(jid, tail_lines=int(args.get("tail_lines", 10)))
+        telemetry = self.jobs.get_worker_telemetry()
+        return {"ok": True, "job": j_res, "flow_state": compute_flow_state(proj, pipe), **telemetry, **qor_gates}
 
     def _t_checkpoint(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
@@ -2304,7 +2340,7 @@ class SilisMCPContext:
         proj, _ = self._require_project()
         import uuid as _uuid
         _lock_owner = f"sync_rtl_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_rtl")
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_rtl", wait_timeout=5.0)
         try:
             res = handle_define_rtl(self, proj, args)
             gv = res.pop("gui_view", None)
@@ -2317,7 +2353,7 @@ class SilisMCPContext:
         proj, _ = self._require_project()
         import uuid as _uuid
         _lock_owner = f"sync_tb_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_tb")
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_tb", wait_timeout=5.0)
         try:
             res = handle_define_tb(self, proj, args)
             gv = res.pop("gui_view", None)
@@ -2330,7 +2366,7 @@ class SilisMCPContext:
         proj, _ = self._require_project()
         import uuid as _uuid
         _lock_owner = f"sync_sdc_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_sdc")
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "define_sdc", wait_timeout=5.0)
         try:
             res = handle_define_sdc(self, proj, args)
             gv = res.pop("gui_view", None)
@@ -2343,7 +2379,7 @@ class SilisMCPContext:
         proj, pipe = self._require_project()
         import uuid as _uuid
         _lock_owner = f"sync_upf_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "write_upf")
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "write_upf", wait_timeout=5.0)
         try:
             res = handle_write_upf(self, proj, pipe, args)
             if not res.get("ok", True):
@@ -2358,7 +2394,7 @@ class SilisMCPContext:
         proj, pipe = self._require_project()
         import uuid as _uuid
         _lock_owner = f"sync_pin_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "write_pin_config")
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, "write_pin_config", wait_timeout=5.0)
         try:
             res = handle_write_pin_config(self, proj, pipe, args)
             gv = res.pop("gui_view", None)
@@ -2373,7 +2409,7 @@ class SilisMCPContext:
         if action in ("patch", "delete"):
             import uuid as _uuid
             _lock_owner = f"sync_ws_{_uuid.uuid4().hex[:8]}"
-            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_file_{action}")
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_file_{action}", wait_timeout=5.0)
             try:
                 res = handle_workspace_file(self, proj, args)
             finally:
@@ -2604,7 +2640,7 @@ class SilisMCPContext:
         if act in ("write", "patch", "delete", "move"):
             import uuid as _uuid
             _lock_owner = f"sync_ws_{_uuid.uuid4().hex[:8]}"
-            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_{act}")
+            self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_{act}", wait_timeout=5.0)
             try:
                 res = handle_workspace_file(self, proj, args)
             finally:
@@ -2640,7 +2676,7 @@ class SilisMCPContext:
             return self._canonical_envelope("rtl", act, t0, data=self._strip_legacy_meta(res), gui_view=res.get("gui_view"))
         import uuid as _uuid
         _lock_owner = f"sync_rtl_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"rtl_{act}")
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"rtl_{act}", wait_timeout=5.0)
         try:
             if act == "define_rtl":
                 res = handle_define_rtl(self, proj, args)
@@ -2660,7 +2696,7 @@ class SilisMCPContext:
         proj, pipe = self._require_project()
         import uuid as _uuid
         _lock_owner = f"sync_con_{_uuid.uuid4().hex[:8]}"
-        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"constraints_{act}")
+        self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"constraints_{act}", wait_timeout=5.0)
         try:
             if act == "define_sdc":
                 res = handle_define_sdc(self, proj, args)
@@ -2703,7 +2739,7 @@ class SilisMCPContext:
         if act in ("declare", "write_tcl", "emit_tcl", "auto_plan"):
             _lock_owner = f"sync_fps_{_uuid.uuid4().hex[:8]}"
             try:
-                self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"fps_{act}")
+                self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"fps_{act}", wait_timeout=5.0)
             except RuntimeError as exc:
                 import re as _re
                 m_jid = _re.search(r"job_id=([^)\s]+)", str(exc))
@@ -2786,7 +2822,12 @@ class SilisMCPContext:
 
         if act == "list_jobs":
             res = self._t_job_control({"action": "list"})
-            return self._canonical_envelope("flow", act, t0, data={"jobs": res.get("jobs", [])})
+            return self._canonical_envelope("flow", act, t0, data={
+                "jobs": res.get("jobs", []),
+                "queue_depth": res.get("queue_depth", 0),
+                "active_job_id": res.get("active_job_id"),
+                "worker_state": res.get("worker_state", "idle"),
+            })
 
         if act == "drc_verify":
             res = self._t_run_drc_verify({"stage": args.get("stage"), "allow_unplaced": bool(args.get("allow_unplaced", False))})
