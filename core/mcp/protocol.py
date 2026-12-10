@@ -127,6 +127,7 @@ class SilisMCPServer:
         self.server_version = server_version
         self.remote_mode = bool(remote_mode or tunnel_host or getattr(context, "remote_mode", False))
         self._sessions: Dict[str, _MCPSession] = {}
+        self._deleted_sessions: Set[str] = set()
         self._sess_lock = threading.RLock()
         self._allowed_hosts: Set[str] = set()
         self._allowed_origins: Set[str] = set()
@@ -187,16 +188,28 @@ class SilisMCPServer:
                 self._sessions.pop(k, None)
                 sess.close()
 
-    def _get_session(self, sid: Optional[str], allow_create: bool = True) -> Optional[_MCPSession]:
+    def _remote_log(self, msg: str) -> None:
+        if self.remote_mode or getattr(self.context, "remote_mode", False):
+            _emit_term_line(f"[REMOTE-MCP] {msg}")
+
+    def _get_session(
+        self,
+        sid: Optional[str],
+        allow_create: bool = True,
+        force_new: bool = False,
+        allow_rehydrate: bool = False,
+    ) -> Optional[_MCPSession]:
         now_t = time.time()
         with self._sess_lock:
             self._evict_sessions_locked(now_t)
-            if sid:
+            if sid and not force_new:
                 sess = self._sessions.get(sid)
                 if sess is not None:
                     sess.last_seen = now_t
-                return sess
-            if not allow_create:
+                    return sess
+                if not allow_rehydrate or sid in self._deleted_sessions:
+                    return None
+            if not allow_create and not force_new and not allow_rehydrate:
                 return None
             new_id = uuid.uuid4().hex
             s = _MCPSession(new_id)
@@ -288,6 +301,7 @@ class SilisMCPServer:
             }
         except Exception as exc:
             from .jobs import decode_eda_error
+            self._remote_log(f"POST rpc_error method={method} -> -32603 ({type(exc).__name__})")
             return {
                 "jsonrpc": "2.0",
                 "id": rpc_id,
@@ -423,7 +437,9 @@ class SilisMCPServer:
                     self.end_headers()
                     if raw and send_body:
                         self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+                    req_path = urllib.parse.urlparse(self.path).path
+                    mcp_srv._remote_log(f"{self.command} {req_path} -> client_disconnected ({type(exc).__name__})")
                     return
 
             def _send_html(self, code: int, html_body: str, send_body: bool = True) -> None:
@@ -436,7 +452,9 @@ class SilisMCPServer:
                     self.end_headers()
                     if raw and send_body:
                         self.wfile.write(raw)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+                    req_path = urllib.parse.urlparse(self.path).path
+                    mcp_srv._remote_log(f"{self.command} {req_path} -> client_disconnected ({type(exc).__name__})")
                     return
 
             def do_OPTIONS(self) -> None:
@@ -509,16 +527,25 @@ class SilisMCPServer:
                     return
 
                 sid = self.headers.get("Mcp-Session-Id")
-                session = mcp_srv._get_session(sid, allow_create=(sid is None))
+                sid8 = (sid or "-")[:8]
+                session = mcp_srv._get_session(
+                    sid,
+                    allow_create=(sid is None),
+                    allow_rehydrate=bool(sid and mcp_srv.remote_mode),
+                )
                 if session is None:
+                    mcp_srv._remote_log(f"GET {path} sid={sid8} -> 404 (session_not_found)")
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Session not found or terminated"}})
                     return
+                new_sid8 = session.session_id[:8]
+                mcp_srv._remote_log(f"GET {path} sid={new_sid8} -> 200 (sse_open)")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
                 self.send_header("Mcp-Session-Id", session.session_id)
                 self.end_headers()
+                close_reason = "session_closed"
                 try:
                     self.wfile.write(b": connected\n\n")
                     self.wfile.flush()
@@ -530,30 +557,38 @@ class SilisMCPServer:
                             self.wfile.flush()
                             continue
                         if evt is None:
+                            close_reason = "session_closed"
                             break
                         data = f"event: message\ndata: {json.dumps(evt, default=str)}\n\n".encode("utf-8")
                         self.wfile.write(data)
                         self.wfile.flush()
                 except Exception:
-                    pass
+                    close_reason = "client_disconnect"
+                mcp_srv._remote_log(f"GET {path} sid={new_sid8} -> sse_closed ({close_reason})")
 
             def do_DELETE(self) -> None:
                 if not self._check_security():
                     return
                 del_path = urllib.parse.urlparse(self.path).path
+                sid = self.headers.get("Mcp-Session-Id")
+                sid8 = (sid or "-")[:8]
                 if not (del_path == mcp_srv.mcp_path or del_path.startswith(mcp_srv.mcp_path + "/")):
+                    mcp_srv._remote_log(f"DELETE {del_path} sid={sid8} -> 404 (unknown_path)")
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
-                sid = self.headers.get("Mcp-Session-Id")
                 if not sid:
+                    mcp_srv._remote_log(f"DELETE {del_path} sid={sid8} -> 404 (missing_sid)")
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Missing Mcp-Session-Id"}})
                     return
                 with mcp_srv._sess_lock:
                     sess = mcp_srv._sessions.pop(sid, None)
+                    mcp_srv._deleted_sessions.add(sid)
                 if sess is None:
+                    mcp_srv._remote_log(f"DELETE {del_path} sid={sid8} -> 404 (session_not_found)")
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Session not found"}})
                     return
                 sess.close()
+                mcp_srv._remote_log(f"DELETE {del_path} sid={sid8} -> 204 (deleted)")
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -618,13 +653,15 @@ class SilisMCPServer:
                 if not self._check_security():
                     return
                 if not (path == mcp_srv.mcp_path or path.startswith(mcp_srv.mcp_path + "/")):
+                    sid8 = (self.headers.get("Mcp-Session-Id") or "-")[:8]
+                    mcp_srv._remote_log(f"POST {path} sid={sid8} -> 404 (unknown_path)")
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Not Found"}})
                     return
 
                 raw, body_err = self._read_request_body()
                 if body_err is not None or raw is None:
                     err_code, err_msg = body_err or (400, "Invalid request body")
-                    _emit_term_line(f"[REMOTE-MCP] POST {path} -> {err_code} ({err_msg})")
+                    mcp_srv._remote_log(f"POST {path} -> {err_code} ({err_msg})")
                     self._send_json(err_code, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": err_msg}})
                     return
                 if not raw:
@@ -632,18 +669,34 @@ class SilisMCPServer:
                 try:
                     payload = json.loads(raw.decode("utf-8"))
                 except Exception as exc:
+                    sid8 = (self.headers.get("Mcp-Session-Id") or "-")[:8]
+                    mcp_srv._remote_log(f"POST {path} sid={sid8} -> 400 (invalid_json: {exc})")
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
                     return
 
+                rpc_method = payload.get("method", "") if isinstance(payload, dict) else ("batch" if isinstance(payload, list) else "")
+                is_init = isinstance(payload, dict) and rpc_method == "initialize"
                 sid = self.headers.get("Mcp-Session-Id")
-                session = mcp_srv._get_session(sid, allow_create=(sid is None))
+                sid8 = (sid or "-")[:8]
+                session = mcp_srv._get_session(
+                    sid,
+                    allow_create=(sid is None or is_init),
+                    force_new=is_init,
+                    allow_rehydrate=bool(sid and mcp_srv.remote_mode and not is_init),
+                )
                 if session is None:
+                    mcp_srv._remote_log(f"POST {path} method={rpc_method or '-'} sid={sid8} -> 404 (session_not_found)")
                     self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Session not found or terminated"}})
                     return
+                if is_init:
+                    mcp_srv._remote_log(f"POST {path} initialize sid={session.session_id[:8]} -> 200")
+                elif sid and session.session_id != sid:
+                    mcp_srv._remote_log(f"POST {path} method={rpc_method or '-'} sid={sid8} -> rehydrated sid={session.session_id[:8]}")
                 resp_headers = {"Mcp-Session-Id": session.session_id}
 
                 if isinstance(payload, list):
                     if not payload:
+                        mcp_srv._remote_log(f"POST {path} sid={session.session_id[:8]} -> 400 (empty_batch)")
                         self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: empty batch"}})
                         return
                     responses = []
@@ -673,6 +726,7 @@ class SilisMCPServer:
                         return
                     self._send_json(200, r, headers=resp_headers)
                 else:
+                    mcp_srv._remote_log(f"POST {path} sid={session.session_id[:8]} -> 400 (invalid_request)")
                     self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
 
         class _ReusableHTTPServer(ThreadingHTTPServer):

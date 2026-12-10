@@ -393,13 +393,14 @@ class SilisMCPContext:
                 cur_name = cur_pdk.get("name") if isinstance(cur_pdk, dict) else (str(cur_pdk) if cur_pdk else "")
                 if str(cur_name).lower() != str(target_pdk).lower():
                     self.ide.set_active_pdk(target_pdk)
-            if hasattr(self.ide, "load_and_show_schematic") and hasattr(self.ide, "_discover_latest_schematic"):
-                top_m = (getattr(self.ide, "project_config", None) or {}).get("top_module", "")
-                if self.ide._discover_latest_schematic(proj_root, top_m):
-                    self.ide.load_and_show_schematic()
-            if hasattr(self.ide, "load_and_show_waveform") and hasattr(self.ide, "_discover_latest_waveform"):
-                if self.ide._discover_latest_waveform(proj_root):
-                    self.ide.load_and_show_waveform()
+            if not self.remote_mode:
+                if hasattr(self.ide, "load_and_show_schematic") and hasattr(self.ide, "_discover_latest_schematic"):
+                    top_m = (getattr(self.ide, "project_config", None) or {}).get("top_module", "")
+                    if self.ide._discover_latest_schematic(proj_root, top_m):
+                        self.ide.load_and_show_schematic()
+                if hasattr(self.ide, "load_and_show_waveform") and hasattr(self.ide, "_discover_latest_waveform"):
+                    if self.ide._discover_latest_waveform(proj_root):
+                        self.ide.load_and_show_waveform()
         self._run_gui(_do, wait=False)
 
     def _route_gui(
