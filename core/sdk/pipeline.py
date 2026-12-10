@@ -582,10 +582,25 @@ class Pipeline:
             except Exception:
                 pass
 
+    def _call_on_qt(self, fn):
+        runner = getattr(self, "runner", None)
+        if runner is not None and hasattr(runner, "_call_on_qt"):
+            return runner._call_on_qt(fn)
+        return fn()
+
     def process_events(self, iterations: int = 10, delay_ms: int = 5) -> None:
         """Pumps Qt event loop so QProcess, QThread, and timer events are processed."""
         if not self.app:
             return
+        import threading as _th
+        if _th.current_thread() is not _th.main_thread():
+            return
+        try:
+            from PyQt6.QtCore import QThread
+            if QThread.currentThread() != self.app.thread():
+                return
+        except Exception:
+            pass
         for _ in range(iterations):
             self.app.processEvents()
             if delay_ms > 0:
@@ -4416,9 +4431,17 @@ catch {
         root_buf: Optional[str] = None,
         buf_list: Optional[Union[str, List[str]]] = None,
         sink_clustering: bool = True,
+        rc_layer: Optional[str] = None,
+        ndr_rule: Optional[str] = None,
+        clock_min_layer: Optional[str] = None,
+        clock_max_layer: Optional[str] = None,
+        clock_nets: Optional[Union[str, List[str]]] = None,
     ) -> bool:
         """Synthesizes balanced clock tree network with clock buffer insertion."""
-        if not tcl and (root_buf or buf_list or sink_clustering):
+        if not tcl and (
+            root_buf or buf_list or sink_clustering or rc_layer or ndr_rule
+            or clock_min_layer or clock_max_layer or clock_nets
+        ):
             def_path = os.path.join(self.project.results_dir, "temp.def").replace("\\", "/")
             cts_def = os.path.join(self.project.results_dir, f"{self.project.top_module}_cts.def").replace("\\", "/")
             postpnr_v = os.path.join(self.project.netlist_dir, f"{self.project.top_module}_postpnr.v").replace("\\", "/")
@@ -4426,6 +4449,8 @@ catch {
             b_flag = f'-buf_list "{bufs}" ' if bufs else ""
             r_flag = f'-root_buf "{root_buf}" ' if root_buf else ""
             c_flag = "-sink_clustering_enable " if sink_clustering else ""
+            nets_s = " ".join(clock_nets) if isinstance(clock_nets, (list, tuple)) else (clock_nets or "")
+            n_flag = f'-clock_nets "{nets_s}" ' if nets_s else ""
             safe_dpl_tcl = "\n".join(self._tcl_safe_detailed_placement("50 50"))
             safe_cp_tcl = self._tcl_safe_check_placement()
             resolved_gc = self._load_fps_power_spec()
@@ -4433,14 +4458,19 @@ catch {
             pad_clk_guard = self._build_io_pad_clock_guard_tcl()
             pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
             ic_cfg = SSAForge.get_interconnect(pdk_name)
-            rc_layer = ic_cfg.get("rc_layer") or (ic_cfg.get("pin_ver_layer") or ic_cfg.get("min_layer", ""))
+            resolved_rc_layer = rc_layer or ic_cfg.get("rc_layer") or (ic_cfg.get("pin_ver_layer") or ic_cfg.get("min_layer", ""))
+            clk_layer_tcl = ""
+            if clock_min_layer and clock_max_layer:
+                clk_layer_tcl = f"catch {{ set_routing_layers -clock {clock_min_layer}-{clock_max_layer} }}\n"
+            ndr_tcl = f"catch {{ set_wire_rc -clock -layer {resolved_rc_layer} }}\n" if ndr_rule else ""
             tcl = f"""set tech [::ord::get_db_tech]
-if {{[$tech findLayer "{rc_layer}"] ne "NULL"}} {{
-    set_wire_rc -layer {rc_layer}
+if {{[$tech findLayer "{resolved_rc_layer}"] ne "NULL"}} {{
+    set_wire_rc -layer {resolved_rc_layer}
+    set_wire_rc -clock -layer {resolved_rc_layer}
     estimate_parasitics -placement
 }}
-{pad_clk_guard}
-clock_tree_synthesis {b_flag}{r_flag}{c_flag}
+{clk_layer_tcl}{ndr_tcl}{pad_clk_guard}
+clock_tree_synthesis {b_flag}{r_flag}{c_flag}{n_flag}
 repair_clock_nets
 catch {{ set_propagated_clock [all_clocks] }}
 repair_timing -setup -hold
@@ -4565,7 +4595,7 @@ write_def "{cts_def}"
         # Reload DEF into fresh OpenROAD/STA session so FastRoute Slack does not hit stale STA vertices after ODB mutations
         if auto_tcl:
             if hasattr(self.backend, "reset_backend"):
-                self.backend.reset_backend()
+                self._call_on_qt(self.backend.reset_backend)
             self.runner._design_loaded = False
 
         res = self.runner.run_step("route", tcl_arg=tcl)
@@ -5132,40 +5162,56 @@ puts "SILIS_FILL_DONE"
         s = step.lower().strip()
         return self.STEP_ALIASES.get(s, s)
 
+    @staticmethod
+    def _filter_stage_kwargs(fn, opts: Dict[str, Any], stage_name: str = "") -> Dict[str, Any]:
+        import inspect as _inspect
+        import logging as _logging
+        if not isinstance(opts, dict):
+            return {}
+        try:
+            sig = _inspect.signature(fn)
+        except (TypeError, ValueError):
+            return dict(opts)
+        if any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            return dict(opts)
+        allowed = set(sig.parameters.keys())
+        filtered: Dict[str, Any] = {}
+        unknown = []
+        for k, v in opts.items():
+            if k in allowed:
+                filtered[k] = v
+            else:
+                unknown.append(k)
+        if unknown:
+            _logging.warning(f"[Silis Pipeline] Ignoring unsupported {stage_name or 'stage'} kwarg(s): {unknown}")
+        return filtered
+
     def run_step(self, step_name: str, **kwargs) -> bool:
         """Dispatches an individual step by name."""
         norm = self._normalize_step(step_name)
         if norm == "synthesis":
             return self.synth()
         elif norm == "place":
-            opts = {**self._spec_flow.get("place", {}), **kwargs}
+            opts = self._filter_stage_kwargs(self.place, {**self._spec_flow.get("place", {}), **kwargs}, "place")
             return self.place(**opts)
         elif norm == "cts":
-            opts = {**self._spec_flow.get("cts", {}), **kwargs}
+            opts = self._filter_stage_kwargs(self.cts, {**self._spec_flow.get("cts", {}), **kwargs}, "cts")
             return self.cts(**opts)
         elif norm == "route":
-            opts = {**self._spec_flow.get("route", {}), **kwargs}
+            opts = self._filter_stage_kwargs(self.route, {**self._spec_flow.get("route", {}), **kwargs}, "route")
             return self.route(**opts)
         elif norm == "fill":
-            opts = {**self._spec_flow.get("fill", {}), **kwargs}
+            opts = self._filter_stage_kwargs(self.fill, {**self._spec_flow.get("fill", {}), **kwargs}, "fill")
             return self.fill(**opts)
         elif norm == "dft":
-            opts = {**self._spec_flow.get("dft", {}), **kwargs}
-            return self.dft(**opts)
-        elif norm == "cts":
-            return self.cts(tcl=kwargs.get("tcl"))
-        elif norm == "route":
-            return self.route(tcl=kwargs.get("tcl"))
-        elif norm == "fill":
-            return self.fill(tcl=kwargs.get("tcl"))
+            opts = self._filter_stage_kwargs(self.dft, {**self._spec_flow.get("dft", {}), **kwargs}, "dft")
+            res = self.dft(**opts)
+            return res.is_clean if hasattr(res, "is_clean") else bool(res)
         elif norm == "gds":
             return self.gds(tcl=kwargs.get("tcl"))
         elif norm == "signoff":
             sub = kwargs.get("substep", "pat")
             return self.signoff(step=sub, tcl=kwargs.get("tcl"))
-        elif norm == "dft":
-            res = self.dft(tcl=kwargs.get("tcl"))
-            return res.is_clean if hasattr(res, "is_clean") else bool(res)
         elif norm == "lvs":
             res = self.lvs(tcl=kwargs.get("tcl"))
             return res.is_clean if hasattr(res, "is_clean") else bool(res)
@@ -5824,7 +5870,7 @@ prep -top {self.project.top_module}
             "puts \"SILIS_ANTENNA_OK\"\n"
         )
         if hasattr(self.runner, "backend") and hasattr(self.runner.backend, "send_command_internal"):
-            self.runner.backend.send_command_internal(tcl)
+            self._call_on_qt(lambda: self.runner.backend.send_command_internal(tcl))
             self.process_events()
             return True
         return False
@@ -5841,7 +5887,13 @@ prep -top {self.project.top_module}
         
         # If openroad is running, write DB and DEF; otherwise copy primary checkpoint/temp.def
         tcl = f'write_db "{odb_path}"\nwrite_def "{def_path}"\n'
-        if hasattr(self.runner, "backend") and self.runner.backend.proc and self.runner.backend.proc.state() == QProcess.ProcessState.Running:
+        def _is_proc_running():
+            return bool(
+                hasattr(self.runner, "backend")
+                and self.runner.backend.proc
+                and self.runner.backend.proc.state() == QProcess.ProcessState.Running
+            )
+        if self._call_on_qt(_is_proc_running):
             self.runner.execute_tcl(tcl, step_name="save_checkpoint")
         
         if not os.path.isfile(odb_path):
@@ -5877,7 +5929,7 @@ prep -top {self.project.top_module}
                 raise FileNotFoundError(f"Checkpoint ODB not found: {odb_path}")
         # If openroad is currently populated, restart/reset backend session before read_db
         if hasattr(self.runner, "backend") and self.runner.backend:
-            self.runner.backend.reset_backend()
+            self._call_on_qt(self.runner.backend.reset_backend)
         tcl = f'catch {{ read_db "{odb_path}" }}\n'
         if hasattr(self.runner, "execute_tcl"):
             return self.runner.execute_tcl(tcl, step_name="load_checkpoint")

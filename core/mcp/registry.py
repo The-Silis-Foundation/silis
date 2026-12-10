@@ -1757,7 +1757,8 @@ class SilisMCPContext:
                             extra["status"] = "FAILED"
                             extra["ok"] = False
                     elif step.lower() == "dft":
-                        step_res = pipe.dft(**s_opts)
+                        from core.sdk.pipeline import Pipeline as _PipeCls
+                        step_res = pipe.dft(**_PipeCls._filter_stage_kwargs(pipe.dft, s_opts, "dft"))
                     elif step.lower() == "lvs":
                         step_res = pipe.lvs()
                     elif step.lower() == "gls":
@@ -1776,7 +1777,7 @@ class SilisMCPContext:
                         pipe.gls()
                         pipe.tapeout()
                     else:
-                        step_res = pipe.run_step(step)
+                        step_res = pipe.run_step(step, **s_opts)
                 finally:
                     lp, tail = _harvest_stage_log(proj, step)
                     _runner_obj = getattr(pipe, "runner", None)

@@ -382,6 +382,29 @@ class HeadlessASICRunner:
             logging.error(f"Error in _streaming_read_stdout: {e}", exc_info=True)
             self._had_error = True
 
+    def _is_main_qt_thread(self):
+        import threading as _th
+        if _th.current_thread() is not _th.main_thread():
+            return False
+        app = getattr(self, "app", None)
+        if app is not None and QThread is not None:
+            try:
+                return QThread.currentThread() == app.thread()
+            except Exception:
+                pass
+        return True
+
+    def _call_on_qt(self, fn):
+        qt_disp = getattr(self, "_qt_dispatch_fn", None)
+        if (not HeadlessASICRunner._is_main_qt_thread(self)) and callable(qt_disp):
+            return qt_disp(fn)
+        return fn()
+
+    def _safe_process_events(self):
+        app = getattr(self, "app", None)
+        if app is not None and HeadlessASICRunner._is_main_qt_thread(self):
+            app.processEvents()
+
     def _ensure_backend_running(self):
         if not self.backend.proc or self.backend.proc.state() != QProcess.ProcessState.Running:
             self.backend.reset_backend()
@@ -394,7 +417,7 @@ class HeadlessASICRunner:
                 self.backend.proc.readyReadStandardOutput.connect(self._streaming_read_stdout)
                 t0 = time.time()
                 while time.time() - t0 < 3.0:
-                    self.app.processEvents()
+                    HeadlessASICRunner._safe_process_events(self)
                     if self.backend.proc.waitForReadyRead(100):
                         break
 
@@ -457,7 +480,7 @@ if {[info commands gds] eq ""} {
 
         def _dispatch():
             self._ensure_backend_running()
-            self.app.processEvents()
+            HeadlessASICRunner._safe_process_events(self)
             if self.backend.proc:
                 self.backend.proc.readAllStandardOutput()
             self._current_step_marker = marker
@@ -473,16 +496,20 @@ if {[info commands gds] eq ""} {
 
         _qt_disp = getattr(self, "_qt_dispatch_fn", None)
         _cancel_ev = getattr(self, "_cancel_ev", None)
-        _on_bg = self.app is not None and QThread.currentThread() != self.app.thread()
+        _on_bg = not HeadlessASICRunner._is_main_qt_thread(self)
         if _on_bg and callable(_qt_disp):
-            _qt_disp(_dispatch)
+            HeadlessASICRunner._call_on_qt(self, _dispatch)
             t_wait = time.time()
             while time.time() - t_wait < 1800.0:
                 if _cancel_ev is not None and _cancel_ev.is_set():
                     self._had_error = True
                     try:
-                        if self.backend and self.backend.proc:
-                            self.backend.proc.terminate()
+                        HeadlessASICRunner._call_on_qt(
+                            self,
+                            lambda: self.backend.proc.terminate()
+                            if (self.backend and self.backend.proc)
+                            else None,
+                        )
                     except Exception:
                         pass
                     break
@@ -507,7 +534,7 @@ if {[info commands gds] eq ""} {
         t0 = time.time()
         time.sleep(0.05)
         while self.backend.cmd_active and (time.time() - t0 < timeout_sec):
-            self.app.processEvents()
+            self._safe_process_events()
             if self.backend.proc.waitForReadyRead(25):
                 t0 = time.time()  # Reset timeout watchdog whenever OpenROAD outputs progress
             else:
@@ -768,8 +795,10 @@ read_sdc "{sdc_path}"
 """
             if getattr(self, "backend", None) is not None and getattr(self.backend, "proc", None) is not None:
                 try:
-                    if self.backend.proc.state() == QProcess.ProcessState.Running and hasattr(self.backend, "reset_backend"):
-                        self.backend.reset_backend()
+                    def _reset_if_running():
+                        if self.backend.proc and self.backend.proc.state() == QProcess.ProcessState.Running and hasattr(self.backend, "reset_backend"):
+                            self.backend.reset_backend()
+                    HeadlessASICRunner._call_on_qt(self, _reset_if_running)
                 except Exception:
                     pass
             self.execute_tcl(tcl, "resume_init")
@@ -1247,19 +1276,19 @@ close $fp
 
         # Direct call through BackendWidget: identical code path, same tcl, same process
         print(f"[SILIS] Dispatched step '{gui_step}' via BackendWidget...")
-        # Flush any residual output from prior commands
-        self.app.processEvents()
-        if self.backend.proc:
-            self.backend.proc.readAllStandardOutput()
-
         step_tag = gui_step.lower().replace(" ", "_")
         marker = f"SILIS_{step_tag.upper()}_DONE"
         self._current_step_marker = marker
         self._marker_seen = False
         self._had_error = False
         self._cmd_start_time = time.time()
-        self.backend.cmd_active = True
-        self.backend.run_flow_step(gui_step, bypass_prompt=True)
+        def _start_gui_step():
+            self._safe_process_events()
+            if self.backend.proc:
+                self.backend.proc.readAllStandardOutput()
+            self.backend.cmd_active = True
+            self.backend.run_flow_step(gui_step, bypass_prompt=True)
+        self._call_on_qt(_start_gui_step)
         if hasattr(self.backend, 'pat_worker') and self.backend.pat_worker:
             while self.backend.pat_worker.isRunning():
                 self.app.processEvents()
@@ -1309,10 +1338,6 @@ close $fp
         }
         gui_step = gui_step_map.get(step_name.lower(), step_name.capitalize())
         print(f"[SILIS] Dispatched step '{gui_step}' via BackendWidget...")
-        self.app.processEvents()
-        if self.backend.proc:
-            self.backend.proc.readAllStandardOutput()
-
         step_tag = gui_step.lower().replace(" ", "_")
         marker = f"SILIS_{step_tag.upper()}_DONE"
         self._current_step_marker = marker
@@ -1326,8 +1351,13 @@ close $fp
             ev = _th.Event()
             self.backend._step_done_event = ev
         ev.clear()
-        self.backend.cmd_active = True
-        self.backend.run_flow_step(gui_step, bypass_prompt=True)
+        def _dispatch_gui_step():
+            self._safe_process_events()
+            if self.backend.proc:
+                self.backend.proc.readAllStandardOutput()
+            self.backend.cmd_active = True
+            self.backend.run_flow_step(gui_step, bypass_prompt=True)
+        self._call_on_qt(_dispatch_gui_step)
         return {"step_name": step_name, "gui_step": gui_step, "marker": marker, "event": ev}
 
     def wait_step(self, dispatch_info, timeout_sec=1800):

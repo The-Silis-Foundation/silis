@@ -531,40 +531,75 @@ def handle_fps(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str
                 pipe._spec_flow = {}
             for st_k, st_v in (sections["stages"] or {}).items():
                 if isinstance(st_v, dict):
-                    pipe._spec_flow.setdefault(st_k, {}).update(st_v)
+                    st_dst = pipe._spec_flow.setdefault(st_k, {})
+                    for opt_k, opt_v in st_v.items():
+                        if opt_v is None:
+                            st_dst.pop(opt_k, None)
+                            st_dst[opt_k] = None
+                        else:
+                            st_dst[opt_k] = opt_v
 
         cfg = _build_full_flow_config(proj, pipe)
         if dry_run:
             return {"dry_run": True, "config": cfg, "warnings": declare_warnings}
 
+        stages_only = (section == "stages") or (set(sections.keys()) <= {"stages"})
+        rdir_cur = getattr(proj, "results_dir", "") or ""
+        top_cur = getattr(proj, "top_module", "") or ""
+        has_downstream_def = any(
+            os.path.isfile(os.path.join(rdir_cur, fn)) and os.path.getsize(os.path.join(rdir_cur, fn)) > 0
+            for fn in (
+                f"{top_cur}_placed.def", "placed.def",
+                f"{top_cur}_cts.def", "cts.def",
+                f"{top_cur}_routed.def", "routed.def", "final_routed.def",
+                f"{top_cur}_filled.def", "filled.def",
+            )
+        ) if rdir_cur else False
+        skip_preview_export = stages_only or (
+            has_downstream_def and not any(k in sections for k in ("floorplan", "io", "power", "pdn"))
+        )
+
         # Build Tcl & spec payload in memory BEFORE touching disk so failed generation never mutates session
         pipe._custom_fps_tcl = None
-        tcl_text = pipe.render_fps_tcl()
+        tcl_text = "" if skip_preview_export else pipe.render_fps_tcl()
         cfg_json = json.dumps(cfg, indent=2)
 
         fp_cur = proj.get_floorplan()
-        fp_cur.save_session()
-        if getattr(ctx, "ide", None) is not None:
-            for attr_n in ("floorplanner_dialog", "_fps_dialog", "fp_dialog"):
-                dlg = getattr(ctx.ide, attr_n, None)
-                if dlg is not None and hasattr(dlg, "reload_from_session"):
-                    ctx._run_gui(lambda _d=dlg: _d.reload_from_session(), wait=False)
+        if not skip_preview_export:
+            fp_cur.save_session()
+            if getattr(ctx, "ide", None) is not None:
+                for attr_n in ("floorplanner_dialog", "_fps_dialog", "fp_dialog"):
+                    dlg = getattr(ctx.ide, attr_n, None)
+                    if dlg is not None and hasattr(dlg, "reload_from_session"):
+                        ctx._run_gui(lambda _d=dlg: _d.reload_from_session(), wait=False)
 
         spec_path = jail_path(proj.root_dir, os.path.join("floorplan", "fps_spec.json"))
         atomic_write_text(proj.root_dir, spec_path, cfg_json, overwrite=True)
-        tcl_meta = atomic_write_text(proj.root_dir, os.path.join(proj.root_dir, "run_floorplan.tcl"), tcl_text, overwrite=True)
+        changed_files = [spec_path]
+        tcl_meta = {"rel_path": "run_floorplan.tcl"}
+        if not skip_preview_export:
+            tcl_meta = atomic_write_text(proj.root_dir, os.path.join(proj.root_dir, "run_floorplan.tcl"), tcl_text, overwrite=True)
+            changed_files.extend([os.path.join(proj.root_dir, ".silis_fp_session.json"), getattr(proj, "proj_file", ""), os.path.join(proj.root_dir, "run_floorplan.tcl")])
 
         preview_def = os.path.join(proj.results_dir, ".fps_preview.def")
-        fp_cur.export_def(preview_def)
+        if not skip_preview_export:
+            fp_cur.export_def(preview_def)
         try:
             from core.sdk.project_git import commit_source_change
             commit_source_change(
                 proj.root_dir,
-                [spec_path, os.path.join(proj.root_dir, ".silis_fp_session.json"), getattr(proj, "proj_file", ""), os.path.join(proj.root_dir, "run_floorplan.tcl")],
-                "mcp(fps:declare): updated floorplan/PDN/IO spec",
+                changed_files,
+                "mcp(fps:declare): updated stage config" if skip_preview_export else "mcp(fps:declare): updated floorplan/PDN/IO spec",
             )
         except Exception:
             pass
+        if skip_preview_export:
+            return {
+                "dry_run": False,
+                "spec_path": os.path.relpath(spec_path, os.path.realpath(proj.root_dir)),
+                "config": cfg,
+                "warnings": declare_warnings,
+            }
         gv = ctx._route_gui(1, "layout", artifact_path=preview_def)
         if getattr(ctx, "ide", None) is not None and hasattr(ctx.ide, "refresh_layout_viewers"):
             ctx._run_gui(lambda _d=preview_def: ctx.ide.refresh_layout_viewers(def_path=_d), wait=False)
