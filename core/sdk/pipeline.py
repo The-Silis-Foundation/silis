@@ -5247,16 +5247,21 @@ puts "SILIS_FILL_DONE"
         except ImportError:
             from silis.core.pdkmanagers.macro.openram_compiler import OpenRAMCompiler
 
-        res = OpenRAMCompiler.compile(
-            word_size=word_size,
-            num_words=num_words,
-            write_size=write_size,
-            num_rw_ports=num_rw_ports,
-            num_r_ports=num_r_ports,
-            num_w_ports=num_w_ports,
-            macro_name=macro_name,
-            project_dir=str(self.project.root_dir) if add_to_project else None,
-        )
+        try:
+            res = OpenRAMCompiler.compile(
+                word_size=word_size,
+                num_words=num_words,
+                write_size=write_size,
+                num_rw_ports=num_rw_ports,
+                num_r_ports=num_r_ports,
+                num_w_ports=num_w_ports,
+                tech_name=getattr(self.project, "pdk", None) or "sky130A",
+                macro_name=macro_name,
+                project_dir=str(self.project.root_dir) if add_to_project else None,
+            )
+        except Exception as exc:
+            print(f"[PIPELINE ERR] compile_openram failed: {exc}")
+            raise
         if add_to_project and res.get("macro_name"):
             self.project.import_macro(
                 res["macro_name"],

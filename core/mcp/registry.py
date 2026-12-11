@@ -1574,7 +1574,14 @@ class SilisMCPContext:
         from core.pdkmanagers.pdk.manager import SSAForge as _SSA
         ag = PDKSetupAgent()
         pdk_name = str(args["pdk_name"])
-        res = dict(ag.verify(pdk_name, deep=not bool(args.get("shallow", False))) or {})
+        try:
+            res = dict(ag.verify(pdk_name, deep=not bool(args.get("shallow", False))) or {})
+        except (RuntimeError, FileNotFoundError, OSError, ValueError) as exc:
+            res = {
+                "status": "error",
+                "pdk": pdk_name,
+                "error": str(exc),
+            }
         _pdk_ctx = _SSA.get_pdk_context(pdk_name)
         if _pdk_ctx:
             res["pdk_context"] = _pdk_ctx

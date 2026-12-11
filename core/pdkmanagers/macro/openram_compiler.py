@@ -46,8 +46,42 @@ class OpenRAMCompiler:
     """Executes VLSIDA OpenRAM to generate genuine 6T-bitcell GDS, LEF, Liberty, SPICE, and Verilog."""
 
     @staticmethod
-    def is_available() -> bool:
-        return os.path.isfile(OPENRAM_COMPILER_SCRIPT) and os.path.isdir(OPENRAM_HOME)
+    def _resolve_openram_paths() -> tuple:
+        env_home = os.environ.get("OPENRAM_HOME")
+        if env_home:
+            home = os.path.abspath(env_home)
+            parent = os.path.dirname(home)
+            script = os.path.join(parent, "sram_compiler.py")
+            tech = os.environ.get("OPENRAM_TECH") or os.path.join(parent, "technology")
+            return script, home, tech
+        return OPENRAM_COMPILER_SCRIPT, OPENRAM_HOME, OPENRAM_TECH
+
+    @classmethod
+    def is_available(cls) -> bool:
+        script, home, _ = cls._resolve_openram_paths()
+        return os.path.isfile(script) and os.path.isdir(home)
+
+    @classmethod
+    def _resolve_openram_tech(cls, tech_name: str, openram_tech_dir: str) -> str:
+        if not os.path.isdir(openram_tech_dir):
+            raise FileNotFoundError(
+                f"OpenRAM technology directory not found at {openram_tech_dir} (set OPENRAM_HOME / OPENRAM_TECH)."
+            )
+        avail = [
+            d for d in sorted(os.listdir(openram_tech_dir))
+            if os.path.isdir(os.path.join(openram_tech_dir, d)) and d != "setup_scripts" and not d.startswith("_")
+        ]
+        if tech_name in avail:
+            return tech_name
+        low = tech_name.lower()
+        matches = [d for d in avail if low.startswith(d.lower())]
+        if matches:
+            return max(matches, key=len)
+        raise ValueError(
+            f"OpenRAM does not support PDK/technology '{tech_name}' "
+            f"(available in {openram_tech_dir}: {', '.join(avail)}). "
+            f"Use a pre-built SRAM macro from the PDK or RTL register-array memory instead."
+        )
 
     @classmethod
     def compile(
@@ -72,8 +106,13 @@ class OpenRAMCompiler:
         timeout_sec: int = 600,
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
+        script_path, home_dir, tech_dir = cls._resolve_openram_paths()
         if not cls.is_available():
-            raise FileNotFoundError(f"OpenRAM compiler not found at {OPENRAM_COMPILER_SCRIPT}")
+            raise FileNotFoundError(
+                f"OpenRAM compiler not available (OPENRAM_HOME={home_dir}, script={script_path}). "
+                f"Set OPENRAM_HOME to a valid OpenRAM compiler installation."
+            )
+        openram_tech = cls._resolve_openram_tech(tech_name, tech_dir)
         total_ports = int(num_rw_ports) + int(num_r_ports) + int(num_w_ports)
         if total_ports > 2 or total_ports < 1:
             raise ValueError(
@@ -122,8 +161,13 @@ class OpenRAMCompiler:
             }
 
         resolved_pdk_root = os.path.expanduser(pdk_root or os.environ.get("PDK_ROOT") or "~/.silis/pdks")
-        if not os.path.isdir(os.path.join(resolved_pdk_root, "sky130A")):
-            raise FileNotFoundError(f"sky130A PDK directory not found under PDK_ROOT={resolved_pdk_root}")
+        if not (
+            os.path.isdir(os.path.join(resolved_pdk_root, tech_name))
+            or os.path.isdir(os.path.join(resolved_pdk_root, openram_tech))
+        ):
+            raise FileNotFoundError(
+                f"PDK '{tech_name}' directory not found under PDK_ROOT={resolved_pdk_root}"
+            )
 
         cfg_lines = [
             f"word_size = {int(word_size)}",
@@ -134,7 +178,7 @@ class OpenRAMCompiler:
             f"num_w_ports = {int(num_w_ports)}",
             f"num_spare_rows = {int(num_spare_rows)}",
             f"num_spare_cols = {int(num_spare_cols)}",
-            f'tech_name = "{tech_name}"',
+            f'tech_name = "{openram_tech}"',
             "use_nix = False",
             "nominal_corner_only = True",
             f"analytical_delay = {bool(analytical_delay)}",
@@ -155,11 +199,11 @@ class OpenRAMCompiler:
 
         env = os.environ.copy()
         env["PDK_ROOT"] = resolved_pdk_root
-        env["OPENRAM_HOME"] = OPENRAM_HOME
-        env["OPENRAM_TECH"] = OPENRAM_TECH
+        env["OPENRAM_HOME"] = home_dir
+        env["OPENRAM_TECH"] = tech_dir
 
         proc = subprocess.Popen(
-            ["python3", OPENRAM_COMPILER_SCRIPT, cfg_path],
+            ["python3", script_path, cfg_path],
             cwd=cache_dir,
             env=env,
             stdout=subprocess.PIPE,

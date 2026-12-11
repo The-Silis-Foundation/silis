@@ -1099,7 +1099,7 @@ close $fp
             "synth", "drc", "dft", "run_dft",
             "fill", "run_fill", "lvs", "run_lvs",
             "gls", "run_gls", "sdf", "export_sdf",
-            "tapeout", "run_tapeout"
+            "tapeout", "run_tapeout", "compile_openram",
         ]
         if step_name.lower() not in non_loaded_steps:
             if not self.ensure_design_loaded():
@@ -1136,6 +1136,22 @@ close $fp
             "tapeout": "Tapeout",
         }
         gui_step = gui_step_map.get(step_name.lower(), step_name.capitalize())
+
+        if step_name.lower() == "compile_openram":
+            try:
+                from core.pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+            except ImportError:
+                from silis.core.pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+            try:
+                pdk_name = (self.config or {}).get("pdk", "sky130A")
+                res = OpenRAMCompiler.compile(tech_name=pdk_name, project_dir=root)
+                print(f"[SUCCESS] Step {step_name} completed: {res.get('macro_name')}")
+                return True
+            except Exception as exc:
+                err_msg = f"[ERR] Step {step_name} failed: {exc}"
+                self._step_errors.append(err_msg)
+                print(err_msg)
+                return False
 
         if step_name.lower() in ["dft", "run_dft"]:
             HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("DFT", bypass_prompt=True))
@@ -1392,6 +1408,22 @@ close $fp
             "gds": "GDS", "lvs": "LVS", "gls": "GLS", "sdf": "SDF", "tapeout": "Tapeout",
         }
         gui_step = gui_step_map.get(step_name.lower(), step_name.capitalize())
+
+        if step_name.lower() == "compile_openram":
+            try:
+                from core.pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+            except ImportError:
+                from silis.core.pdkmanagers.macro.openram_compiler import OpenRAMCompiler
+            try:
+                pdk_name = (self.config or {}).get("pdk", "sky130A")
+                res = OpenRAMCompiler.compile(tech_name=pdk_name, project_dir=root)
+                print(f"[SUCCESS] Step {step_name} completed: {res.get('macro_name')}")
+                return True
+            except Exception as exc:
+                err_msg = f"[ERR] Step {step_name} failed: {exc}"
+                self._step_errors.append(err_msg)
+                print(err_msg)
+                return False
         print(f"[SILIS] Dispatched step '{gui_step}' via BackendWidget...")
         step_tag = gui_step.lower().replace(" ", "_")
         marker = f"SILIS_{step_tag.upper()}_DONE"

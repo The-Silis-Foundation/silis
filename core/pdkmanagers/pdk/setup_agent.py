@@ -558,12 +558,19 @@ class PDKSetupAgent:
         if not deep:
             return res
         repo_root = Path(__file__).resolve().parents[4]
-        or_bin = repo_root / "silis" / "third-party" / "bin" / "openroad"
-        if not or_bin.is_file():
-            or_bin = Path(shutil.which("openroad") or "openroad")
-        yosys_bin = repo_root / "silis" / "third-party" / "bin" / "yosys"
-        if not yosys_bin.is_file():
-            yosys_bin = Path(shutil.which("yosys") or "yosys")
+        def _resolve_cad_bin(name: str) -> Path:
+            for cand in (
+                repo_root / "silis" / "third-party" / "bin" / name,
+                repo_root / "third-party" / "bin" / name,
+                self.home / "bin" / name,
+            ):
+                if cand.is_file():
+                    return cand
+            found = shutil.which(name)
+            return Path(found) if found else Path(name)
+
+        or_bin = _resolve_cad_bin("openroad")
+        yosys_bin = _resolve_cad_bin("yosys")
         tlef = cfg["paths"]["tech_lef"].replace("${PDK_ROOT}", str(active_root))
         sclef = cfg["paths"]["std_cell_lef"].replace("${PDK_ROOT}", str(active_root))
         def_corner = cfg.get("default_corner", "")
@@ -610,9 +617,22 @@ class PDKSetupAgent:
                     exp_l = [m["name"] for m in cfg.get("ssa", {}).get("metal_stack", [])] or cfg.get("verify", {}).get("expected_layers", [])
                     res["layers_verified"] = [l for l in exp_l if l in all_l]
             if lib_p and Path(lib_p).is_file():
-                p_yo = subprocess.run([str(yosys_bin), "-q", "-p", f'read_liberty -lib "{lib_p}"'], capture_output=True, text=True, timeout=60)
+                yo_cmd = [str(yosys_bin), "-q", "-p", f'read_liberty -lib "{lib_p}"']
+                p_yo = subprocess.run(yo_cmd, capture_output=True, text=True, timeout=60)
                 if p_yo.returncode != 0:
-                    raise RuntimeError(f"Yosys verify failed for {pdk_id}:\n{p_yo.stdout}\n{p_yo.stderr}")
+                    out_txt = (p_yo.stdout or "").strip()
+                    err_txt = (p_yo.stderr or "").strip()
+                    if not out_txt and not err_txt:
+                        p_yo_diag = subprocess.run(
+                            [str(yosys_bin), "-p", f'read_liberty -lib "{lib_p}"'],
+                            capture_output=True, text=True, timeout=60,
+                        )
+                        out_txt = (p_yo_diag.stdout or "").strip()
+                        err_txt = (p_yo_diag.stderr or "").strip()
+                    raise RuntimeError(
+                        f"Yosys verify failed for {pdk_id} (rc={p_yo.returncode}, cmd={yo_cmd}):\n"
+                        f"{out_txt}\n{err_txt}".strip()
+                    )
                 res["yosys_ok"] = True
                 res["has_dff"] = ("ff (" in Path(lib_p).read_text(errors="ignore") or "ff(" in Path(lib_p).read_text(errors="ignore"))
                 if not res["has_dff"]:
