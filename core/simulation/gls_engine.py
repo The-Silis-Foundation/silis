@@ -76,11 +76,12 @@ class GLSEngine:
         pdk_roots = []
         if ssa_paths.get("pdk_root") and os.path.isdir(ssa_paths["pdk_root"]):
             pdk_roots.append(ssa_paths["pdk_root"])
-        if os.environ.get("PDK_ROOT"):
-            pdk_roots.append(os.environ["PDK_ROOT"])
-        pdk_roots.append(os.path.join(SILIS_ROOT, "third-party", "pdks"))
-        pdk_roots.append(os.path.join(os.path.dirname(SILIS_ROOT), "silis", "third-party", "pdks"))
-        pdk_roots.append(os.path.join(os.path.dirname(SILIS_ROOT), "third-party", "pdks"))
+        else:
+            if os.environ.get("PDK_ROOT"):
+                pdk_roots.append(os.environ["PDK_ROOT"])
+            pdk_roots.append(os.path.join(SILIS_ROOT, "third-party", "pdks"))
+            pdk_roots.append(os.path.join(os.path.dirname(SILIS_ROOT), "silis", "third-party", "pdks"))
+            pdk_roots.append(os.path.join(os.path.dirname(SILIS_ROOT), "third-party", "pdks"))
 
         paths = {
             "verilog_models": list(ssa_paths.get("verilog_models", [])),
@@ -91,25 +92,48 @@ class GLSEngine:
         }
 
         if not paths["verilog_models"]:
-            found_prim = None
-            found_hd = None
+            lef_low = str(paths.get("lef") or "").lower()
+            track_hint = "9t" if "9t" in lef_low else ("7t" if "7t" in lef_low else "")
             for root in pdk_roots:
                 if not os.path.isdir(root):
                     continue
-                if not found_prim:
+                v_dirs = sorted(glob.glob(os.path.join(root, "libs.ref", "*", "verilog")))
+                sc_v_dirs = [
+                    vd for vd in v_dirs
+                    if "_sc_" in vd.replace("\\", "/").lower() and "hvl" not in vd.replace("\\", "/").lower()
+                ]
+                if track_hint:
+                    t_v = [vd for vd in sc_v_dirs if track_hint in vd.lower()]
+                    if t_v:
+                        sc_v_dirs = t_v
+                target_vd = sc_v_dirs[0] if sc_v_dirs else ""
+                if target_vd and os.path.isdir(target_vd):
+                    prim_v = os.path.join(target_vd, "primitives.v")
+                    if os.path.isfile(prim_v):
+                        paths["verilog_models"].append(prim_v)
+                    lib_name = os.path.basename(os.path.dirname(target_vd))
+                    lib_v = os.path.join(target_vd, f"{lib_name}.v")
+                    if os.path.isfile(lib_v) and lib_v not in paths["verilog_models"]:
+                        paths["verilog_models"].append(lib_v)
+                    if paths["verilog_models"]:
+                        break
+                if "sky130" in str(self.pdk or "").lower():
+                    found_prim = None
+                    found_hd = None
                     for match in glob.glob(os.path.join(root, "**", "primitives.v"), recursive=True):
                         if os.path.isfile(match):
                             found_prim = match
                             break
-                if not found_hd:
                     for match in glob.glob(os.path.join(root, "**", "sky130_fd_sc_hd.v"), recursive=True):
                         if os.path.isfile(match):
                             found_hd = match
                             break
-            if found_prim:
-                paths["verilog_models"].append(found_prim)
-            if found_hd and found_hd not in paths["verilog_models"]:
-                paths["verilog_models"].append(found_hd)
+                    if found_prim:
+                        paths["verilog_models"].append(found_prim)
+                    if found_hd and found_hd not in paths["verilog_models"]:
+                        paths["verilog_models"].append(found_hd)
+                    if paths["verilog_models"]:
+                        break
 
         for root in pdk_roots:
             if not os.path.isdir(root):
@@ -208,7 +232,7 @@ class GLSEngine:
         if os.path.isfile(v_net):
             with open(v_net, "r") as f:
                 for line in f:
-                    m = re.match(r'^\s*(sky130_fd_sc_[a-z0-9_]+)\s+(\S+)', line)
+                    m = re.match(r'^\s*((?:sky130_fd_sc|gf180mcu_fd_sc|asap7sc)[a-zA-Z0-9_]*)\s+(\S+)', line)
                     if m:
                         cells.add(m.group(2))
 

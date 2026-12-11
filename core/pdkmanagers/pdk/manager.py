@@ -578,6 +578,32 @@ class SSAForge:
             "isolation_cells": dict(cells.get("isolation_cells") or {}),
         }
 
+    @staticmethod
+    def _pick_variant_file(files: List[str], variant_tags: List[str], exclude_suffix: str = "") -> str:
+        """Pick exact case-sensitive, then case-insensitive variant match from candidate files."""
+        if not files:
+            return ""
+        for tag in variant_tags:
+            if not tag:
+                continue
+            for p in files:
+                stem = os.path.splitext(os.path.basename(p))[0]
+                if stem == tag:
+                    return p
+        for tag in variant_tags:
+            if not tag:
+                continue
+            tl = tag.lower()
+            for p in files:
+                stem = os.path.splitext(os.path.basename(p))[0].lower()
+                if stem == tl:
+                    return p
+        if exclude_suffix:
+            non_excl = [p for p in files if not os.path.basename(p).endswith(exclude_suffix)]
+            if non_excl:
+                return non_excl[0]
+        return files[0]
+
     @classmethod
     def resolve_magic_tech_file(
         cls,
@@ -592,7 +618,14 @@ class SSAForge:
         if cand and os.path.isfile(cand):
             return cand
 
-        pdk_tag = str(pdk_name or "").strip()
+        variant_tags: List[str] = []
+        if pdk_root:
+            bn = os.path.basename(os.path.expanduser(str(pdk_root).strip()).rstrip("/\\"))
+            if bn:
+                variant_tags.append(bn)
+        if pdk_name and str(pdk_name).strip() not in variant_tags:
+            variant_tags.append(str(pdk_name).strip())
+
         search_dirs: List[str] = []
         if cand and os.path.isdir(cand):
             search_dirs.append(cand)
@@ -605,26 +638,21 @@ class SSAForge:
         for base_dir in search_dirs:
             magic_sub = base_dir if os.path.basename(base_dir.rstrip("/\\")) == "magic" else os.path.join(base_dir, "magic")
             if os.path.isdir(magic_sub):
-                if pdk_tag:
-                    exact = os.path.join(magic_sub, f"{pdk_tag}.tech")
-                    if os.path.isfile(exact):
-                        return exact
                 direct_techs = sorted(
                     p for p in glob.glob(os.path.join(magic_sub, "*.tech")) if os.path.isfile(p)
                 )
                 if direct_techs:
-                    non_gds = [p for p in direct_techs if not os.path.basename(p).endswith("-GDS.tech")]
-                    return non_gds[0] if non_gds else direct_techs[0]
-            if pdk_tag:
-                exact_here = os.path.join(base_dir, f"{pdk_tag}.tech")
-                if os.path.isfile(exact_here):
-                    return exact_here
+                    return cls._pick_variant_file(direct_techs, variant_tags, exclude_suffix="-GDS.tech")
+            direct_here = sorted(
+                p for p in glob.glob(os.path.join(base_dir, "*.tech")) if os.path.isfile(p)
+            )
+            if direct_here:
+                return cls._pick_variant_file(direct_here, variant_tags, exclude_suffix="-GDS.tech")
             rec_techs = sorted(
                 p for p in glob.glob(os.path.join(base_dir, "**", "*.tech"), recursive=True) if os.path.isfile(p)
             )
             if rec_techs:
-                non_gds = [p for p in rec_techs if not os.path.basename(p).endswith("-GDS.tech")]
-                return non_gds[0] if non_gds else rec_techs[0]
+                return cls._pick_variant_file(rec_techs, variant_tags, exclude_suffix="-GDS.tech")
 
         if allow_pdk_lookup and pdk_name:
             try:
@@ -647,7 +675,14 @@ class SSAForge:
         cand = os.path.expanduser(str(tech_or_rc or "").strip())
         if cand and os.path.isfile(cand) and cand.endswith(".magicrc"):
             return cand
-        pdk_tag = str(pdk_name or "").strip()
+        variant_tags: List[str] = []
+        if pdk_root:
+            bn = os.path.basename(os.path.expanduser(str(pdk_root).strip()).rstrip("/\\"))
+            if bn:
+                variant_tags.append(bn)
+        if pdk_name and str(pdk_name).strip() not in variant_tags:
+            variant_tags.append(str(pdk_name).strip())
+
         search_dirs: List[str] = []
         if cand and os.path.isfile(cand):
             search_dirs.append(os.path.dirname(cand))
@@ -662,13 +697,9 @@ class SSAForge:
         for d in search_dirs:
             if not os.path.isdir(d):
                 continue
-            if pdk_tag:
-                exact = os.path.join(d, f"{pdk_tag}.magicrc")
-                if os.path.isfile(exact):
-                    return exact
             rcs = sorted(p for p in glob.glob(os.path.join(d, "*.magicrc")) if os.path.isfile(p))
             if rcs:
-                return rcs[0]
+                return cls._pick_variant_file(rcs, variant_tags)
         return ""
 
     @classmethod
@@ -793,16 +824,74 @@ class SSAForge:
             if rp and os.path.isdir(rp) and rp not in gds_dirs:
                 gds_dirs.append(rp)
         gds_files = _expand_patterns(paths_cfg.get("gds_dirs", []), ext_filter=".gds")
+        if not gds_files and cfg_root and os.path.isdir(os.path.join(cfg_root, "libs.ref")):
+            for gf in sorted(glob.glob(os.path.join(cfg_root, "libs.ref", "*", "gds", "*.gds"))):
+                if os.path.isfile(gf) and gf not in gds_files:
+                    gds_files.append(gf)
+            for gd_cand in sorted(glob.glob(os.path.join(cfg_root, "libs.ref", "*", "gds"))):
+                if os.path.isdir(gd_cand) and gd_cand not in gds_dirs:
+                    gds_dirs.append(gd_cand)
+
         std_cell_gds = ""
         std_cell_stem = os.path.splitext(os.path.basename(std_cell_lef))[0] if std_cell_lef else ""
+        # Derive library name from libs.ref/<lib>/lef/... or track hint (e.g. 9t -> mcu9t5v0)
+        std_lib_hint = ""
+        if std_cell_lef:
+            parts = std_cell_lef.replace("\\", "/").split("/")
+            if "libs.ref" in parts:
+                li = parts.index("libs.ref")
+                if li + 1 < len(parts):
+                    std_lib_hint = parts[li + 1]
+        track_hint = "9t" if "9t" in std_cell_stem.lower() else ("7t" if "7t" in std_cell_stem.lower() else "")
+
+        def _is_non_stdcell_gds(p: str) -> bool:
+            pl = p.replace("\\", "/").lower()
+            return any(tok in pl for tok in ("_ip_sram", "sram_macros", "_sram", "_fd_io", "_ef_io", "_fd_pr"))
+
         for gf in gds_files:
-            if std_cell_stem and os.path.splitext(os.path.basename(gf))[0] == std_cell_stem:
+            stem = os.path.splitext(os.path.basename(gf))[0]
+            if std_cell_stem and stem == std_cell_stem:
                 std_cell_gds = gf
                 break
+            if std_lib_hint and stem == std_lib_hint:
+                std_cell_gds = gf
+                break
+        if not std_cell_gds:
+            sc_cands = [gf for gf in gds_files if not _is_non_stdcell_gds(gf)]
+            if track_hint:
+                t_cands = [gf for gf in sc_cands if track_hint in os.path.basename(gf).lower()]
+                if t_cands:
+                    std_cell_gds = t_cands[0]
+            if not std_cell_gds and sc_cands:
+                hd_cands = [gf for gf in sc_cands if "_sc_" in os.path.basename(gf).lower() and "hvl" not in os.path.basename(gf).lower()]
+                std_cell_gds = hd_cands[0] if hd_cands else sc_cands[0]
         if not std_cell_gds and gds_files:
             std_cell_gds = gds_files[0]
 
         verilog_models = _expand_patterns(paths_cfg.get("verilog_models", []))
+        if not verilog_models and cfg_root and os.path.isdir(os.path.join(cfg_root, "libs.ref")):
+            v_dirs = sorted(glob.glob(os.path.join(cfg_root, "libs.ref", "*", "verilog")))
+            sc_v_dirs = [
+                vd for vd in v_dirs
+                if "_sc_" in vd.replace("\\", "/").lower() and "hvl" not in vd.replace("\\", "/").lower()
+            ]
+            if track_hint:
+                t_v = [vd for vd in sc_v_dirs if track_hint in vd.lower()]
+                if t_v:
+                    sc_v_dirs = t_v
+            target_v_dir = sc_v_dirs[0] if sc_v_dirs else (v_dirs[0] if v_dirs else "")
+            if target_v_dir and os.path.isdir(target_v_dir):
+                prim_v = os.path.join(target_v_dir, "primitives.v")
+                if os.path.isfile(prim_v):
+                    verilog_models.append(prim_v)
+                lib_name = os.path.basename(os.path.dirname(target_v_dir))
+                lib_v = os.path.join(target_v_dir, f"{lib_name}.v")
+                if os.path.isfile(lib_v) and lib_v not in verilog_models:
+                    verilog_models.append(lib_v)
+                if not verilog_models:
+                    for vf in sorted(glob.glob(os.path.join(target_v_dir, "*.v"))):
+                        if os.path.isfile(vf) and vf not in verilog_models:
+                            verilog_models.append(vf)
 
         corners = {}
         for c_key, c_rel in (paths_cfg.get("corners", {}) or {}).items():

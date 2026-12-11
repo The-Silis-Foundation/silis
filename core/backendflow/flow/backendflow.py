@@ -2306,15 +2306,26 @@ foreach net [$blk getNets] {
             return
         pdk_name, ssa_paths = self._get_active_pdk_ssa_paths()
         pdk_root_gds = (self.active_pdk.get('root', '') if self.active_pdk else '') or ssa_paths.get('pdk_root', '')
-        pdk_gds = (self.active_pdk.get('gds', '') if self.active_pdk else '') or ssa_paths.get('std_cell_gds', '')
+        raw_pdk_gds = (self.active_pdk.get('gds', '') if self.active_pdk else '') or ''
+        ssa_sc_gds = ssa_paths.get('std_cell_gds', '')
+        if ssa_sc_gds and os.path.isfile(ssa_sc_gds) and (
+            not raw_pdk_gds or not os.path.isfile(raw_pdk_gds) or "_ip_sram" in raw_pdk_gds.lower()
+        ):
+            pdk_gds = ssa_sc_gds
+        else:
+            pdk_gds = raw_pdk_gds or ssa_sc_gds
         pdk_tech_raw = (self.active_pdk.get('tech', '') if self.active_pdk else '') or ssa_paths.get('magic_tech', '')
         pdk_tech = SSAForge.resolve_magic_tech_file(
             pdk_tech_raw,
             pdk_name=pdk_name,
             pdk_root=pdk_root_gds,
         )
-        pdk_tlef = (self.active_pdk.get('tlef', '') if self.active_pdk else '') or ssa_paths.get('tech_lef', '')
-        pdk_lef = (self.active_pdk.get('lef', '') if self.active_pdk else '') or ssa_paths.get('std_cell_lef', '')
+        pdk_tlef = (self.active_pdk.get('tlef', '') if self.active_pdk else '') or ''
+        if not pdk_tlef or not os.path.isfile(pdk_tlef):
+            pdk_tlef = ssa_paths.get('tech_lef', '')
+        pdk_lef = (self.active_pdk.get('lef', '') if self.active_pdk else '') or ''
+        if not pdk_lef or not os.path.isfile(pdk_lef):
+            pdk_lef = ssa_paths.get('std_cell_lef', '')
         output_gds = os.path.join(root, "results", "design.gds").replace("\\", "/")
         if not all(p and os.path.isfile(p) for p in [pdk_gds, pdk_tech, pdk_tlef, pdk_lef]):
             err_msg = f"[ERR] Missing PDK files (gds={pdk_gds}, tech={pdk_tech}, tlef={pdk_tlef}, lef={pdk_lef})."
