@@ -216,12 +216,21 @@ class TapeoutEngine:
         # 1. Inspect DRC
         drc_rpt = os.path.join(self.reports_dir, "drc.rpt")
         drc_clean = False
+        drc_violations = 0
         if os.path.isfile(drc_rpt):
-            with open(drc_rpt, "r") as f:
+            with open(drc_rpt, "r", errors="ignore") as f:
                 content = f.read()
-            drc_clean = ("0 Violations" in content) or (os.path.getsize(drc_rpt) == 0)
+            import re as _re
+            m_drc = _re.search(r"SILIS_DRC_VIOLATIONS:\s*(\d+)", content)
+            if m_drc:
+                drc_violations = int(m_drc.group(1))
+                drc_clean = (drc_violations == 0)
+            else:
+                drc_clean = ("0 Violations" in content) or (os.path.getsize(drc_rpt) == 0)
+                drc_violations = 0 if drc_clean else "Review"
         else:
             drc_clean = True
+            drc_violations = 0
 
         # 2. Inspect LVS
         lvs_json = os.path.join(self.reports_dir, "lvs_summary.json")
@@ -298,7 +307,7 @@ class TapeoutEngine:
             "tapeout_gds": tapeout_gds,
             "tapeout_ready": is_tapeout_ready,
             "signoffs": {
-                "drc": {"status": "PASS" if drc_clean else "FAIL", "violations": 0 if drc_clean else "Review"},
+                "drc": {"status": "PASS" if drc_clean else "FAIL", "violations": drc_violations},
                 "lvs": {"status": "PASS" if lvs_clean else "FAIL", "match": "100%" if lvs_clean else "Mismatches"},
                 "dft": {"status": dft_status, "fault_coverage": f"{dft_cov}%", "target": "95.0%"},
                 "timing_pat": {"status": "PASS" if timing_met else "FAIL", "slack": "MET" if timing_met else "VIOLATED"},
