@@ -4754,6 +4754,12 @@ puts "SILIS_FILL_DONE"
             self.process_events()
             rep = self.project.get_antenna_report()
             if not getattr(rep, "file_path", None) or not os.path.isfile(str(rep.file_path)):
+                for _ in range(10):
+                    time.sleep(0.05)
+                    rep = self.project.get_antenna_report()
+                    if getattr(rep, "file_path", None) and os.path.isfile(str(rep.file_path)):
+                        break
+            if not getattr(rep, "file_path", None) or not os.path.isfile(str(rep.file_path)):
                 raise PipelineExecutionError(
                     "antenna",
                     exit_code=1,

@@ -1138,8 +1138,8 @@ close $fp
         gui_step = gui_step_map.get(step_name.lower(), step_name.capitalize())
 
         if step_name.lower() in ["dft", "run_dft"]:
-            self.backend.run_flow_step("DFT", bypass_prompt=True)
-            self.app.processEvents()
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("DFT", bypass_prompt=True))
+            HeadlessASICRunner._safe_process_events(self)
             dft_summary_file = os.path.join(reports_dir, "dft_summary.json")
             if os.path.isfile(dft_summary_file):
                 try:
@@ -1160,15 +1160,15 @@ close $fp
 
         if step_name.lower() in ["fill", "run_fill"]:
             print(f"[SILIS] Running Decap Insertion & Metal Fill...")
-            self.backend.run_flow_step("Fill", bypass_prompt=True)
-            self.app.processEvents()
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("Fill", bypass_prompt=True))
+            HeadlessASICRunner._safe_process_events(self)
             print(f"[SUCCESS] Step {step_name} completed.")
             return True
 
         if step_name.lower() in ["lvs", "run_lvs"]:
             print(f"[SILIS] Running Layout Versus Schematic (LVS)...")
-            self.backend.run_flow_step("LVS", bypass_prompt=True)
-            self.app.processEvents()
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("LVS", bypass_prompt=True))
+            HeadlessASICRunner._safe_process_events(self)
             lvs_summary_file = os.path.join(reports_dir, "lvs_summary.json")
             if os.path.isfile(lvs_summary_file):
                 try:
@@ -1188,8 +1188,8 @@ close $fp
 
         if step_name.lower() in ["gls", "run_gls"]:
             print(f"[SILIS] Running Gate-Level Simulation (GLS)...")
-            self.backend.run_flow_step("GLS", bypass_prompt=True)
-            self.app.processEvents()
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("GLS", bypass_prompt=True))
+            HeadlessASICRunner._safe_process_events(self)
             gls_summary_file = os.path.join(reports_dir, "gls_summary.json")
             if os.path.isfile(gls_summary_file):
                 try:
@@ -1209,32 +1209,31 @@ close $fp
 
         if step_name.lower() in ["sdf", "export_sdf"]:
             print(f"[SILIS] Exporting Standard Delay Format (SDF)...")
-            self.backend.run_flow_step("SDF", bypass_prompt=True)
-            self.app.processEvents()
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("SDF", bypass_prompt=True))
+            HeadlessASICRunner._safe_process_events(self)
             print(f"[SUCCESS] Step {step_name} completed.")
             return True
 
         if step_name.lower() in ["tapeout", "run_tapeout"]:
             print(f"[SILIS] Generating Final Tapeout Packaging & Manifest...")
-            self.backend.run_flow_step("Tapeout", bypass_prompt=True)
-            self.app.processEvents()
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("Tapeout", bypass_prompt=True))
+            HeadlessASICRunner._safe_process_events(self)
             print(f"[SUCCESS] Step {step_name} completed.")
             return True
 
         if step_name == "drc":
             gds_file = os.path.join(results_dir, "design.gds")
-            self.backend.trigger_magic_drc(root, gds_file)
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.trigger_magic_drc(root, gds_file))
             drc_failed = False
-            if hasattr(self.backend, 'drc_worker') and self.backend.drc_worker:
-                while self.backend.drc_worker.isRunning():
-                    self.app.processEvents()
+            if HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "drc_worker", None))):
+                while HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "drc_worker", None) and self.backend.drc_worker.isRunning())):
+                    HeadlessASICRunner._safe_process_events(self)
                     while not self.ide.queue.empty():
                         src, msg = self.ide.queue.get()
                         print(f"{src} {msg}")
                         if "[DRC ERR]" in str(msg) or "[ERR]" in str(msg):
                             drc_failed = True
                     time.sleep(0.05)
-                self.backend.drc_worker.wait()
                 while not self.ide.queue.empty():
                     src, msg = self.ide.queue.get()
                     print(f"{src} {msg}")
@@ -1250,18 +1249,17 @@ close $fp
 
         if step_name in ["gds", "run_gds"]:
             print(f"[SILIS] Dispatched step 'GDS' via BackendWidget...")
-            self.backend.run_flow_step("GDS", bypass_prompt=True)
+            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("GDS", bypass_prompt=True))
             gds_failed = False
-            if hasattr(self.backend, 'magic_worker') and self.backend.magic_worker:
-                while self.backend.magic_worker.isRunning():
-                    self.app.processEvents()
+            if HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "magic_worker", None))):
+                while HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "magic_worker", None) and self.backend.magic_worker.isRunning())):
+                    HeadlessASICRunner._safe_process_events(self)
                     while not self.ide.queue.empty():
                         src, msg = self.ide.queue.get()
                         print(f"{src} {msg}")
                         if "[ERR]" in str(msg):
                             gds_failed = True
                     time.sleep(0.05)
-                self.backend.magic_worker.wait()
             while not self.ide.queue.empty():
                 src, msg = self.ide.queue.get()
                 print(f"{src} {msg}")
@@ -1289,9 +1287,9 @@ close $fp
             self.backend.cmd_active = True
             self.backend.run_flow_step(gui_step, bypass_prompt=True)
         self._call_on_qt(_start_gui_step)
-        if hasattr(self.backend, 'pat_worker') and self.backend.pat_worker:
-            while self.backend.pat_worker.isRunning():
-                self.app.processEvents()
+        if HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "pat_worker", None))):
+            while HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "pat_worker", None) and self.backend.pat_worker.isRunning())):
+                HeadlessASICRunner._safe_process_events(self)
                 time.sleep(0.05)
             while not self.ide.queue.empty():
                 src, msg = self.ide.queue.get()
@@ -1304,9 +1302,9 @@ close $fp
             else:
                 print(f"[ERR] Step {step_name} failed: report {rpt_file} not generated.")
                 return False
-        elif hasattr(self.backend, 'magic_worker') and self.backend.magic_worker:
-            while self.backend.magic_worker.isRunning():
-                self.app.processEvents()
+        elif HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "magic_worker", None))):
+            while HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "magic_worker", None) and self.backend.magic_worker.isRunning())):
+                HeadlessASICRunner._safe_process_events(self)
                 time.sleep(0.05)
         else:
             self._wait_for_backend()

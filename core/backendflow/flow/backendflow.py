@@ -1146,7 +1146,9 @@ class BackendWidget(QWidget):
 
         if step_name == "Antenna":
             self.term_log.append("\n[SIGNOFF] Running Antenna Check...")
-            self.send_command_internal("check_antennas -report_file reports/antenna.rpt; puts \"Antenna Violations: [check_antennas]\"; puts \"SILIS_ANTENNA_DONE\"")
+            os.makedirs(reports_dir, exist_ok=True)
+            ant_rpt_abs = os.path.join(reports_dir, "antenna.rpt").replace("\\", "/")
+            self.send_command_internal(f'check_antennas -report_file "{ant_rpt_abs}"; puts "Antenna Violations: [check_antennas]"; puts "SILIS_ANTENNA_DONE"')
             return
 
 
@@ -2226,6 +2228,21 @@ foreach net [$blk getNets] {
         self.drc_worker.finished_signal.connect(self.stop_spinner)
         self.drc_worker.start()
 
+    @staticmethod
+    def _has_upf_power_switches(root: str) -> bool:
+        import glob as _glob
+        pdir = os.path.join(root, "power")
+        if not os.path.isdir(pdir):
+            return False
+        for upf_p in _glob.glob(os.path.join(pdir, "*.upf")):
+            try:
+                with open(upf_p, "r", encoding="utf-8", errors="ignore") as f:
+                    if "create_power_switch" in f.read():
+                        return True
+            except Exception:
+                pass
+        return False
+
     def trigger_magic_merge(self, root, def_path):
         magic_bin, magic_env = self._resolve_magic_bin()
         if not magic_bin:
@@ -2237,25 +2254,34 @@ foreach net [$blk getNets] {
         pdk_tlef = (self.active_pdk.get('tlef', '') if self.active_pdk else '') or ssa_paths.get('tech_lef', '')
         pdk_lef = (self.active_pdk.get('lef', '') if self.active_pdk else '') or ssa_paths.get('std_cell_lef', '')
         output_gds = os.path.join(root, "results", "design.gds").replace("\\", "/")
-        if not all(p and os.path.exists(p) for p in [pdk_gds, pdk_tech, pdk_tlef, pdk_lef]):
+        if not all(p and os.path.isfile(p) for p in [pdk_gds, pdk_tech, pdk_tlef, pdk_lef]):
             self.ide.queue.put(("[BACKEND]", f"[ERR] Missing PDK files (gds={pdk_gds}, tech={pdk_tech}, tlef={pdk_tlef}, lef={pdk_lef})."))
             return
 
         script_content = f"drc off\ncatch {{ locking off }}\ngds readonly true\ngds rescale false\nlef read {pdk_tlef}\nlef read {pdk_lef}\n"
         seen_lefs = {os.path.abspath(pdk_tlef), os.path.abspath(pdk_lef)}
+        has_psw = self._has_upf_power_switches(root)
 
-        # Load IO, macro, and power switch LEFs via SSAForge
-        for extra_lef in self._get_io_lefs() + self._get_macro_files("lef") + ssa_paths.get("extra_lefs", []):
-            if extra_lef and os.path.isfile(extra_lef) and os.path.abspath(extra_lef) not in seen_lefs:
-                seen_lefs.add(os.path.abspath(extra_lef))
+        # Load IO, macro, and (only when UPF uses power switches) power switch LEFs via SSAForge
+        for extra_lef in self._get_io_lefs() + self._get_macro_files("lef") + list(ssa_paths.get("extra_lefs", []) or []):
+            if not extra_lef or not os.path.isfile(extra_lef):
+                continue
+            if (not has_psw) and ("power_switch" in os.path.basename(extra_lef).lower() or "sky130_power_switch" in extra_lef.replace("\\", "/").lower()):
+                continue
+            abs_lef = os.path.abspath(extra_lef)
+            if abs_lef not in seen_lefs:
+                seen_lefs.add(abs_lef)
                 script_content += f"lef read {extra_lef}\n"
         macro_gds_paths = self._get_macro_files("gds")
 
         seen_gds = set()
-        for gds_p in [pdk_gds] + self._get_io_gds() + macro_gds_paths:
-            if gds_p and os.path.isfile(gds_p) and os.path.abspath(gds_p) not in seen_gds:
-                seen_gds.add(os.path.abspath(gds_p))
-                script_content += f"gds read {gds_p}\n"
+        all_gds_cands = [pdk_gds] + self._get_io_gds() + macro_gds_paths + list(ssa_paths.get("gds_files", []) or [])
+        for gds_p in all_gds_cands:
+            if gds_p and os.path.isfile(gds_p):
+                abs_gds = os.path.abspath(gds_p)
+                if abs_gds not in seen_gds:
+                    seen_gds.add(abs_gds)
+                    script_content += f"gds read {gds_p}\n"
 
         # Realize LEF-only abstract cells lacking foundry GDS (e.g. POWER_SWITCH) so gds write succeeds cleanly
         _sc_m = SSAForge.get_site_config(self._get_active_pdk_ssa_paths()[0])
@@ -2308,6 +2334,14 @@ foreach net [$blk getNets] {
                 cmd = [magic_bin, "-noconsole", "-dnull", "-T", pdk_tech, script_path]
                 proc = subprocess.run(cmd, capture_output=True, text=True, env=magic_env)
                 combined_magic = (proc.stderr or "") + "\n" + (proc.stdout or "")
+                try:
+                    reports_dir = os.path.join(root, "reports")
+                    os.makedirs(reports_dir, exist_ok=True)
+                    gds_log_path = os.path.join(reports_dir, "gds.log")
+                    with open(gds_log_path, "w", encoding="utf-8", errors="ignore") as gf:
+                        gf.write(f"CMD: {' '.join(cmd)}\nEXIT_CODE: {proc.returncode}\n\n{combined_magic}\n")
+                except Exception:
+                    pass
                 gds_valid = (
                     proc.returncode == 0
                     and os.path.exists(output_gds)
