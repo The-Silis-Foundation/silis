@@ -219,13 +219,8 @@ class SDCBuilder:
         """Format a port or Tcl collection target cleanly for OpenSTA."""
         ps = str(p or "").strip()
         if ps in ("[all_inputs]", "all_inputs"):
-            clk_pins = []
-            for cdata in self.clocks.values():
-                cp = str(cdata.get("pin") or "").strip()
-                if cp and cp not in clk_pins:
-                    clk_pins.append(cp)
-            if clk_pins:
-                return f"[remove_from_collection [all_inputs] [get_ports {{{' '.join(clk_pins)}}}]]"
+            if self.clocks:
+                return "[all_inputs -no_clocks]"
             return "[all_inputs]"
         if ps in ("[all_outputs]", "all_outputs"):
             return "[all_outputs]"

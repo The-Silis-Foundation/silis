@@ -2671,13 +2671,8 @@ class SilisIDE(QMainWindow):
                     if not sta_bin:
                         sta_bin = shutil.which("sta") or "sta"
 
-                    p2 = subprocess.Popen(f'"{sta_bin}" sta.tcl', shell=True, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-                    for line in iter(p2.stdout.readline, ''):
-                        line = line.strip()
-                        if line:
-                            self.queue.put(("[STA]", line)) 
-                    p2.wait()
-                    if p2.returncode != 0: raise Exception("OpenSTA Failed")
+                    from synthesisscripts.ssa_synth import run_sta_subprocess as _run_sta_subprocess
+                    _run_sta_subprocess(sta_bin, root, "sta.tcl", queue_obj=self.queue, timeout_s=120.0)
                 except Exception as e:
                     self.synth_error = f"STA Crash: {e}"
                     self.queue.put(("[SYS]", f"[ERR] STA Crash: {e}")); return

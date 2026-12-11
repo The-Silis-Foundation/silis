@@ -272,3 +272,57 @@ read_sdc "{abs_sdc}"
 exit
 """
     return ys, sta_tcl, abs_sdc
+
+
+def build_sta_cmd(sta_bin: str, tcl_file: str = "sta.tcl") -> list:
+    """Build non-interactive OpenSTA command flags so errors exit immediately instead of dropping to '%'."""
+    return [sta_bin, "-no_init", "-exit", tcl_file]
+
+
+def run_sta_subprocess(sta_bin: str, root: str, tcl_file: str = "sta.tcl", queue_obj=None, timeout_s: float = 120.0) -> None:
+    """Run standalone OpenSTA non-interactively with -no_init -exit, stdin=DEVNULL, and bounded timeout."""
+    import subprocess as _sp
+    import threading as _th
+
+    cmd = build_sta_cmd(sta_bin, tcl_file)
+    p2 = _sp.Popen(
+        cmd,
+        cwd=root,
+        stdin=_sp.DEVNULL,
+        stdout=_sp.PIPE,
+        stderr=_sp.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    timed_out = [False]
+
+    def _on_timeout():
+        timed_out[0] = True
+        try:
+            p2.kill()
+        except Exception:
+            pass
+
+    timer = _th.Timer(float(timeout_s), _on_timeout)
+    timer.daemon = True
+    timer.start()
+    err_lines = []
+    try:
+        if p2.stdout is not None:
+            for line in iter(p2.stdout.readline, ""):
+                s = line.strip()
+                if s:
+                    if queue_obj is not None:
+                        queue_obj.put(("[STA]", s))
+                    if s.startswith("Error:") or "Error:" in s or "[ERROR" in s:
+                        err_lines.append(s)
+        p2.wait()
+    finally:
+        timer.cancel()
+
+    if timed_out[0]:
+        detail = f": {err_lines[-1]}" if err_lines else ""
+        raise TimeoutError(f"OpenSTA timed out after {timeout_s:.0f}s{detail}")
+    if p2.returncode != 0 or err_lines:
+        detail = "; ".join(err_lines[-3:]) if err_lines else f"exit code {p2.returncode}"
+        raise RuntimeError(f"OpenSTA Failed ({detail})")

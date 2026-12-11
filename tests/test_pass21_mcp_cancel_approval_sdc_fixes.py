@@ -104,7 +104,8 @@ class TestPass21McpCancelApprovalSdcFixes(unittest.TestCase):
 
         self.assertNotIn("[get_ports {[all_inputs]}]", text)
         self.assertNotIn("[get_ports {[all_outputs]}]", text)
-        self.assertIn("set_input_delay -max 2.000 -clock [get_clocks clk] [remove_from_collection [all_inputs] [get_ports {clk}]]", text)
+        self.assertNotIn("remove_from_collection", text)
+        self.assertIn("set_input_delay -max 2.000 -clock [get_clocks clk] [all_inputs -no_clocks]", text)
         self.assertIn("set_output_delay -max 2.000 -clock [get_clocks clk] [all_outputs]", text)
         self.assertIn("set_input_delay -max 1.500 -clock [get_clocks clk] [get_ports {data_in[*]}]", text)
 
