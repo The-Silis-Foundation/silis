@@ -579,6 +579,63 @@ class SSAForge:
         }
 
     @classmethod
+    def resolve_magic_tech_file(
+        cls,
+        tech_cand: Optional[str],
+        pdk_name: Optional[str] = None,
+        pdk_root: Optional[str] = None,
+        allow_pdk_lookup: bool = True,
+    ) -> str:
+        """Resolve a Magic .tech file path even when given a libs.tech or magic directory."""
+        import glob
+        cand = os.path.expanduser(str(tech_cand or "").strip())
+        if cand and os.path.isfile(cand):
+            return cand
+
+        pdk_tag = str(pdk_name or "").strip()
+        search_dirs: List[str] = []
+        if cand and os.path.isdir(cand):
+            search_dirs.append(cand)
+        if pdk_root:
+            pr = os.path.expanduser(str(pdk_root).strip())
+            if os.path.isdir(pr):
+                search_dirs.append(os.path.join(pr, "libs.tech"))
+                search_dirs.append(pr)
+
+        for base_dir in search_dirs:
+            magic_sub = base_dir if os.path.basename(base_dir.rstrip("/\\")) == "magic" else os.path.join(base_dir, "magic")
+            if os.path.isdir(magic_sub):
+                if pdk_tag:
+                    exact = os.path.join(magic_sub, f"{pdk_tag}.tech")
+                    if os.path.isfile(exact):
+                        return exact
+                direct_techs = sorted(
+                    p for p in glob.glob(os.path.join(magic_sub, "*.tech")) if os.path.isfile(p)
+                )
+                if direct_techs:
+                    non_gds = [p for p in direct_techs if not os.path.basename(p).endswith("-GDS.tech")]
+                    return non_gds[0] if non_gds else direct_techs[0]
+            if pdk_tag:
+                exact_here = os.path.join(base_dir, f"{pdk_tag}.tech")
+                if os.path.isfile(exact_here):
+                    return exact_here
+            rec_techs = sorted(
+                p for p in glob.glob(os.path.join(base_dir, "**", "*.tech"), recursive=True) if os.path.isfile(p)
+            )
+            if rec_techs:
+                non_gds = [p for p in rec_techs if not os.path.basename(p).endswith("-GDS.tech")]
+                return non_gds[0] if non_gds else rec_techs[0]
+
+        if allow_pdk_lookup and pdk_name:
+            try:
+                resolved = cls.get_pdk_paths(pdk_name).get("magic_tech", "")
+                if resolved and os.path.isfile(resolved):
+                    return resolved
+            except Exception:
+                pass
+        return cand if (cand and os.path.isfile(cand)) else ""
+
+    @classmethod
     def get_pdk_lef_paths(cls, pdk_name: Optional[str] = None, pdk_root: Optional[str] = None) -> dict:
         """Returns resolved tech/stdcell/io/power_switch LEF paths for the PDK."""
         paths = cls.get_pdk_paths(pdk_name, pdk_base=pdk_root)
@@ -686,6 +743,8 @@ class SSAForge:
             alt_mt = _resolve_path("libs.tech/magic/sky130B.tech")
             if os.path.isfile(alt_mt):
                 magic_tech = alt_mt
+        if not magic_tech or os.path.isdir(magic_tech) or not os.path.isfile(magic_tech):
+            magic_tech = cls.resolve_magic_tech_file(magic_tech, pdk_name=variant_dir, pdk_root=cfg_root, allow_pdk_lookup=False)
         if "sky130b" in req_lower and netgen_setup and not os.path.isfile(netgen_setup):
             alt_ng = _resolve_path("libs.tech/netgen/sky130B_setup.tcl")
             if os.path.isfile(alt_ng):

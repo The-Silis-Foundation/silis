@@ -2154,8 +2154,13 @@ foreach net [$blk getNets] {
         if not magic_bin:
             self.ide.queue.put(("[BACKEND]", "[ERR] 'magic' not found."))
             return
-        _, ssa_paths = self._get_active_pdk_ssa_paths()
-        pdk_tech = (self.active_pdk.get('tech', '') if self.active_pdk else '') or ssa_paths.get('magic_tech', '')
+        pdk_name_drc, ssa_paths = self._get_active_pdk_ssa_paths()
+        pdk_tech_raw = (self.active_pdk.get('tech', '') if self.active_pdk else '') or ssa_paths.get('magic_tech', '')
+        pdk_tech = SSAForge.resolve_magic_tech_file(
+            pdk_tech_raw,
+            pdk_name=pdk_name_drc,
+            pdk_root=(self.active_pdk.get('root', '') if self.active_pdk else '') or ssa_paths.get('pdk_root', ''),
+        )
         if not pdk_tech or not os.path.exists(pdk_tech):
             self.ide.queue.put(("[BACKEND]", f"[ERR] Missing Magic tech file ({pdk_tech})."))
             return
@@ -2243,6 +2248,16 @@ foreach net [$blk getNets] {
                 pass
         return False
 
+    @staticmethod
+    def _write_gds_log(root: str, content: str) -> None:
+        try:
+            reports_dir = os.path.join(root, "reports")
+            os.makedirs(reports_dir, exist_ok=True)
+            with open(os.path.join(reports_dir, "gds.log"), "w", encoding="utf-8", errors="ignore") as gf:
+                gf.write(content)
+        except Exception:
+            pass
+
     def trigger_magic_merge(self, root, def_path):
         gds_ev = self.__dict__.get("_gds_done_event")
         if gds_ev is None:
@@ -2251,17 +2266,26 @@ foreach net [$blk getNets] {
         gds_ev.clear()
         magic_bin, magic_env = self._resolve_magic_bin()
         if not magic_bin:
-            self.ide.queue.put(("[BACKEND]", "[ERR] 'magic' executable not found."))
+            err_msg = "[ERR] 'magic' executable not found."
+            self._write_gds_log(root, f"EXIT_CODE: 1\n{err_msg}\n")
+            self.ide.queue.put(("[BACKEND]", err_msg))
             gds_ev.set()
             return
-        _, ssa_paths = self._get_active_pdk_ssa_paths()
+        pdk_name, ssa_paths = self._get_active_pdk_ssa_paths()
         pdk_gds = (self.active_pdk.get('gds', '') if self.active_pdk else '') or ssa_paths.get('std_cell_gds', '')
-        pdk_tech = (self.active_pdk.get('tech', '') if self.active_pdk else '') or ssa_paths.get('magic_tech', '')
+        pdk_tech_raw = (self.active_pdk.get('tech', '') if self.active_pdk else '') or ssa_paths.get('magic_tech', '')
+        pdk_tech = SSAForge.resolve_magic_tech_file(
+            pdk_tech_raw,
+            pdk_name=pdk_name,
+            pdk_root=(self.active_pdk.get('root', '') if self.active_pdk else '') or ssa_paths.get('pdk_root', ''),
+        )
         pdk_tlef = (self.active_pdk.get('tlef', '') if self.active_pdk else '') or ssa_paths.get('tech_lef', '')
         pdk_lef = (self.active_pdk.get('lef', '') if self.active_pdk else '') or ssa_paths.get('std_cell_lef', '')
         output_gds = os.path.join(root, "results", "design.gds").replace("\\", "/")
         if not all(p and os.path.isfile(p) for p in [pdk_gds, pdk_tech, pdk_tlef, pdk_lef]):
-            self.ide.queue.put(("[BACKEND]", f"[ERR] Missing PDK files (gds={pdk_gds}, tech={pdk_tech}, tlef={pdk_tlef}, lef={pdk_lef})."))
+            err_msg = f"[ERR] Missing PDK files (gds={pdk_gds}, tech={pdk_tech}, tlef={pdk_tlef}, lef={pdk_lef})."
+            self._write_gds_log(root, f"EXIT_CODE: 1\n{err_msg}\n")
+            self.ide.queue.put(("[BACKEND]", err_msg))
             gds_ev.set()
             return
 
