@@ -2244,9 +2244,15 @@ foreach net [$blk getNets] {
         return False
 
     def trigger_magic_merge(self, root, def_path):
+        gds_ev = self.__dict__.get("_gds_done_event")
+        if gds_ev is None:
+            gds_ev = threading.Event()
+            self.__dict__["_gds_done_event"] = gds_ev
+        gds_ev.clear()
         magic_bin, magic_env = self._resolve_magic_bin()
         if not magic_bin:
             self.ide.queue.put(("[BACKEND]", "[ERR] 'magic' executable not found."))
+            gds_ev.set()
             return
         _, ssa_paths = self._get_active_pdk_ssa_paths()
         pdk_gds = (self.active_pdk.get('gds', '') if self.active_pdk else '') or ssa_paths.get('std_cell_gds', '')
@@ -2256,6 +2262,7 @@ foreach net [$blk getNets] {
         output_gds = os.path.join(root, "results", "design.gds").replace("\\", "/")
         if not all(p and os.path.isfile(p) for p in [pdk_gds, pdk_tech, pdk_tlef, pdk_lef]):
             self.ide.queue.put(("[BACKEND]", f"[ERR] Missing PDK files (gds={pdk_gds}, tech={pdk_tech}, tlef={pdk_tlef}, lef={pdk_lef})."))
+            gds_ev.set()
             return
 
         script_content = f"drc off\ncatch {{ locking off }}\ngds readonly true\ngds rescale false\nlef read {pdk_tlef}\nlef read {pdk_lef}\n"
@@ -2364,7 +2371,10 @@ foreach net [$blk getNets] {
                             pass
                     tail_msg = "\n".join(combined_magic.strip().splitlines()[-15:])
                     self.ide.queue.put(("[BACKEND]", f"[ERR] Magic Failed:\n{tail_msg}"))
-            except Exception as e: self.ide.queue.put(("[BACKEND]", f"[ERR] Magic Execution Error: {e}"))
+            except Exception as e:
+                self.ide.queue.put(("[BACKEND]", f"[ERR] Magic Execution Error: {e}"))
+            finally:
+                gds_ev.set()
             
         self.start_spinner()
         self.magic_worker = FlowWorker(run_magic)

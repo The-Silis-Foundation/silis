@@ -1248,26 +1248,83 @@ close $fp
 
 
         if step_name in ["gds", "run_gds"]:
+            import threading as _th
             print(f"[SILIS] Dispatched step 'GDS' via BackendWidget...")
-            HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("GDS", bypass_prompt=True))
+            temp_def = os.path.join(results_dir, "temp.def").replace("\\", "/")
+            gds_ev = getattr(self.backend, "_gds_done_event", None)
+            if gds_ev is None:
+                gds_ev = _th.Event()
+                self.backend._gds_done_event = gds_ev
+            gds_ev.clear()
+
+            proc_running = HeadlessASICRunner._call_on_qt(
+                self,
+                lambda: bool(
+                    getattr(self.backend, "proc", None) is not None
+                    and self.backend.proc.state() == QProcess.ProcessState.Running
+                ),
+            )
+            if proc_running:
+                self.execute_tcl(f'write_def "{temp_def}"\n', step_name="gds_def")
+                HeadlessASICRunner._call_on_qt(self, lambda: self.backend.trigger_magic_merge(root, temp_def))
+            else:
+                HeadlessASICRunner._call_on_qt(self, lambda: self.backend.run_flow_step("GDS", bypass_prompt=True))
+
             gds_failed = False
-            if HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "magic_worker", None))):
-                while HeadlessASICRunner._call_on_qt(self, lambda: bool(getattr(self.backend, "magic_worker", None) and self.backend.magic_worker.isRunning())):
-                    HeadlessASICRunner._safe_process_events(self)
-                    while not self.ide.queue.empty():
-                        src, msg = self.ide.queue.get()
-                        print(f"{src} {msg}")
-                        if "[ERR]" in str(msg):
-                            gds_failed = True
-                    time.sleep(0.05)
+            cancel_ev = getattr(self, "_cancel_ev", None)
+            t_gds = time.time()
+            saw_worker = False
+            while time.time() - t_gds < 180.0:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    gds_failed = True
+                    break
+                if gds_ev.wait(timeout=0.05):
+                    break
+                HeadlessASICRunner._safe_process_events(self)
+                while not self.ide.queue.empty():
+                    src, msg = self.ide.queue.get()
+                    print(f"{src} {msg}")
+                    if "[ERR]" in str(msg):
+                        gds_failed = True
+                mw_running = HeadlessASICRunner._call_on_qt(
+                    self,
+                    lambda: (
+                        None
+                        if getattr(self.backend, "magic_worker", None) is None
+                        else bool(self.backend.magic_worker.isRunning())
+                    ),
+                )
+                if mw_running is True:
+                    saw_worker = True
+                elif mw_running is False and saw_worker:
+                    break
+                elif mw_running is False and (time.time() - t_gds > 0.25):
+                    # Worker already finished before first poll
+                    break
             while not self.ide.queue.empty():
                 src, msg = self.ide.queue.get()
                 print(f"{src} {msg}")
                 if "[ERR]" in str(msg):
                     gds_failed = True
-            design_gds = os.path.join(results_dir, "design.gds")
-            if gds_failed or not os.path.isfile(design_gds) or os.path.getsize(design_gds) == 0:
-                print(f"[ERR] Step {step_name} failed to stream out GDS.")
+
+            top_m = (self.config or {}).get("top_module", "design")
+            gds_cands = [
+                os.path.join(results_dir, "design.gds"),
+                os.path.join(results_dir, f"{top_m}.gds"),
+            ]
+            valid_gds = any(os.path.isfile(p) and os.path.getsize(p) > 256 for p in gds_cands)
+            if gds_failed or not valid_gds:
+                gds_log = os.path.join(reports_dir, "gds.log")
+                tail_detail = ""
+                if os.path.isfile(gds_log):
+                    try:
+                        with open(gds_log, "r", encoding="utf-8", errors="ignore") as gf:
+                            lines = [ln.rstrip() for ln in gf if ln.strip()][-10:]
+                        if lines:
+                            tail_detail = "\n" + "\n".join(lines)
+                    except Exception:
+                        pass
+                print(f"[ERR] Step {step_name} failed to stream out GDS.{tail_detail}")
                 return False
             print(f"[SUCCESS] Step {step_name} completed.")
             return True
