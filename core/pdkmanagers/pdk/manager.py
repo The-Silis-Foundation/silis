@@ -703,6 +703,38 @@ class SSAForge:
         return ""
 
     @classmethod
+    def get_pdk_context(cls, pdk_name: Optional[str] = None) -> str:
+        """Return SSA-managed agent_context.md guidance text for the given PDK, or '' if absent."""
+        cls._ensure_initialized()
+        req = str(pdk_name or cls.DEFAULT_PDK).strip()
+        if not req:
+            return ""
+        cfg = cls._CONFIGS.get(req.lower())
+        if cfg is None:
+            resolved = cls.resolve_pdk_key(req)
+            cfg = cls._CONFIGS.get(resolved)
+        candidates: List[str] = []
+        if isinstance(cfg, dict):
+            cfg_dir = cfg.get("_cfg_dir")
+            if cfg_dir:
+                candidates.append(os.path.join(cfg_dir, "agent_context.md"))
+            canon_id = str(cfg.get("id") or req).strip()
+        else:
+            canon_id = req
+        silis_home = os.path.abspath(os.path.expanduser(os.environ.get("SILIS_HOME") or "~/.silis"))
+        candidates.append(os.path.join(silis_home, "ssa", "pdks", canon_id, "agent_context.md"))
+        if canon_id != req:
+            candidates.append(os.path.join(silis_home, "ssa", "pdks", req, "agent_context.md"))
+        for cand in candidates:
+            if cand and os.path.isfile(cand):
+                try:
+                    with open(cand, "r", encoding="utf-8", errors="ignore") as f:
+                        return f.read().strip()
+                except Exception:
+                    pass
+        return ""
+
+    @classmethod
     def get_pdk_lef_paths(cls, pdk_name: Optional[str] = None, pdk_root: Optional[str] = None) -> dict:
         """Returns resolved tech/stdcell/io/power_switch LEF paths for the PDK."""
         paths = cls.get_pdk_paths(pdk_name, pdk_base=pdk_root)

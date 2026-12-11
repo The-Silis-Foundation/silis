@@ -355,6 +355,12 @@ class PDKSetupAgent:
                 if _sha256_bytes(f_bytes) != meta["fetch_sha256"]:
                     raise ValueError(f"SHA-256 mismatch for {meta['fetch']}")
                 (dest_dir / "fetch.py").write_bytes(f_bytes)
+            if meta.get("agent_context"):
+                ctx_bytes = self._fetch_remote_bytes(meta["agent_context"])
+                exp_ctx_sha = meta.get("agent_context_sha256")
+                if exp_ctx_sha and _sha256_bytes(ctx_bytes) != exp_ctx_sha:
+                    raise ValueError(f"SHA-256 mismatch for {meta['agent_context']}")
+                (dest_dir / "agent_context.md").write_bytes(ctx_bytes)
             synced.append(pdk_id)
         (self.ssa_dir / "index.json").write_text(json.dumps(idx, indent=2))
         return synced

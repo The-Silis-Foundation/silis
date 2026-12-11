@@ -845,7 +845,12 @@ class SilisMCPContext:
                 except Exception:
                     pass
                 self._sync_ide_project(proj.root_dir, proj.pdk)
-                return self._envelope("project_create", t0, {"project": proj.to_dict(), **self._project_hygiene_meta(proj)})
+                from core.pdkmanagers.pdk.manager import SSAForge as _SSA
+                _pdk_ctx = _SSA.get_pdk_context(proj.pdk)
+                _payload = {"project": proj.to_dict(), **self._project_hygiene_meta(proj)}
+                if _pdk_ctx:
+                    _payload["pdk_context"] = _pdk_ctx
+                return self._envelope("project_create", t0, _payload)
             finally:
                 if _cur_root and _cur_lock:
                     self.jobs.release_project_lock(_cur_root, _cur_lock)
@@ -869,7 +874,12 @@ class SilisMCPContext:
                 cur_root_real = os.path.realpath(self._project.root_dir)
                 if (cand_dir_real and cand_dir_real == cur_root_real) or cand_s == getattr(self._project, "name", None):
                     self._sync_ide_project(self._project.root_dir, self._project.pdk)
-                    return self._envelope("project_load", t0, {"project": self._project.to_dict(), **self._project_hygiene_meta(self._project)})
+                    from core.pdkmanagers.pdk.manager import SSAForge as _SSA
+                    _pdk_ctx = _SSA.get_pdk_context(self._project.pdk)
+                    _payload = {"project": self._project.to_dict(), **self._project_hygiene_meta(self._project)}
+                    if _pdk_ctx:
+                        _payload["pdk_context"] = _pdk_ctx
+                    return self._envelope("project_load", t0, _payload)
             if self._project is not None:
                 _cur_lock = f"sync_pm_{_uuid.uuid4().hex[:8]}"
                 self.jobs.acquire_project_lock(self._project.root_dir, _cur_lock, "project_manage_load")
@@ -882,7 +892,12 @@ class SilisMCPContext:
             except Exception:
                 pass
             self._sync_ide_project(proj.root_dir, proj.pdk)
-            return self._envelope("project_load", t0, {"project": proj.to_dict(), **self._project_hygiene_meta(proj)})
+            from core.pdkmanagers.pdk.manager import SSAForge as _SSA
+            _pdk_ctx = _SSA.get_pdk_context(proj.pdk)
+            _payload = {"project": proj.to_dict(), **self._project_hygiene_meta(proj)}
+            if _pdk_ctx:
+                _payload["pdk_context"] = _pdk_ctx
+            return self._envelope("project_load", t0, _payload)
         if action == "summary":
             proj, _ = self._require_project()
             return self._envelope("project_summary", t0, {"project": proj.to_dict(), "summary": proj.summary(), **self._project_hygiene_meta(proj)})
@@ -1530,11 +1545,21 @@ class SilisMCPContext:
     def _t_pdk_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
         from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        from core.pdkmanagers.pdk.manager import SSAForge as _SSA
         ag = PDKSetupAgent()
         if bool(args.get("remote", False)):
             idx = ag.list_remote()
-            return self._envelope("pdk_list", t0, {"remote": True, "pdks": idx.get("pdks", {})})
-        return self._envelope("pdk_list", t0, {"remote": False, "pdks": ag.list_installed()})
+            pdks_out = {
+                pid: {**dict(meta or {}), "has_context": bool((meta or {}).get("agent_context")) or bool(_SSA.get_pdk_context(pid))}
+                for pid, meta in (idx.get("pdks", {}) or {}).items()
+            }
+            return self._envelope("pdk_list", t0, {"remote": True, "pdks": pdks_out})
+        installed = ag.list_installed() or {}
+        pdks_out = {
+            pid: {**dict(info or {}), "has_context": bool(_SSA.get_pdk_context(pid))}
+            for pid, info in installed.items()
+        }
+        return self._envelope("pdk_list", t0, {"remote": False, "pdks": pdks_out})
 
     def _t_pdk_sync(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
@@ -1546,8 +1571,13 @@ class SilisMCPContext:
     def _t_pdk_verify(self, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.time()
         from core.pdkmanagers.pdk.setup_agent import PDKSetupAgent
+        from core.pdkmanagers.pdk.manager import SSAForge as _SSA
         ag = PDKSetupAgent()
-        res = ag.verify(str(args["pdk_name"]), deep=not bool(args.get("shallow", False)))
+        pdk_name = str(args["pdk_name"])
+        res = dict(ag.verify(pdk_name, deep=not bool(args.get("shallow", False))) or {})
+        _pdk_ctx = _SSA.get_pdk_context(pdk_name)
+        if _pdk_ctx:
+            res["pdk_context"] = _pdk_ctx
         return self._envelope("pdk_verify", t0, res)
 
     def _t_pdk_install(self, args: Dict[str, Any]) -> Dict[str, Any]:
