@@ -636,6 +636,42 @@ class SSAForge:
         return cand if (cand and os.path.isfile(cand)) else ""
 
     @classmethod
+    def resolve_magic_rcfile(
+        cls,
+        tech_or_rc: Optional[str],
+        pdk_name: Optional[str] = None,
+        pdk_root: Optional[str] = None,
+    ) -> str:
+        """Resolve a Magic .magicrc startup file alongside the PDK .tech file, or '' if none."""
+        import glob
+        cand = os.path.expanduser(str(tech_or_rc or "").strip())
+        if cand and os.path.isfile(cand) and cand.endswith(".magicrc"):
+            return cand
+        pdk_tag = str(pdk_name or "").strip()
+        search_dirs: List[str] = []
+        if cand and os.path.isfile(cand):
+            search_dirs.append(os.path.dirname(cand))
+        elif cand and os.path.isdir(cand):
+            search_dirs.append(cand)
+            search_dirs.append(os.path.join(cand, "magic"))
+        if pdk_root:
+            pr = os.path.expanduser(str(pdk_root).strip())
+            if os.path.isdir(pr):
+                search_dirs.append(os.path.join(pr, "libs.tech", "magic"))
+                search_dirs.append(pr)
+        for d in search_dirs:
+            if not os.path.isdir(d):
+                continue
+            if pdk_tag:
+                exact = os.path.join(d, f"{pdk_tag}.magicrc")
+                if os.path.isfile(exact):
+                    return exact
+            rcs = sorted(p for p in glob.glob(os.path.join(d, "*.magicrc")) if os.path.isfile(p))
+            if rcs:
+                return rcs[0]
+        return ""
+
+    @classmethod
     def get_pdk_lef_paths(cls, pdk_name: Optional[str] = None, pdk_root: Optional[str] = None) -> dict:
         """Returns resolved tech/stdcell/io/power_switch LEF paths for the PDK."""
         paths = cls.get_pdk_paths(pdk_name, pdk_base=pdk_root)

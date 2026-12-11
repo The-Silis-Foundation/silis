@@ -2155,11 +2155,12 @@ foreach net [$blk getNets] {
             self.ide.queue.put(("[BACKEND]", "[ERR] 'magic' not found."))
             return
         pdk_name_drc, ssa_paths = self._get_active_pdk_ssa_paths()
+        pdk_root_drc = (self.active_pdk.get('root', '') if self.active_pdk else '') or ssa_paths.get('pdk_root', '')
         pdk_tech_raw = (self.active_pdk.get('tech', '') if self.active_pdk else '') or ssa_paths.get('magic_tech', '')
         pdk_tech = SSAForge.resolve_magic_tech_file(
             pdk_tech_raw,
             pdk_name=pdk_name_drc,
-            pdk_root=(self.active_pdk.get('root', '') if self.active_pdk else '') or ssa_paths.get('pdk_root', ''),
+            pdk_root=pdk_root_drc,
         )
         if not pdk_tech or not os.path.exists(pdk_tech):
             self.ide.queue.put(("[BACKEND]", f"[ERR] Missing Magic tech file ({pdk_tech})."))
@@ -2173,9 +2174,12 @@ foreach net [$blk getNets] {
             "drc style drc(fast)\n"
             "# Check top-level layout routing/PDN + core cells while isolating pre-waivered foundry IO/SRAM macro interiors\n"
             "select top cell\n"
-            "foreach _sub [cellname list children] {\n"
-            "    if {![string match \"*sram*\" $_sub] && ![string match \"*openram*\" $_sub] && ![string match \"*fd_io*\" $_sub] && ![string match \"*ef_io*\" $_sub]} {\n"
-            "        catch { select cell $_sub; expand }\n"
+            "catch { expand }\n"
+            "catch {\n"
+            "    foreach _use [instance list children] {\n"
+            "        if {[string match \"*sram*\" $_use] || [string match \"*openram*\" $_use] || [string match \"*fd_io*\" $_use] || [string match \"*ef_io*\" $_use]} {\n"
+            "            catch { select cell $_use; unexpand }\n"
+            "        }\n"
             "    }\n"
             "}\n"
             "select top cell\n"
@@ -2198,7 +2202,10 @@ foreach net [$blk getNets] {
         self.term_log.append(f"\n[SIGNOFF] Running Magic DRC on {os.path.basename(gds_path)}...")
         def run_drc():
             try:
-                cmd = [magic_bin, "-noconsole", "-dnull", "-T", pdk_tech, script_path]
+                cmd = self._build_magic_cmd(
+                    magic_bin, magic_env, pdk_tech,
+                    pdk_name=pdk_name_drc, pdk_root=pdk_root_drc, script_path=script_path,
+                )
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=magic_env)
                 import re
                 log_lines = []
@@ -2248,6 +2255,32 @@ foreach net [$blk getNets] {
                 pass
         return False
 
+    def _build_magic_cmd(
+        self,
+        magic_bin: str,
+        magic_env: dict,
+        pdk_tech: str,
+        pdk_name: str = "",
+        pdk_root: str = "",
+        script_path: str = "",
+    ) -> list:
+        active_pdk = getattr(self, "active_pdk", None) or {}
+        rc_cand = active_pdk.get("magicrc", "") or ""
+        magicrc = SSAForge.resolve_magic_rcfile(
+            rc_cand or pdk_tech,
+            pdk_name=pdk_name,
+            pdk_root=pdk_root,
+        )
+        if magicrc and os.path.isfile(magicrc):
+            if not magic_env.get("PDK_ROOT"):
+                if pdk_root and os.path.isdir(pdk_root):
+                    magic_env["PDK_ROOT"] = os.path.dirname(os.path.abspath(pdk_root))
+                else:
+                    # .../PDK_ROOT/<pdk>/libs.tech/magic/<pdk>.magicrc
+                    magic_env["PDK_ROOT"] = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(magicrc)))))
+            return [magic_bin, "-noconsole", "-dnull", "-rcfile", magicrc, script_path]
+        return [magic_bin, "-noconsole", "-dnull", "-T", pdk_tech, script_path]
+
     @staticmethod
     def _write_gds_log(root: str, content: str) -> None:
         try:
@@ -2272,12 +2305,13 @@ foreach net [$blk getNets] {
             gds_ev.set()
             return
         pdk_name, ssa_paths = self._get_active_pdk_ssa_paths()
+        pdk_root_gds = (self.active_pdk.get('root', '') if self.active_pdk else '') or ssa_paths.get('pdk_root', '')
         pdk_gds = (self.active_pdk.get('gds', '') if self.active_pdk else '') or ssa_paths.get('std_cell_gds', '')
         pdk_tech_raw = (self.active_pdk.get('tech', '') if self.active_pdk else '') or ssa_paths.get('magic_tech', '')
         pdk_tech = SSAForge.resolve_magic_tech_file(
             pdk_tech_raw,
             pdk_name=pdk_name,
-            pdk_root=(self.active_pdk.get('root', '') if self.active_pdk else '') or ssa_paths.get('pdk_root', ''),
+            pdk_root=pdk_root_gds,
         )
         pdk_tlef = (self.active_pdk.get('tlef', '') if self.active_pdk else '') or ssa_paths.get('tech_lef', '')
         pdk_lef = (self.active_pdk.get('lef', '') if self.active_pdk else '') or ssa_paths.get('std_cell_lef', '')
@@ -2289,7 +2323,10 @@ foreach net [$blk getNets] {
             gds_ev.set()
             return
 
-        script_content = f"drc off\ncatch {{ locking off }}\ngds readonly true\ngds rescale false\nlef read {pdk_tlef}\nlef read {pdk_lef}\n"
+        sky130_grid_guard = ""
+        if "sky130" in str(pdk_name or "").lower():
+            sky130_grid_guard = "if {[lindex [tech lambda] 1] < 2} { scalegrid 1 2 }\ncatch { cif istyle sky130(vendor) }\n"
+        script_content = f"drc off\ncatch {{ locking off }}\n{sky130_grid_guard}gds readonly true\ngds rescale false\nlef read {pdk_tlef}\nlef read {pdk_lef}\n"
         seen_lefs = {os.path.abspath(pdk_tlef), os.path.abspath(pdk_lef)}
         has_psw = self._has_upf_power_switches(root)
 
@@ -2362,7 +2399,10 @@ foreach net [$blk getNets] {
         self.term_log.append(f"[SYS] Magic: Merging with LEF support...")
         def run_magic():
             try:
-                cmd = [magic_bin, "-noconsole", "-dnull", "-T", pdk_tech, script_path]
+                cmd = self._build_magic_cmd(
+                    magic_bin, magic_env, pdk_tech,
+                    pdk_name=pdk_name, pdk_root=pdk_root_gds, script_path=script_path,
+                )
                 proc = subprocess.run(cmd, capture_output=True, text=True, env=magic_env)
                 combined_magic = (proc.stderr or "") + "\n" + (proc.stdout or "")
                 try:
