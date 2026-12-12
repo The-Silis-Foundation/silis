@@ -41,7 +41,10 @@ def configure_display_and_auth():
         os.environ["QT_QPA_PLATFORM"] = "xcb"
 
     # Force software rendering in Chromium to eliminate GBM/Vulkan driver crashes across arbitrary Linux GPUs/VMs
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-logging --log-level=3 --disable-gpu")
+    _chromium_flags = "--disable-logging --log-level=3 --disable-gpu"
+    if (hasattr(os, "geteuid") and os.geteuid() == 0) or os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        _chromium_flags += " --no-sandbox"
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", _chromium_flags)
 
 configure_display_and_auth()
 

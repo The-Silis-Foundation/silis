@@ -81,7 +81,21 @@ fi
 
 # 5. Qt6 & QtWebEngine Discovery
 # Force software rendering in Chromium to eliminate GBM/Vulkan driver crashes across arbitrary Linux GPUs/VMs
-export QTWEBENGINE_CHROMIUM_FLAGS="--disable-logging --log-level=3 --disable-gpu"
+_DEFAULT_WEBENGINE_FLAGS="--disable-logging --log-level=3 --disable-gpu"
+_IS_ROOT_OR_CONTAINER=0
+if [ "$(id -u)" = "0" ] || [ -f "/.dockerenv" ] || [ -f "/run/.containerenv" ]; then
+    _IS_ROOT_OR_CONTAINER=1
+    _DEFAULT_WEBENGINE_FLAGS="$_DEFAULT_WEBENGINE_FLAGS --no-sandbox"
+fi
+if [ -n "${QTWEBENGINE_CHROMIUM_FLAGS:-}" ]; then
+    if [ "$_IS_ROOT_OR_CONTAINER" = "1" ] && [[ " $QTWEBENGINE_CHROMIUM_FLAGS " != *" --no-sandbox "* ]]; then
+        export QTWEBENGINE_CHROMIUM_FLAGS="$QTWEBENGINE_CHROMIUM_FLAGS --no-sandbox"
+    else
+        export QTWEBENGINE_CHROMIUM_FLAGS
+    fi
+else
+    export QTWEBENGINE_CHROMIUM_FLAGS="$_DEFAULT_WEBENGINE_FLAGS"
+fi
 
 if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
     export QT_QPA_PLATFORM="offscreen"
