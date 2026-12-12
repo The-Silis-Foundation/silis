@@ -634,28 +634,37 @@ class SignalPeeker(QWidget):
         )
         try:
             def _on_ready_check(is_ready):
-                ui_trace(f"SignalPeeker._on_ready_check is_ready={is_ready!r} retry={self._js_retry_count} path={path!r}")
-                if is_ready:
-                    self._page_loaded = True
-                    self._pending_vcd_path = None
-                    self._js_retry_count = 0
-                    self._push_vcd_js(view, path)
-                    ui_trace(f"SignalPeeker._send_vcd_to_webview EXIT (pushed) path={path!r}")
-                elif self._js_retry_count < 75:
-                    self._js_retry_count += 1
-                    self._pending_vcd_path = path
-                    if type(QTimer).__module__.startswith("unittest.mock") or hasattr(QTimer, "singleShot") and type(QTimer.singleShot).__module__.startswith("unittest.mock"):
-                        QTimer.singleShot(200, lambda _p=path: self._send_vcd_to_webview(_p))
+                try:
+                    import PyQt6.sip as _sip
+                    if _sip.isdeleted(self):
+                        return
+                except Exception:
+                    pass
+                try:
+                    ui_trace(f"SignalPeeker._on_ready_check is_ready={is_ready!r} retry={self._js_retry_count} path={path!r}")
+                    if is_ready:
+                        self._page_loaded = True
+                        self._pending_vcd_path = None
+                        self._js_retry_count = 0
+                        self._push_vcd_js(view, path)
+                        ui_trace(f"SignalPeeker._send_vcd_to_webview EXIT (pushed) path={path!r}")
+                    elif self._js_retry_count < 75:
+                        self._js_retry_count += 1
+                        self._pending_vcd_path = path
+                        if type(QTimer).__module__.startswith("unittest.mock") or hasattr(QTimer, "singleShot") and type(QTimer.singleShot).__module__.startswith("unittest.mock"):
+                            QTimer.singleShot(200, lambda _p=path: self._send_vcd_to_webview(_p))
+                        else:
+                            t = QTimer(self)
+                            t.setSingleShot(True)
+                            t.setInterval(200)
+                            t.timeout.connect(lambda _p=path: self._send_vcd_to_webview(_p))
+                            self._ready_timer = t
+                            t.start()
                     else:
-                        t = QTimer(self)
-                        t.setSingleShot(True)
-                        t.setInterval(200)
-                        t.timeout.connect(lambda _p=path: self._send_vcd_to_webview(_p))
-                        self._ready_timer = t
-                        t.start()
-                else:
-                    self._push_vcd_js(view, path)
-                    ui_trace(f"SignalPeeker._send_vcd_to_webview EXIT (timeout fallback push) path={path!r}")
+                        self._push_vcd_js(view, path)
+                        ui_trace(f"SignalPeeker._send_vcd_to_webview EXIT (timeout fallback push) path={path!r}")
+                except RuntimeError:
+                    return
 
             page = view.page()
             # In mocked tests where runJavaScript doesn't invoke callback, push directly as fallback.

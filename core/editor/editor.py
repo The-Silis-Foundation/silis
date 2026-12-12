@@ -349,11 +349,51 @@ def _find_monaco_vs_path():
     return None  # Will fall back to CDN
 
 
+class _HeadlessMonacoCore:
+    """Pure-Qt text-backed stub for MonacoViewerCore in offscreen/headless test runs."""
+
+    def __init__(self, widget):
+        self._widget = widget
+
+    def load_html(self, _html, _base_url=""):
+        pass
+
+    def set_text(self, text):
+        self._widget.setPlainText(text or "")
+
+    def get_text(self):
+        return self._widget.toPlainText()
+
+    def set_language(self, _lang):
+        pass
+
+    def set_theme(self, _theme):
+        pass
+
+    def run_js(self, _js):
+        pass
+
+
 class MonacoEditorWrapper(QWidget):
     def __init__(self, parent=None, ext='.v', font_family='Consolas', font_size=11, theme_name='Catppuccin Mocha'):
         super().__init__(parent)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
+
+        from PyQt6.QtGui import QGuiApplication
+        _app = QGuiApplication.instance()
+        _plat = (_app.platformName() if _app else "").lower()
+        _desktop = _plat in ("xcb", "wayland", "wayland-egl", "cocoa", "windows")
+        _is_offscreen = (
+            os.environ.get("SILIS_HEADLESS_TEST") == "1"
+            or _plat == "offscreen"
+            or (not _desktop and os.environ.get("QT_QPA_PLATFORM") == "offscreen")
+        )
+        if _is_offscreen:
+            self.web_view = QPlainTextEdit(self)
+            self.core = _HeadlessMonacoCore(self.web_view)
+            self._layout.addWidget(self.web_view)
+            return
 
         import editor_engine, json
         from PyQt6.sip import wrapinstance

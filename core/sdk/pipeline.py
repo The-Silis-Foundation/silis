@@ -46,13 +46,6 @@ if os.environ.get("QT_QPA_PLATFORM") == "offscreen" or os.environ.get("SILIS_HEA
     os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
     os.environ.setdefault("QT_OPENGL", "software")
 
-try:
-    from cli.flow import HeadlessASICRunner
-except ImportError:
-    try:
-        from cli_flow import HeadlessASICRunner
-    except ImportError:
-        from core.cli.flow import HeadlessASICRunner
 from .project import Project
 try:
     from pdkmanagers.pdk.manager import SSAForge
@@ -514,6 +507,13 @@ class Pipeline:
             )
 
         # 3. Instantiate Runner
+        try:
+            from cli.flow import HeadlessASICRunner
+        except ImportError:
+            try:
+                from cli_flow import HeadlessASICRunner
+            except ImportError:
+                from core.cli.flow import HeadlessASICRunner
         self.runner = HeadlessASICRunner(self.project.proj_file)
         self.ide = self.runner.ide
         self.backend = self.runner.backend
@@ -2838,9 +2838,17 @@ class Pipeline:
                 cell = m.get("cell") or m.get("master") or ""
                 loc = m.get("loc") or m.get("pos") or [m.get("x", 0), m.get("y", 0)]
                 orient = m.get("orient", "R0")
-                halo = m.get("halo", [10, 10, 10, 10])
+                raw_halo = m.get("halo", [10, 10, 10, 10])
+                if isinstance(raw_halo, (int, float)):
+                    halo = [float(raw_halo)] * 4
+                elif isinstance(raw_halo, (list, tuple)) and len(raw_halo) == 2:
+                    halo = [float(raw_halo[0]), float(raw_halo[0]), float(raw_halo[1]), float(raw_halo[1])]
+                elif isinstance(raw_halo, (list, tuple)) and len(raw_halo) >= 4:
+                    halo = [float(raw_halo[0]), float(raw_halo[1]), float(raw_halo[2]), float(raw_halo[3])]
+                else:
+                    halo = [10.0, 10.0, 10.0, 10.0]
                 cell_arg = f' -cell "{cell}"' if cell else ""
-                lines.append(f'place_macro -inst "{inst}"{cell_arg} -location {{{loc[0]} {loc[1]}}} -orient {orient} -halo {{{halo[0]} {halo[1]} {halo[2]} {halo[3]}}}')
+                lines.append(f'place_macro -inst "{inst}"{cell_arg} -location {{{loc[0]} {loc[1]}}} -orient {orient} -halo {{{halo[0]:g} {halo[1]:g} {halo[2]:g} {halo[3]:g}}}')
             _row_cut_halo = float(SSAForge.get_pdn_defaults(pdk_name)["row_cut_halo"])
             lines.append(f"cut_rows -halo_width_x {_row_cut_halo:g} -halo_width_y {_row_cut_halo:g}")
             lines.append("")

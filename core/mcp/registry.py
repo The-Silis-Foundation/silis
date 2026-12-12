@@ -347,15 +347,9 @@ class SilisMCPContext:
         proj = Project.load(path_or_name)
         with self._lock:
             prev_pipe = self._pipeline
+            self._pipeline = None
 
-        def _init_on_main():
-            return Pipeline(proj, headless=True)
-
-        pipe = self._dispatcher.call(_init_on_main, timeout=20.0)
-        with self._lock:
-            self._project = proj
-            self._pipeline = pipe
-        if prev_pipe is not None and prev_pipe is not pipe:
+        if prev_pipe is not None:
             def _close_prev():
                 try:
                     prev_pipe.close()
@@ -365,6 +359,14 @@ class SilisMCPContext:
                 self._dispatcher.call(_close_prev, timeout=5.0)
             except Exception:
                 pass
+
+        def _init_on_main():
+            return Pipeline(proj, headless=True)
+
+        pipe = self._dispatcher.call(_init_on_main, timeout=20.0)
+        with self._lock:
+            self._project = proj
+            self._pipeline = pipe
         return proj, pipe
 
     def _require_project(self):
@@ -1939,7 +1941,17 @@ class SilisMCPContext:
             return {"ok": True, "jobs": self.jobs.list_jobs(), "flow_state": compute_flow_state(proj, pipe), **telemetry, **qor_gates}
         if action not in ("status", "wait", "cancel", "kill"):
             raise ValueError(f"Unsupported job_control action '{action}'. Use 'status', 'wait', 'list', or 'cancel'/'kill'.")
-        jid = args["job_id"]
+        telemetry = self.jobs.get_worker_telemetry()
+        jid = args.get("job_id") or telemetry.get("active_job_id")
+        if not jid:
+            return {
+                "ok": True,
+                "job": None,
+                "jobs": self.jobs.list_jobs(),
+                "flow_state": compute_flow_state(proj, pipe),
+                **telemetry,
+                **qor_gates,
+            }
         if action in ("cancel", "kill"):
             j_res = self.jobs.cancel(jid)
             telemetry = self.jobs.get_worker_telemetry()
@@ -2965,7 +2977,7 @@ class SilisMCPContext:
             return self._canonical_envelope("flow", act, t0, data={"job": job_obj}, ok=(not is_failed), error=err_obj)
 
         if act in ("wait", "status", "cancel"):
-            jc_args = {"action": act, "job_id": args["job_id"], "tail_lines": int(args.get("tail_lines", 30))}
+            jc_args = {"action": act, "job_id": args.get("job_id"), "tail_lines": int(args.get("tail_lines", 30))}
             if act == "wait":
                 ts = float(args.get("timeout_s", 20.0 if self.remote_mode else 30.0))
                 if self.remote_mode:

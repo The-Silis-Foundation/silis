@@ -13,18 +13,79 @@ import shutil
 from typing import Dict, List, Optional, Tuple, Any, Union
 
 try:
-    from cli.flow import find_project_file
     from cli.project import run_cli_init, create_project_structure, resolve_pdk_name
 except ImportError:
     try:
-        from cli_flow import find_project_file
         from cli_project import run_cli_init, create_project_structure, resolve_pdk_name
     except ImportError:
-        from core.cli.flow import find_project_file
         from core.cli.project import run_cli_init, create_project_structure, resolve_pdk_name
 import project_registry
 from pdkmanagers.pdk.manager import PDKManager
 from .report import SynthesisReport, SignoffReport, DRCReport, DFTSignoffReport
+
+
+def find_project_file(project_arg=None):
+    """Finds silis.silisproj from project argument, registry, or current directory."""
+    if project_arg:
+        if os.path.isfile(project_arg):
+            project_registry.register_project(project_arg)
+            return os.path.abspath(project_arg)
+        candidate = os.path.join(project_arg, "silis.silisproj")
+        if os.path.isfile(candidate):
+            project_registry.register_project(candidate)
+            return os.path.abspath(candidate)
+        if os.path.isdir(project_arg):
+            matches = glob.glob(os.path.join(project_arg, "*.silisproj"))
+            if matches:
+                project_registry.register_project(matches[0])
+                return os.path.abspath(matches[0])
+        candidate2 = os.path.join(os.getcwd(), project_arg, "silis.silisproj")
+        if os.path.isfile(candidate2):
+            project_registry.register_project(candidate2)
+            return os.path.abspath(candidate2)
+        candidate3 = os.path.join(os.getcwd(), "projects", project_arg, "silis.silisproj")
+        if os.path.isfile(candidate3):
+            project_registry.register_project(candidate3)
+            return os.path.abspath(candidate3)
+        cand_pdir = os.path.join(os.getcwd(), "projects", project_arg)
+        if os.path.isdir(cand_pdir):
+            pmatches = glob.glob(os.path.join(cand_pdir, "*.silisproj"))
+            if pmatches:
+                project_registry.register_project(pmatches[0])
+                return os.path.abspath(pmatches[0])
+        registered_match = project_registry.find_registered_project(project_arg)
+        if registered_match:
+            return registered_match
+
+    local = os.path.join(os.getcwd(), "silis.silisproj")
+    if os.path.isfile(local):
+        project_registry.register_project(local)
+        return local
+
+    if not project_arg:
+        recent = project_registry.get_most_recent_project()
+        if recent and recent.get("proj_file") and os.path.isfile(recent["proj_file"]):
+            print(f"[SILIS] Using most recent registered project: '{recent['name']}' at {recent['path']}")
+            return recent["proj_file"]
+
+    proj_dir = os.path.join(os.getcwd(), "projects")
+    if os.path.isdir(proj_dir):
+        proj_matches = glob.glob(os.path.join(proj_dir, "*", "*.silisproj"))
+        if proj_matches:
+            proj_matches.sort(key=os.path.getmtime, reverse=True)
+            chosen = proj_matches[0]
+            project_registry.register_project(chosen)
+            return os.path.abspath(chosen)
+
+    for d in os.listdir(os.getcwd()):
+        if d in [".git", "node_modules", "third-party", "venv", ".env"]:
+            continue
+        cand = os.path.join(os.getcwd(), d, "silis.silisproj")
+        if os.path.isfile(cand):
+            project_registry.register_project(cand)
+            return cand
+
+    return None
 
 
 class Project:
