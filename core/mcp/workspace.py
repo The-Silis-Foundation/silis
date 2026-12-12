@@ -251,6 +251,31 @@ def _collect_workspace_files(
     return out
 
 
+def truncate_log_payload(
+    text: Any,
+    max_lines: int = 40,
+    max_chars: int = 3000,
+    log_path: Optional[str] = None,
+) -> Tuple[str, bool]:
+    """Keep only the tail of verbose log/stdout/stderr text for compact MCP JSON responses."""
+    s = "" if text is None else str(text)
+    if not s:
+        return "", False
+    lines = s.splitlines()
+    truncated = False
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+        s = "\n".join(lines)
+        truncated = True
+    if len(s) > max_chars:
+        s = s[-max_chars:]
+        truncated = True
+    if truncated:
+        hint = f"; see {log_path}" if log_path else ""
+        s = f"... [truncated{hint}]\n" + s
+    return s, truncated
+
+
 # ---------------------------------------------------------------------------
 # Authoring Tool Implementations
 # ---------------------------------------------------------------------------
@@ -376,6 +401,161 @@ def handle_define_tb(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any
         "lint": lint_res,
         "gui_view": gv,
     }
+
+
+def handle_define_batch(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Atomically write & register multiple RTL/TB/SDC/UPF/IO files and optionally lint/simulate."""
+    files = args.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("define_batch requires a non-empty 'files' list.")
+
+    overwrite = bool(args.get("overwrite", True))
+    auto_format = bool(args.get("auto_format", True))
+    kind_dir_map = {
+        "rtl": "rtl",
+        "tb": "tb",
+        "sdc": "constr",
+        "upf": "power",
+        "io_config": "io",
+    }
+
+    staged: List[Dict[str, Any]] = []
+    for idx, item in enumerate(files):
+        if not isinstance(item, dict):
+            raise ValueError(f"define_batch files[{idx}] must be an object.")
+        raw_fn = item.get("filename") or item.get("path")
+        if not raw_fn or "content" not in item:
+            raise ValueError(f"define_batch files[{idx}] requires 'filename' (or 'path') and 'content'.")
+        kind = str(item.get("kind") or "rtl").lower()
+        if kind not in kind_dir_map:
+            raise ValueError(f"Unsupported kind '{kind}' in define_batch files[{idx}].")
+        base_dir = kind_dir_map[kind]
+        filename = _strip_subdir_prefix(str(raw_fn), base_dir)
+        subdir = _normalize_subdir(item.get("subdir") or "", base_dir)
+        rel_sub = os.path.join(base_dir, subdir) if subdir else base_dir
+        dest = jail_path(proj.root_dir, filename, subdir=rel_sub)
+        content = str(item["content"])
+        lang = _detect_lang(filename, item.get("language", "auto"))
+        if getattr(ctx, "remote_mode", False):
+            if kind in ("rtl", "tb") or str(dest).lower().endswith((".v", ".sv", ".vh", ".svh")):
+                from .security import validate_remote_hdl
+                validate_remote_hdl(content, filename=filename)
+            elif kind in ("sdc", "upf") or str(dest).lower().endswith((".tcl", ".sdc", ".upf")):
+                from .security import validate_remote_tcl
+                validate_remote_tcl(content, source=filename)
+        if auto_format and kind in ("rtl", "tb") and lang in ("verilog", "sv"):
+            from .verilog_fmt import format_verilog
+            content = format_verilog(content)
+        if not overwrite and os.path.exists(dest):
+            raise FileExistsError(f"File already exists and overwrite=False: {os.path.relpath(dest, proj.root_dir)}")
+        staged.append({"filename": filename, "kind": kind, "dest": dest, "content": content})
+
+    results: List[Dict[str, Any]] = []
+    written_paths: List[str] = []
+    for entry in staged:
+        dest = entry["dest"]
+        content = entry["content"]
+        kind = entry["kind"]
+        prev_txt = _read_prev_text_safe(dest)
+        wmeta = atomic_write_text(proj.root_dir, dest, content, overwrite=overwrite)
+        written_paths.append(dest)
+        if kind == "rtl":
+            proj.add_rtl(dest)
+        elif kind == "tb":
+            proj.add_tb(dest)
+        elif kind == "sdc":
+            proj.add_sdc(dest)
+        elif kind == "upf":
+            if hasattr(proj, "import_upf"):
+                proj.import_upf(dest, copy=False)
+            else:
+                proj.upf_file = dest
+                proj.save()
+        _notify_ide_file_edit(ctx, dest, content, _compute_diff_meta(prev_txt, content, "define_batch"))
+        results.append({
+            "filename": entry["filename"],
+            "rel_path": wmeta["rel_path"],
+            "kind": kind,
+            "bytes": wmeta["bytes"],
+            "status": "ok",
+        })
+
+    if args.get("top_module"):
+        proj.top_module = str(args["top_module"])
+        proj.save()
+    if args.get("top_tb") and hasattr(proj, "top_tb"):
+        proj.top_tb = str(args["top_tb"])
+        proj.save()
+
+    _auto_commit_mcp(
+        proj,
+        written_paths + ([getattr(proj, "proj_file", "")] if getattr(proj, "proj_file", "") else []),
+        f"mcp(rtl:define_batch): {len(results)} files",
+    )
+
+    out: Dict[str, Any] = {
+        "ok": True,
+        "status": "ok",
+        "count": len(results),
+        "files": results,
+        "top_module": getattr(proj, "top_module", None),
+        "top_tb": args.get("top_tb"),
+    }
+
+    if bool(args.get("lint", False)):
+        lint_files = list(getattr(proj, "rtl_files", []) or [])
+        lint_res = run_verilator_lint(
+            lint_files,
+            strict=bool(args.get("lint_strict", False)),
+            defines=args.get("defines"),
+            include_dirs=[proj.rtl_dir, proj.tb_dir],
+            cwd=proj.root_dir,
+        )
+        raw_trunc, _ = truncate_log_payload(lint_res.get("raw", ""), max_lines=40, max_chars=3000, log_path="reports/lint.log")
+        out["lint"] = {
+            "ok": bool(lint_res.get("ok")),
+            "error_count": len(lint_res.get("errors") or []),
+            "warning_count": len(lint_res.get("warnings") or []),
+            "errors": (lint_res.get("errors") or [])[:20],
+            "raw": raw_trunc,
+        }
+        if not lint_res.get("ok"):
+            out["ok"] = False
+
+    if bool(args.get("simulate", False)) and out["ok"]:
+        timeout_sec = max(5.0, min(600.0, float(args.get("timeout_sec", 120.0))))
+        trace_fmt = "vcd" if bool(args.get("trace", True)) else "none"
+        cov = bool(args.get("coverage", True))
+        sim_res = ctx._run_qt_backend(
+            lambda: pipe.simulate(trace_format=trace_fmt, coverage=cov, timeout_sec=timeout_sec)
+        )
+        sim_ok = bool(sim_res.get("ok", True)) if isinstance(sim_res, dict) else bool(sim_res)
+        rdir = getattr(proj, "reports_dir", None) or os.path.join(proj.root_dir, "reports")
+        os.makedirs(rdir, exist_ok=True)
+        sim_log = os.path.join(rdir, "sim.log")
+        with open(sim_log, "w", encoding="utf-8") as sf:
+            if isinstance(sim_res, dict):
+                sf.write(str(sim_res.get("stdout") or "") + "\n" + str(sim_res.get("stderr") or ""))
+            else:
+                sf.write(str(sim_res or ""))
+        if isinstance(sim_res, dict):
+            compact_sim = dict(sim_res)
+            if "stdout" in compact_sim:
+                compact_sim["stdout"], _ = truncate_log_payload(compact_sim["stdout"], log_path="reports/sim.log")
+            if "stderr" in compact_sim:
+                compact_sim["stderr"], _ = truncate_log_payload(compact_sim["stderr"], log_path="reports/sim.log")
+            compact_sim["log_path"] = "reports/sim.log"
+        else:
+            compact_sim = {"ok": sim_ok, "log_path": "reports/sim.log"}
+        vcds = proj.get_vcd_files() if hasattr(proj, "get_vcd_files") else []
+        out["simulation"] = compact_sim
+        out["waveforms"] = [os.path.relpath(v, os.path.realpath(proj.root_dir)) for v in vcds]
+        if not sim_ok:
+            out["ok"] = False
+
+    gv = ctx._route_gui(0, "editor", artifact_path=written_paths[0] if written_paths else None)
+    out["gui_view"] = gv
+    return out
 
 
 def handle_define_sdc(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -751,6 +931,55 @@ def handle_workspace_file(ctx: Any, proj: Any, args: Dict[str, Any]) -> Dict[str
         _notify_ide_file_edit(ctx, target, content, _compute_diff_meta(prev_txt, content, "workspace.write"))
         _auto_commit_mcp(proj, [target, getattr(proj, "proj_file", "")], f"mcp(workspace:write): {rel_written}")
         return {"ok": True, "action": "write", "file": wmeta}
+
+    if action == "write_batch":
+        files = args.get("files")
+        if not isinstance(files, list) or not files:
+            raise ValueError("write_batch requires a non-empty 'files' list of {path, content} objects.")
+        overwrite = bool(args.get("overwrite", True))
+        register = bool(args.get("register", True))
+        staged_ws: List[Tuple[str, str, str]] = []
+        for idx, item in enumerate(files):
+            if not isinstance(item, dict) or not item.get("path") or "content" not in item:
+                raise ValueError(f"write_batch files[{idx}] requires 'path' and 'content'.")
+            raw_p = str(item["path"]).replace("\\", "/")
+            for _pfx in ("rtl", "tb", "constraints", "constr", "macros"):
+                if raw_p.startswith(f"{_pfx}/{_pfx}/"):
+                    raw_p = f"{_pfx}/" + _strip_subdir_prefix(raw_p, _pfx)
+            target = jail_path(proj.root_dir, raw_p)
+            content = str(item["content"])
+            if getattr(ctx, "remote_mode", False):
+                low_p = str(target).lower()
+                if low_p.endswith((".tcl", ".sdc", ".upf")):
+                    from .security import validate_remote_tcl
+                    validate_remote_tcl(content, source=raw_p)
+                elif low_p.endswith((".v", ".sv", ".vh", ".svh")):
+                    from .security import validate_remote_hdl
+                    validate_remote_hdl(content, filename=raw_p)
+            if not overwrite and os.path.exists(target):
+                raise FileExistsError(f"File already exists and overwrite=False: {os.path.relpath(target, proj.root_dir)}")
+            staged_ws.append((raw_p, target, content))
+
+        written_rels: List[str] = []
+        written_abs: List[str] = []
+        for _, target, content in staged_ws:
+            prev_txt = _read_prev_text_safe(target)
+            wmeta = atomic_write_text(proj.root_dir, target, content, overwrite=overwrite)
+            rel_written = wmeta["rel_path"].replace("\\", "/")
+            written_rels.append(rel_written)
+            written_abs.append(target)
+            if register and rel_written.lower().endswith((".v", ".sv", ".vh", ".svh")):
+                if rel_written.startswith("rtl/") or rel_written.startswith("source/"):
+                    proj.add_rtl(target)
+                elif rel_written.startswith("tb/"):
+                    proj.add_tb(target)
+            _notify_ide_file_edit(ctx, target, content, _compute_diff_meta(prev_txt, content, "workspace.write_batch"))
+        _auto_commit_mcp(
+            proj,
+            written_abs + ([getattr(proj, "proj_file", "")] if getattr(proj, "proj_file", "") else []),
+            f"mcp(workspace:write_batch): {len(written_rels)} files",
+        )
+        return {"ok": True, "status": "ok", "action": "write_batch", "written": written_rels, "count": len(written_rels)}
 
     if action == "move":
         src_p = jail_path(proj.root_dir, args["src"])

@@ -512,6 +512,13 @@ class SilisMCPContext:
             import sys, traceback
             traceback.print_exc(file=sys.stderr)
             fs_val = {"pdk": getattr(proj, "pdk", None) if proj else None, "phase": "error", "error": str(fs_exc), "unsupported_for_pdk": []}
+        if isinstance(data, dict):
+            from .workspace import truncate_log_payload
+            _lp = data.get("log_path")
+            for _k in ("stdout", "stderr", "raw", "log"):
+                _v = data.get(_k)
+                if isinstance(_v, str) and (len(_v) > 3000 or _v.count("\n") > 40):
+                    data[_k], _ = truncate_log_payload(_v, max_lines=40, max_chars=3000, log_path=_lp)
         return {
             "ok": ok,
             "tool": tool,
@@ -2592,6 +2599,111 @@ class SilisMCPContext:
             pm_args["action"] = "load"
             res = self._t_project_manage(pm_args)
             return self._canonical_envelope("project", act, t0, data=self._strip_legacy_meta(res))
+        if act == "clone":
+            import shutil as _shutil
+            from core.sdk.project import Project
+            from core.pdkmanagers.pdk.manager import SSAForge as _SSA
+
+            src_arg = args.get("src_path") or args.get("src_name")
+            if src_arg:
+                src_s = str(src_arg)
+                if self.remote_mode and self.remote_workspace_root:
+                    from .security import ensure_inside_remote_workspace
+                    if os.path.isabs(src_s) or os.sep in src_s or src_s.startswith("."):
+                        src_dir = ensure_inside_remote_workspace(src_s, self.remote_workspace_root)
+                    else:
+                        src_dir = ensure_inside_remote_workspace(os.path.join(self.remote_workspace_root, src_s), self.remote_workspace_root)
+                elif os.path.isdir(src_s):
+                    src_dir = os.path.abspath(src_s)
+                else:
+                    src_dir = os.path.join(os.path.expanduser("~"), "silis_projects", src_s)
+            elif self._project is not None:
+                src_dir = self._project.root_dir
+            else:
+                raise ValueError("project(action='clone') requires 'src_path' or 'src_name' (or an active project).")
+            if not os.path.isdir(src_dir):
+                raise FileNotFoundError(f"Source project directory not found: {src_dir}")
+
+            src_proj = Project(src_dir)
+            target_pdk = str(args.get("pdk") or src_proj.pdk or "sky130A")
+            src_name = getattr(src_proj, "name", os.path.basename(src_dir))
+            target_name = str(args.get("name") or f"{src_name}_{target_pdk}")
+            raw_loc = args.get("location") or args.get("loc") or args.get("path")
+            if self.remote_mode and self.remote_workspace_root:
+                from .security import ensure_inside_remote_workspace
+                if not raw_loc:
+                    raw_loc = os.path.join(self.remote_workspace_root, target_name)
+                raw_loc = ensure_inside_remote_workspace(str(raw_loc), self.remote_workspace_root)
+            elif not raw_loc:
+                safe_base = os.path.join(os.path.expanduser("~"), "silis_projects")
+                os.makedirs(safe_base, exist_ok=True)
+                raw_loc = os.path.join(safe_base, target_name)
+
+            dst_proj = Project.create(
+                name=target_name,
+                top=args.get("top") or args.get("top_module") or getattr(src_proj, "top_module", "top"),
+                pdk=target_pdk,
+                loc=raw_loc,
+            )
+            # Clear default scaffold stubs before cloning source directories
+            for stub_list_attr in ("rtl_files", "tb_files", "sdc_files"):
+                for sp in list(getattr(dst_proj, stub_list_attr, []) or []):
+                    if os.path.isfile(sp):
+                        try:
+                            os.remove(sp)
+                        except Exception:
+                            pass
+                setattr(dst_proj, stub_list_attr, [])
+            dst_proj.save()
+
+            include_dirs = list(args.get("include_dirs") or ["rtl", "tb", "constr", "io"])
+            excluded = {"results", "reports", "obj_dir", "netlist", "checkpoints", ".git", "__pycache__"}
+            copied_files: List[str] = []
+            for dname in include_dirs:
+                d_clean = str(dname).strip().strip("/\\")
+                if not d_clean or d_clean in excluded or ".." in d_clean:
+                    continue
+                s_sub = os.path.join(src_dir, d_clean)
+                d_sub = os.path.join(dst_proj.root_dir, d_clean)
+                if not os.path.isdir(s_sub):
+                    continue
+                for cur, dirs, fns in os.walk(s_sub, followlinks=False):
+                    dirs[:] = [dn for dn in sorted(dirs) if dn not in excluded]
+                    for fn in sorted(fns):
+                        src_f = os.path.join(cur, fn)
+                        rel_in_sub = os.path.relpath(src_f, s_sub)
+                        dst_f = os.path.join(d_sub, rel_in_sub)
+                        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                        _shutil.copy2(src_f, dst_f)
+                        rel_dst = os.path.relpath(dst_f, dst_proj.root_dir).replace("\\", "/")
+                        copied_files.append(rel_dst)
+                        low_f = fn.lower()
+                        if d_clean == "rtl" and low_f.endswith((".v", ".sv", ".vh", ".svh")):
+                            dst_proj.add_rtl(dst_f)
+                        elif d_clean == "tb" and low_f.endswith((".v", ".sv", ".vh", ".svh")):
+                            dst_proj.add_tb(dst_f)
+                        elif d_clean == "constr" and low_f.endswith(".sdc"):
+                            dst_proj.add_sdc(dst_f)
+
+            with self._lock:
+                self._bind_project(dst_proj.root_dir)
+            try:
+                from core.sdk.project_git import ensure_project_repo
+                ensure_project_repo(dst_proj.root_dir)
+            except Exception:
+                pass
+            self._sync_ide_project(dst_proj.root_dir, dst_proj.pdk)
+            _pdk_ctx = _SSA.get_pdk_context(dst_proj.pdk)
+            payload: Dict[str, Any] = {
+                "project": dst_proj.to_dict(),
+                "cloned_from": src_dir,
+                "copied_files": copied_files,
+                "count": len(copied_files),
+                **self._project_hygiene_meta(dst_proj),
+            }
+            if _pdk_ctx:
+                payload["pdk_context"] = _pdk_ctx
+            return self._canonical_envelope("project", act, t0, data=payload)
         if act == "checkpoint_save":
             res = self._t_checkpoint({"action": "save", "tag": args.get("tag", "stage")})
             return self._canonical_envelope("project", act, t0, data=self._strip_legacy_meta(res))
@@ -2676,7 +2788,7 @@ class SilisMCPContext:
         t0 = time.time()
         act = args["action"]
         proj, _ = self._require_project()
-        if act in ("write", "patch", "delete", "move"):
+        if act in ("write", "write_batch", "patch", "delete", "move"):
             import uuid as _uuid
             _lock_owner = f"sync_ws_{_uuid.uuid4().hex[:8]}"
             self.jobs.acquire_project_lock(proj.root_dir, _lock_owner, f"workspace_{act}", wait_timeout=5.0)
@@ -2692,7 +2804,7 @@ class SilisMCPContext:
         t0 = time.time()
         act = args["action"]
         proj, pipe = self._require_project()
-        if act in ("lint", "simulate", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"):
+        if act in ("lint", "simulate", "patch_and_sim", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"):
             res = handle_rtl_verify(self, proj, pipe, args)
             if act == "simulate":
                 return self._canonical_envelope("rtl", act, t0, data={"job": res})
@@ -2721,6 +2833,9 @@ class SilisMCPContext:
                 res = handle_define_rtl(self, proj, args)
             elif act == "define_tb":
                 res = handle_define_tb(self, proj, args)
+            elif act == "define_batch":
+                from .workspace import handle_define_batch
+                res = handle_define_batch(self, proj, pipe, args)
             else:
                 raise ValueError(f"Unsupported rtl action '{act}'.")
             gv = res.pop("gui_view", None)
@@ -2962,30 +3077,29 @@ class SilisMCPContext:
 
         tools = {
             # --- 10 Canonical Tools (exposed in tools/list) ---
-            "pdk": ("Manage Silicon PDKs via SSA: list, sync, install, or verify PDK installations.", _obj({
+            "pdk": ("Manage PDKs via SSA (list, sync, install, verify).", _obj({
                 "action": {"type": "string", "enum": ["list", "sync", "install", "verify"]},
                 "pdk_name": {"type": "string"}, "pdk": {"type": "string"}, "remote": {"type": "boolean"},
                 "set_default": {"type": "boolean"}, "shallow": {"type": "boolean"},
             }, ["action"]), self._c_pdk),
-            "project": ("Manage Silis ASIC projects, DB checkpoints, and auto-maintained project Git history (list, create, open, register, checkpoint_save, checkpoint_restore, checkpoint_list, git_status, git_log, git_diff, git_restore, git_checkpoint).", _obj({
-                "action": {"type": "string", "enum": ["list", "create", "open", "register", "checkpoint_save", "checkpoint_restore", "checkpoint_list", "git_status", "git_log", "git_diff", "git_restore", "git_checkpoint"]},
-                "name": {"type": "string"}, "path": {"type": "string"},
-                "paths": {"type": "array", "items": {"type": "string"}},
+            "project": ("Manage projects, cloning, checkpoints, and git history.", _obj({
+                "action": {"type": "string", "enum": ["list", "create", "open", "clone", "register", "checkpoint_save", "checkpoint_restore", "checkpoint_list", "git_status", "git_log", "git_diff", "git_restore", "git_checkpoint"]},
+                "name": {"type": "string"}, "path": {"type": "string"}, "paths": {"type": "array", "items": {"type": "string"}},
+                "src_path": {"type": "string"}, "src_name": {"type": "string"},
+                "include_dirs": {"type": "array", "items": {"type": "string"}},
                 "top": {"type": "string"}, "top_module": {"type": "string"},
                 "pdk": {"type": "string"}, "loc": {"type": "string"}, "location": {"type": "string"},
                 "scaffold_template": {"type": "boolean"},
-                "rtl": {"type": "array", "items": {"type": "string"}},
-                "tb": {"type": "array", "items": {"type": "string"}},
-                "sdc": {"type": "array", "items": {"type": "string"}},
-                "macros": {"type": "array", "items": {"type": "string"}},
-                "tag": {"type": "string"},
-                "limit": {"type": "integer"}, "rev": {"type": "string"}, "rev2": {"type": "string"},
+                "rtl": {"type": "array", "items": {"type": "string"}}, "tb": {"type": "array", "items": {"type": "string"}},
+                "sdc": {"type": "array", "items": {"type": "string"}}, "macros": {"type": "array", "items": {"type": "string"}},
+                "tag": {"type": "string"}, "limit": {"type": "integer"}, "rev": {"type": "string"}, "rev2": {"type": "string"},
                 "label": {"type": "string"}, "max_lines": {"type": "integer"},
             }, ["action"]), self._c_project),
-            "workspace": ("Jailed shell-free workspace file & AST operations: tree, list, read, write, patch, move, search, stat, delete, read_ast, read_symbol.", _obj({
-                "action": {"type": "string", "enum": ["tree", "list", "read", "write", "patch", "move", "search", "stat", "delete", "read_ast", "read_symbol"]},
+            "workspace": ("Jailed workspace file & AST ops (tree, list, read, write, write_batch, patch, move, search, stat, delete, read_ast, read_symbol).", _obj({
+                "action": {"type": "string", "enum": ["tree", "list", "read", "write", "write_batch", "patch", "move", "search", "stat", "delete", "read_ast", "read_symbol"]},
                 "path": {"type": "string"}, "subdir": {"type": "string"}, "glob": {"type": "string"},
                 "content": {"type": "string"}, "overwrite": {"type": "boolean"}, "encoding": {"type": "string"},
+                "files": {"type": "array", "items": _obj({"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"])},
                 "src": {"type": "string"}, "dst": {"type": "string"},
                 "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"},
                 "max_depth": {"type": "integer"}, "include_artifacts": {"type": "boolean"},
@@ -3002,35 +3116,29 @@ class SilisMCPContext:
                 "symbol": {"type": "string"},
                 "kind": {"type": "string", "enum": ["any", "module", "function", "task", "always", "instance", "typedef", "param", "package", "interface"]},
             }, ["action"]), self._c_workspace),
-            "rtl": ("Author RTL/TB sources, run Verilator lint/simulation, or probe VCD/FST waveforms (define_rtl, define_tb, import_local, lint, simulate, probe_waves).", _obj({
-                "action": {"type": "string", "enum": ["define_rtl", "define_tb", "import_local", "lint", "simulate", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
-                "filename": {"type": "string"}, "content": {"type": "string"},
-                "subdir": {"type": "string"},
+            "rtl": ("Author RTL/TB sources (define_rtl, define_tb, define_batch, import_local) or run lint/sim/patch_and_sim. Use rtl_verify for waveform probing.", _obj({
+                "action": {"type": "string", "enum": ["define_rtl", "define_tb", "define_batch", "import_local", "lint", "simulate", "patch_and_sim"]},
+                "filename": {"type": "string"}, "content": {"type": "string"}, "path": {"type": "string"}, "subdir": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "object"}},
                 "language": {"type": "string", "enum": ["auto", "verilog", "sv", "vhdl"]},
-                "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"},
-                "lint": {"type": "boolean"}, "lint_strict": {"type": "boolean"},
-                "auto_format": {"type": "boolean"},
-                "defines": {"type": "object"}, "include_dirs": {"type": "array", "items": {"type": "string"}},
+                "register": {"type": "boolean"}, "set_top": {"type": "boolean"}, "top_module": {"type": "string"}, "top_tb": {"type": "string"},
+                "lint": {"type": "boolean"}, "lint_strict": {"type": "boolean"}, "simulate": {"type": "boolean"},
+                "auto_format": {"type": "boolean"}, "defines": {"type": "object"}, "include_dirs": {"type": "array", "items": {"type": "string"}},
                 "overwrite": {"type": "boolean"}, "return_ast_summary": {"type": "boolean"},
                 "check_dump": {"type": "boolean"}, "check_finish": {"type": "boolean"},
                 "kind": {"type": "string", "enum": ["rtl", "tb", "sdc", "upf", "io_config", "macro"]},
                 "paths": {"type": "array", "items": {"type": "string"}},
                 "macro_name": {"type": "string"}, "lef": {"type": "string"}, "lib": {"type": "string"}, "gds": {"type": "string"},
-                "files": {"type": "array", "items": {"type": "string"}}, "strict": {"type": "boolean"},
-                "top_tb": {"type": "string"}, "plusargs": {"type": "array", "items": {"type": "string"}},
+                "edits": {"type": "array", "items": _obj({"old_text": {"type": "string"}, "new_text": {"type": "string"}}, ["old_text", "new_text"])},
+                "old_text": {"type": "string"}, "new_text": {"type": "string"}, "replace_all": {"type": "boolean"},
+                "strict": {"type": "boolean"}, "plusargs": {"type": "array", "items": {"type": "string"}},
                 "timeout_sec": {"type": "number"}, "wait_seconds": {"type": "number"},
                 "trace": {"type": "boolean"}, "coverage": {"type": "boolean"},
-                "vcd_path": {"type": "string"}, "wave_path": {"type": "string"},
                 "signals": {"type": "array", "items": {"type": "string"}},
-                "trigger": {"type": "string"}, "window_before": {"type": "integer"}, "window_after": {"type": "integer"},
-                "t_start": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                "t_end": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
-                "max_events": {"type": "integer"}, "radix": {"type": "string", "enum": ["hex", "bin", "dec", "signed"]},
                 "checks": {"type": "array", "items": {"type": "object"}},
             }, ["action"]), self._c_rtl),
             "constraints": (
-                "Author & validate design constraints: define_sdc (IEEE 1497 SDC), write_upf (IEEE 1801 UPF), or write_pin_config "
-                "(Silis pin_order.cfg syntax: '#NORTH', '#SOUTH', '#EAST', '#WEST' headers with one pin/regex per line, optional '# @bus_sort', '# @min_distance <um>').",
+                "Author & validate SDC, UPF, or pin_order.cfg (#NORTH/#SOUTH/#EAST/#WEST).",
                 _obj({
                     "action": {"type": "string", "enum": ["define_sdc", "write_upf", "write_pin_config"]},
                     "filename": {"type": "string"}, "content": {"type": "string"}, "overwrite": {"type": "boolean"},
@@ -3056,11 +3164,13 @@ class SilisMCPContext:
                     "validate_directives": {"type": "boolean"}, "validate_against_ports": {"type": "boolean"}, "stage_into_io": {"type": "boolean"},
                 }, ["action"]), self._c_constraints,
             ),
-            "rtl_verify": ("Unified Verilator lint, simulation, and VCD/FST waveform debugger (probe_waves, wave_signals, wave_sample, wave_find, wave_window, wave_assert).", _obj({
-                "action": {"type": "string", "enum": ["lint", "simulate", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
+            "rtl_verify": ("Verilator lint, simulation, patch_and_sim, and VCD/FST waveform debugger.", _obj({
+                "action": {"type": "string", "enum": ["lint", "simulate", "patch_and_sim", "probe_waves", "wave_signals", "wave_sample", "wave_find", "wave_window", "wave_assert"]},
+                "path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"},
+                "edits": {"type": "array", "items": _obj({"old_text": {"type": "string"}, "new_text": {"type": "string"}}, ["old_text", "new_text"])},
+                "replace_all": {"type": "boolean"},
                 "vcd_path": {"type": "string"}, "trigger": {"type": "string"},
-                "window_before": {"type": "integer"}, "window_after": {"type": "integer"},
-                "max_events": {"type": "integer"},
+                "window_before": {"type": "integer"}, "window_after": {"type": "integer"}, "max_events": {"type": "integer"},
                 "files": {"type": "array", "items": {"type": "string"}}, "strict": {"type": "boolean"},
                 "defines": {"type": "object"}, "top_tb": {"type": "string"},
                 "plusargs": {"type": "array", "items": {"type": "string"}},
@@ -3078,26 +3188,18 @@ class SilisMCPContext:
                 "t_end": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
                 "occurrence": {"type": "string", "enum": ["first", "last", "all"]},
                 "limit": {"type": "integer"}, "clock": {"type": "string"},
-                "context_signals": {"type": "array", "items": {"type": "string"}},
-                "context_cycles": {"type": "integer"},
+                "context_signals": {"type": "array", "items": {"type": "string"}}, "context_cycles": {"type": "integer"},
                 "max_rows": {"type": "integer"}, "changes_only": {"type": "boolean"},
-                "checks": {
-                    "type": "array",
-                    "description": "Assertions for wave_assert: each item has 'signal', 'expect' (or alias 'value'), and 'at_time' or 'after_edge'.",
-                    "items": {"type": "object"},
-                },
+                "checks": {"type": "array", "items": {"type": "object"}},
             }, ["action"]), self._c_rtl_verify),
             "fps": (
-                "Declarative Floorplan Synthesis (FullFlowConfig + silis_fp.tcl): declare full/tab spec, auto_plan (deterministic macro + UPF domain legalizer), inspect config, emit_tcl, "
-                "write_tcl (Silis FP Tcl directives: initialize_floorplan, create_fence, create_region, place_pins, add_global_connection, "
-                "define_pdn_grid, add_pdn_ring, add_pdn_stripe, tapcell), or query budget (density|core_budget|domain_util|fence_region|spatial).",
+                "Declarative Floorplan Synthesis: declare, auto_plan, inspect, emit_tcl, write_tcl, or budget.",
                 _obj({
                     "action": {"type": "string", "enum": ["declare", "inspect", "emit_tcl", "write_tcl", "budget", "auto_plan"]},
                     "section": {"type": "string", "enum": ["all", "floorplan", "io", "power", "pdn", "stages"]},
                     "spec": {"type": "object"}, "dry_run": {"type": "boolean"},
                     "mode": {"type": "string", "enum": ["auto", "chip", "block"]},
-                    "target_util": {"type": "number"}, "apply": {"type": "boolean"},
-                    "pad_ring_margin": {"type": "number"},
+                    "target_util": {"type": "number"}, "apply": {"type": "boolean"}, "pad_ring_margin": {"type": "number"},
                     "target": {"type": "string", "enum": ["fp", "place", "cts", "route", "fill", "dft"]},
                     "content": {"type": "string"},
                     "kind": {"type": "string", "enum": ["density", "core_budget", "domain_util", "fence_region", "spatial"]},
@@ -3114,22 +3216,19 @@ class SilisMCPContext:
                     "min_channel_gap": {"type": "number"},
                 }, ["action"]), self._c_fps,
             ),
-            "flow": ("Execute PnR & signoff pipeline jobs: run steps, wait/status/cancel/list_jobs, or drc_verify.", _obj({
+            "flow": ("Run PnR & signoff pipeline jobs, wait/status/cancel/list_jobs, or drc_verify.", _obj({
                 "action": {"type": "string", "enum": ["run", "wait", "status", "cancel", "list_jobs", "drc_verify"]},
                 "steps": {"type": "array", "items": {"type": "string", "enum": _flow_step_enum}},
                 "wait_seconds": {"type": "number"}, "async_mode": {"type": "boolean"}, "step_options": {"type": "object"},
-                "fill_masters": {"type": "array", "items": {"type": "string"}, "description": "Optional explicit list of filler/decap cell masters for step 'fill'."},
-                "insert_decap": {"type": "boolean", "description": "Whether to insert decap cells during step 'fill' (default True)."},
+                "fill_masters": {"type": "array", "items": {"type": "string"}},
+                "insert_decap": {"type": "boolean"},
                 "job_id": {"type": "string"}, "timeout_s": {"type": "number"}, "tail_lines": {"type": "integer"},
                 "stage": {"type": "string"}, "allow_unplaced": {"type": "boolean"},
-                "macro_name": {"type": "string", "description": "Optional OpenRAM or export_macro target name."},
-                "word_size": {"type": "integer", "description": "OpenRAM word width in bits (e.g. 32)."},
-                "num_words": {"type": "integer", "description": "OpenRAM word depth (e.g. 256 for 1 KB at 32-bit, 128 for 512 B at 32-bit)."},
-                "write_size": {"type": "integer", "description": "OpenRAM write mask granularity in bits (default 8)."},
-                "num_rw_ports": {"type": "integer", "description": "OpenRAM read/write ports (default 1)."},
+                "macro_name": {"type": "string"}, "word_size": {"type": "integer"}, "num_words": {"type": "integer"},
+                "write_size": {"type": "integer"}, "num_rw_ports": {"type": "integer"},
                 "num_r_ports": {"type": "integer"}, "num_w_ports": {"type": "integer"},
             }, ["action"]), self._c_flow),
-            "debug": ("Inspect QoR, netlist hierarchy, universal stage log scans, architecture/area audits, EDA error codes, and DefInspector physical DEF checks.", _obj({
+            "debug": ("Inspect QoR, netlist, stage logs, area audit, error codes, and DEF checks.", _obj({
                 "action": {"type": "string", "enum": [
                     "scan_log", "arch_audit",
                     "qor", "netlist", "decode_error",

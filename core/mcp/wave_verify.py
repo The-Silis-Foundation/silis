@@ -302,8 +302,12 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
                 ctx._run_gui(lambda _m=markers_to_push: ctx.ide.on_mcp_diagnostics(_m), wait=False)
         except Exception:
             pass
+        res = dict(res)
+        if "raw" in res:
+            res["raw"], _ = truncate_log_payload(res["raw"], max_lines=40, max_chars=3000, log_path="reports/lint.log")
+        res["log_path"] = "reports/lint.log"
         gv = ctx._route_gui(0, "log")
-        return {"ok": res["ok"], "action": "lint", "lint": res, "gui_view": gv}
+        return {"ok": res["ok"], "action": "lint", "lint": res, "log_path": "reports/lint.log", "gui_view": gv}
 
     if action == "simulate":
         if getattr(ctx, "remote_mode", False):
@@ -396,15 +400,156 @@ def handle_rtl_verify(ctx: Any, proj: Any, pipe: Any, args: Dict[str, Any]) -> D
                     elif hasattr(ctx.ide, "open_file_in_editor"):
                         ctx._run_gui(lambda _rp=rep_md_path: ctx.ide.open_file_in_editor(_rp), wait=False)
             gv = ctx._route_gui(0, "verif", artifact_path=vcds[0] if vcds else None)
+            compact_sim = sim_res
+            if isinstance(sim_res, dict):
+                from .workspace import truncate_log_payload
+                compact_sim = dict(sim_res)
+                if "stdout" in compact_sim:
+                    compact_sim["stdout"], _ = truncate_log_payload(compact_sim["stdout"], max_lines=40, max_chars=3000, log_path="reports/sim.log")
+                if "stderr" in compact_sim:
+                    compact_sim["stderr"], _ = truncate_log_payload(compact_sim["stderr"], max_lines=40, max_chars=3000, log_path="reports/sim.log")
+                compact_sim["log_path"] = "reports/sim.log"
             return {
                 "ok": True,
                 "action": "simulate",
-                "simulation": sim_res,
+                "simulation": compact_sim,
+                "log_path": "reports/sim.log",
                 "waveforms": [os.path.relpath(v, os.path.realpath(proj.root_dir)) for v in vcds],
                 "gui_view": gv,
             }
 
         return ctx._submit_qt_job("rtl_verify_sim", _run, wait_seconds=wait_s)
+
+    if action == "patch_and_sim":
+        import uuid as _uuid
+        from .workspace import handle_workspace_file, truncate_log_payload
+
+        if not args.get("path"):
+            raise ValueError("patch_and_sim requires 'path' and ('edits' or 'old_text'/'new_text').")
+        if getattr(ctx, "remote_mode", False):
+            from .security import sanitize_cli_args
+            sanitize_cli_args(args.get("plusargs"), label="plusargs")
+
+        timeout_sec = max(5.0, min(600.0, float(args.get("timeout_sec", 120.0))))
+        trace_fmt = "vcd" if bool(args.get("trace", True)) else "none"
+        cov = bool(args.get("coverage", True))
+        _lock_owner = f"sync_ps_{_uuid.uuid4().hex[:8]}"
+        jobs = getattr(ctx, "jobs", None)
+        if jobs is not None:
+            jobs.acquire_project_lock(proj.root_dir, _lock_owner, "rtl_patch_and_sim", wait_timeout=5.0)
+        try:
+            patch_res = handle_workspace_file(ctx, proj, {
+                "action": "patch",
+                "path": args["path"],
+                "edits": args.get("edits"),
+                "old_text": args.get("old_text"),
+                "new_text": args.get("new_text"),
+                "replace_all": bool(args.get("replace_all", False)),
+                "expected_sha256": args.get("expected_sha256"),
+            })
+            abs_files = _filter_default_lint_files(proj)
+            lint_res = run_verilator_lint(
+                abs_files,
+                strict=bool(args.get("strict", False)),
+                defines=args.get("defines"),
+                include_dirs=[proj.rtl_dir, proj.tb_dir],
+                cwd=proj.root_dir,
+            )
+            if not lint_res.get("ok"):
+                raw_trunc, _ = truncate_log_payload(lint_res.get("raw", ""), max_lines=40, max_chars=3000, log_path="reports/lint.log")
+                return {
+                    "ok": False,
+                    "action": "patch_and_sim",
+                    "patched": patch_res.get("file", {}).get("rel_path", args["path"]),
+                    "lint": {
+                        "ok": False,
+                        "errors": (lint_res.get("errors") or [])[:20],
+                        "raw": raw_trunc,
+                    },
+                    "errors": (lint_res.get("errors") or [])[:20],
+                    "log_tail": raw_trunc.splitlines()[-60:],
+                    "log_path": "reports/lint.log",
+                }
+
+            sim_res = ctx._run_qt_backend(
+                lambda: pipe.simulate(trace_format=trace_fmt, coverage=cov, timeout_sec=timeout_sec)
+            )
+            sim_ok = bool(sim_res.get("ok", True)) if isinstance(sim_res, dict) else bool(sim_res)
+            rdir = getattr(proj, "reports_dir", None) or os.path.join(proj.root_dir, "reports")
+            os.makedirs(rdir, exist_ok=True)
+            sim_log = os.path.join(rdir, "sim.log")
+            if isinstance(sim_res, dict):
+                full_log = (str(sim_res.get("stdout") or "") + "\n" + str(sim_res.get("stderr") or "")).strip()
+            else:
+                full_log = str(sim_res or "").strip()
+            with open(sim_log, "w", encoding="utf-8") as sf:
+                sf.write(full_log + "\n")
+
+            log_lines = [ln for ln in full_log.splitlines() if ln.strip()]
+            log_tail = log_lines[-60:]
+            err_lines = [
+                ln for ln in log_lines
+                if any(tok in ln for tok in ("%Error", "ERROR", "FAIL", "Assertion", "Fatal"))
+            ][-20:]
+            if not sim_ok and not err_lines:
+                err_lines = log_tail[-10:]
+
+            compact_sim: Dict[str, Any]
+            if isinstance(sim_res, dict):
+                compact_sim = dict(sim_res)
+                if "stdout" in compact_sim:
+                    compact_sim["stdout"], _ = truncate_log_payload(compact_sim["stdout"], log_path="reports/sim.log")
+                if "stderr" in compact_sim:
+                    compact_sim["stderr"], _ = truncate_log_payload(compact_sim["stderr"], log_path="reports/sim.log")
+                compact_sim["log_path"] = "reports/sim.log"
+            else:
+                compact_sim = {"ok": sim_ok, "log_path": "reports/sim.log"}
+
+            vcds = proj.get_vcd_files() if hasattr(proj, "get_vcd_files") else []
+            wave_sample = None
+            check_results = None
+            if vcds and (not sim_ok or args.get("signals") or args.get("checks")):
+                try:
+                    tracker = _load_tracker(vcds[0])
+                    _, t_max = _all_times_ps(tracker)
+                    radix = args.get("radix", "hex")
+                    sig_list = list(args.get("signals") or [])
+                    if sig_list:
+                        wave_sample = {"at_time_ps": t_max, "values": _sample_at(tracker, sig_list, t_max, radix=radix)}
+                    if args.get("checks"):
+                        chk_out = []
+                        for chk in args["checks"]:
+                            sig = chk.get("signal")
+                            t_chk = int(chk.get("at_time", t_max))
+                            exp = chk.get("expect", chk.get("value"))
+                            got_map = _sample_at(tracker, [sig], t_chk, radix=radix) if sig else {}
+                            got_v = got_map.get(sig)
+                            chk_out.append({"signal": sig, "at_time_ps": t_chk, "expect": exp, "got": got_v, "pass": str(got_v) == str(exp)})
+                        check_results = chk_out
+                except Exception:
+                    pass
+
+            gv = ctx._route_gui(0, "verif", artifact_path=vcds[0] if vcds else None)
+            out_ps: Dict[str, Any] = {
+                "ok": sim_ok,
+                "action": "patch_and_sim",
+                "patched": patch_res.get("file", {}).get("rel_path", args["path"]),
+                "lint": {"ok": True, "error_count": 0, "warning_count": len(lint_res.get("warnings") or [])},
+                "simulation": compact_sim,
+                "errors": err_lines,
+                "log_tail": log_tail,
+                "log_path": "reports/sim.log",
+                "waveforms": [os.path.relpath(v, os.path.realpath(proj.root_dir)) for v in vcds],
+                "gui_view": gv,
+            }
+            if wave_sample is not None:
+                out_ps["wave_sample"] = wave_sample
+            if check_results is not None:
+                out_ps["checks"] = check_results
+            return out_ps
+        finally:
+            if jobs is not None:
+                jobs.release_project_lock(proj.root_dir, _lock_owner)
 
     # Waveform inspection actions
     vcd_path = _resolve_wave_path(proj, args.get("vcd_path") or args.get("wave_path"))
