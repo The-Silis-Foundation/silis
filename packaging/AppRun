@@ -43,6 +43,7 @@ export QT_ACCESSIBILITY=0
 
 # 2. Standalone Python Selection & Environment Isolation
 export PYTHONNOUSERSITE=1
+export PYTHONDONTWRITEBYTECODE=1
 if [ -d "$APPDIR/opt/python" ]; then
     export PYTHONHOME="$APPDIR/opt/python"
     export PYTHON_BIN="$APPDIR/opt/python/bin/python3"

@@ -557,13 +557,21 @@ class PDKSetupAgent:
         res: Dict[str, Any] = {"pdk": pdk_id, "status": "VERIFIED", "root": str(active_root), "openroad_ok": False, "yosys_ok": False}
         if not deep:
             return res
-        repo_root = Path(__file__).resolve().parents[4]
+        silis_root = Path(__file__).resolve().parents[3]
+        repo_root = silis_root.parent
+        appdir = Path(os.environ["APPDIR"]) if os.environ.get("APPDIR") else None
+
         def _resolve_cad_bin(name: str) -> Path:
-            for cand in (
+            cands = []
+            if appdir is not None:
+                cands.append(appdir / "third-party" / "bin" / name)
+            cands.extend([
+                silis_root / "third-party" / "bin" / name,
                 repo_root / "silis" / "third-party" / "bin" / name,
                 repo_root / "third-party" / "bin" / name,
                 self.home / "bin" / name,
-            ):
+            ])
+            for cand in cands:
                 if cand.is_file():
                     return cand
             found = shutil.which(name)
@@ -578,7 +586,8 @@ class PDKSetupAgent:
         extra_lefs_raw = cfg.get("paths", {}).get("extra_lefs", [])
         extra_lefs = []
         missing_extra = []
-        silis_assets = str(repo_root / "silis" / "assets")
+        assets_cand = (appdir / "assets") if (appdir and (appdir / "assets").is_dir()) else (silis_root / "assets")
+        silis_assets = str(assets_cand)
         for el in extra_lefs_raw:
             rel = el.replace("${PDK_ROOT}", str(active_root)).replace("${SILIS_ASSETS}", silis_assets)
             if Path(rel).is_file():
