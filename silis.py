@@ -491,7 +491,7 @@ class SettingsDialog(QDialog):
         self.cb_editor_backend = QComboBox()
         self.cb_editor_backend.addItem("QScintilla (Fast, Native)", "qscintilla")
         self.cb_editor_backend.addItem("Monaco (WebEngine, VS Code)", "monaco")
-        curr_backend = USER_SETTINGS.get("editor_backend", "qscintilla").lower()
+        curr_backend = USER_SETTINGS.get("editor_backend", "monaco").lower()
         idx_backend = 0 if curr_backend == "qscintilla" else 1
         self.cb_editor_backend.setCurrentIndex(idx_backend)
         form_app.addRow("Editor Engine:", self.cb_editor_backend)
@@ -653,7 +653,7 @@ class SettingsDialog(QDialog):
         USER_SETTINGS["font_family"] = font_family
         USER_SETTINGS["font_size"] = font_size
         USER_SETTINGS["theme_name"] = theme_name
-        editor_backend = self.cb_editor_backend.currentData() or "qscintilla"
+        editor_backend = self.cb_editor_backend.currentData() or "monaco"
         USER_SETTINGS["editor_backend"] = editor_backend
         USER_SETTINGS["radix_preference"] = self.cb_radix.currentData() or "hex"
         USER_SETTINGS["custom_theme"] = THEMES["Custom"]
@@ -3372,7 +3372,7 @@ class SilisIDE(QMainWindow):
 
         act_ed_qsci = QAction("QScintilla (Native C++)", self)
         act_ed_qsci.setCheckable(True)
-        act_ed_qsci.setChecked(USER_SETTINGS.get("editor_backend", "qscintilla").lower() == "qscintilla")
+        act_ed_qsci.setChecked(USER_SETTINGS.get("editor_backend", "monaco").lower() == "qscintilla")
         act_ed_qsci.triggered.connect(lambda: self.set_editor_backend("qscintilla"))
         menu_editor_sel.addAction(act_ed_qsci)
 

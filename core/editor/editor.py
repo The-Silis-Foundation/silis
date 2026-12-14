@@ -400,7 +400,12 @@ class MonacoEditorWrapper(QWidget):
         self.core = editor_engine.MonacoViewerCore()
         ptr = self.core.get_ptr()
         from PyQt6.QtWebEngineWidgets import QWebEngineView
+        from PyQt6.QtWebEngineCore import QWebEngineSettings
         self.web_view = wrapinstance(ptr, QWebEngineView)
+        _ws = self.web_view.settings()
+        _ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, True)
+        _ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanPaste, True)
+        _ws.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, True)
         self._layout.addWidget(self.web_view)
 
         # Hook title bridge to detect editor changes for dirty state and linter triggers
