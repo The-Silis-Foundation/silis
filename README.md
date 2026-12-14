@@ -40,7 +40,7 @@
   <img alt="License" src="https://img.shields.io/badge/License-AGPL_v3-blue.svg?style=for-the-badge&logo=gnu&logoColor=white">
   <img alt="Platform" src="https://img.shields.io/badge/Platform-Linux-lightgrey.svg?style=for-the-badge&logo=linux&logoColor=white">
   <img alt="Language" src="https://img.shields.io/badge/Language-Python%203.12%20%7C%20C%2B%2B17-4169E1.svg?style=for-the-badge&logo=python&logoColor=white">
-  <a href="https://github.com/The-Silis-Foundation/silis/releases/tag/v0.1.2-pre"><img alt="Release" src="https://img.shields.io/badge/Release-v0.1.2--pre-orange.svg?style=for-the-badge"></a>
+  <a href="https://github.com/The-Silis-Foundation/silis/releases/tag/v0.1.3-pre"><img alt="Release" src="https://img.shields.io/badge/Release-v0.1.3--pre-orange.svg?style=for-the-badge"></a>
 </p>
 
 <p align="center">
@@ -387,22 +387,22 @@ The indexed engineering manual is located in [`silis/docs/`](docs/INDEX.md):
 ### Building Native Acceleration Modules
 ```bash
 # Build native acceleration engines
-cd silis/schematicviewer && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
-cd silis/clocktreeviewer && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
-cd silis/terminal        && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
-cd silis/editor          && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
+cd core/schematicviewer && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
+cd core/clocktreeviewer && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
+cd core/terminal        && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
+cd core/editor          && mkdir -p build && cd build && cmake .. && make -j$(nproc) && cd ../../..
 ```
 
 ### Running the Environments
 ```bash
 # Launch Graphical Desktop IDE
-python3 silis/silis.py
+python3 silis.py
 
 # Launch Headless CLI Flow
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step all
+python3 core/cli/flow.py --project projects/sram_soc_system --step all
 
 # Run Headless UI State & Physical Verification Suite
-QT_QPA_PLATFORM=offscreen SILIS_HEADLESS_TEST=1 python3 silis/tests/test_ui_state_verifier.py
+QT_QPA_PLATFORM=offscreen SILIS_HEADLESS_TEST=1 python3 tests/test_ui_state_verifier.py
 ```
 
 ---

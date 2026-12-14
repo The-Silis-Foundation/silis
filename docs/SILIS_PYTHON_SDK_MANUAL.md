@@ -96,7 +96,7 @@ flowchart LR
 Silis is engineered around a hybrid architectural runtime:
 1. **Application Runtime**: Built on `PyQt6`, providing an asynchronous execution bridge (`QProcess`, `QThread`) to underlying EDA tools (OpenROAD, Yosys, Magic, Netgen).
 2. **Headless Execution Guard**: When running scripts from the CLI or CI/CD pipelines, the SDK automatically sets `QT_QPA_PLATFORM="offscreen"` to enable 100% headless execution without requiring an X11 server or physical monitor.
-3. **Pumping Events**: Methods in [`silis.Pipeline`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) explicitly pump the Qt event loop via `process_events()`, ensuring subprocess buffers, inter-process communication (IPC) queues, and timers never deadlock.
+3. **Pumping Events**: Methods in [`silis.Pipeline`](../core/sdk/pipeline.py) explicitly pump the Qt event loop via `process_events()`, ensuring subprocess buffers, inter-process communication (IPC) queues, and timers never deadlock.
 
 ### 1.3 Installation, Dependencies & Environment Initialization
 The Silis SDK requires Python $\ge 3.10$ and `PyQt6`.
@@ -116,7 +116,7 @@ from silis import Project, Pipeline, SignoffReport, SynthesisReport
 
 # Chapter 2: Project Management (`silis.Project`)
 
-The [`silis.Project`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py) class encapsulates all files, configuration, target PDKs, macros, reports, and generated physical artifacts belonging to an ASIC design.
+The [`silis.Project`](../core/sdk/project.py) class encapsulates all files, configuration, target PDKs, macros, reports, and generated physical artifacts belonging to an ASIC design.
 
 ### 2.1 Project Discovery & Configuration (`.silisproj`)
 A Silis project is defined by a JSON-formatted configuration file named `<project_name>.silisproj` located inside the project directory:
@@ -223,7 +223,7 @@ $$\text{Utilization} = \frac{\text{Standard Cell Area } (\mu\text{m}^2)}{\text{A
 The Silis SDK normalizes utilization on a scale of `0.0` to `1.0` ($0\% - 100\%$).
 
 ### 3.2 `get_utilization()` & Polymorphic Region Queries
-[`get_utilization()`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L388-L442) supports two calling styles:
+[`get_utilization()`](../core/sdk/project.py#L388-L442) supports two calling styles:
 
 #### Style A: Direct Module and Box Query
 ```python
@@ -305,7 +305,7 @@ for mod_name in pipe.get_modules():
 
 # Chapter 4: Multi-Voltage Power Intent (`silis.PowerNetwork` & `silis.PowerDomain`)
 
-The Silis Python SDK provides strongly typed IEEE 1801 (UPF 3.0) multi-voltage power domain abstractions residing in [`silis.PowerNetwork`](file:///home/econsystems/silisfoundation/silis/core/sdk/power.py) and [`silis.PowerDomain`](file:///home/econsystems/silisfoundation/silis/core/sdk/power.py).
+The Silis Python SDK provides strongly typed IEEE 1801 (UPF 3.0) multi-voltage power domain abstractions residing in [`silis.PowerNetwork`](../core/sdk/power.py) and [`silis.PowerDomain`](../core/sdk/power.py).
 
 ### 4.1 IEEE 1801 (UPF 3.0) Object Models
 All power domains, switch cells, level shifters, and isolation policies are first-class Python entities accessible directly via `proj.get_power_network()` or created standalone:
@@ -387,7 +387,7 @@ print("IEEE 1801 Power Intent successfully verified!")
 
 # Chapter 5: Programmatic ASIC Pipeline (`silis.Pipeline`)
 
-The [`silis.Pipeline`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) class is the execution engine for the physical design flow. It provides granular Python methods for each step, context management, and automatic report extraction.
+The [`silis.Pipeline`](../core/sdk/pipeline.py) class is the execution engine for the physical design flow. It provides granular Python methods for each step, context management, and automatic report extraction.
 
 ### 4.1 Context Management (`with silis.Pipeline(...) as pipe:`)
 Using the `with` statement ensures all database checkpoints, worker processes, and Qt resources are cleanly initialized and finalized:
@@ -625,7 +625,7 @@ print(f"Liberty TT:  {pkg['lib_tt']}")
 
 # Chapter 5: Signoff Analytics & Report Objects
 
-All report objects are parsed and extracted by [`silis.sdk.report`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py).
+All report objects are parsed and extracted by [`silis.sdk.report`](../core/sdk/report.py).
 
 ### 5.1 `SynthesisReport`
 Returned by `proj.get_synthesis_report()`:
@@ -719,7 +719,7 @@ print(f"DFT Status       : {'PASS' if manifest.dft_pass else 'FAIL'}")
 
 # Chapter 6: Interactive & Headless Visual Peeker Engines
 
-The SDK provides standalone viewer invocation functions in [`silis.sdk.viewers`](file:///home/econsystems/silisfoundation/silis/core/sdk/viewers.py) for visual inspection:
+The SDK provides standalone viewer invocation functions in [`silis.sdk.viewers`](../core/sdk/viewers.py) for visual inspection:
 
 ```python
 # Launch fast OpenGL 2D DEF layout viewer
@@ -953,11 +953,11 @@ To empower Autonomous AI Agents (such as SynopsysGPT, AMD ROSS, and LLM coding a
 
 | Method | Return Type | Description |
 |:---|:---|:---|
-| [`pipe.get_congestion_map(threshold=0.80)`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Returns GCell routing overflow boxes `[x1, y1, x2, y2]`, layers, and overflow counts from FastRoute. |
-| [`pipe.get_macro_affinity_graph()`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `Dict[str, Dict[str, int]]` | Returns a logic-to-macro interconnect matrix mapping shared net counts between macros and RTL submodules. |
-| [`pipe.get_critical_timing_paths(top_n=5)`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Queries OpenSTA for worst timing paths, returning exact `slack_ns`, `startpoint`, `endpoint`, and arrival delays. |
-| [`pipe.get_ir_drop_map(net="VDD")`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `Dict[str, Any]` | Executes PSM linear nodal analysis, returning worst $\Delta V$ drop in mV, percentage drop, and coordinates. |
-| [`pipe.get_drc_markers()`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Queries OpenDB `dbMarkerCategory` and TritonRoute DRC for exact bounding boxes and colliding instance names. |
+| [`pipe.get_congestion_map(threshold=0.80)`](../core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Returns GCell routing overflow boxes `[x1, y1, x2, y2]`, layers, and overflow counts from FastRoute. |
+| [`pipe.get_macro_affinity_graph()`](../core/sdk/pipeline.py) | `Dict[str, Dict[str, int]]` | Returns a logic-to-macro interconnect matrix mapping shared net counts between macros and RTL submodules. |
+| [`pipe.get_critical_timing_paths(top_n=5)`](../core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Queries OpenSTA for worst timing paths, returning exact `slack_ns`, `startpoint`, `endpoint`, and arrival delays. |
+| [`pipe.get_ir_drop_map(net="VDD")`](../core/sdk/pipeline.py) | `Dict[str, Any]` | Executes PSM linear nodal analysis, returning worst $\Delta V$ drop in mV, percentage drop, and coordinates. |
+| [`pipe.get_drc_markers()`](../core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Queries OpenDB `dbMarkerCategory` and TritonRoute DRC for exact bounding boxes and colliding instance names. |
 
 #### Example Agentic Optimization Loop:
 ```python
@@ -987,10 +987,10 @@ For autonomous macro floorplanning and intelligent spatial geometry exploration,
 
 | Method | Return Type | Description |
 |:---|:---|:---|
-| [`pipe.get_empty_cavities(min_w=40.0, min_h=40.0)`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Calculates maximal open 2D rectilinear rectangular cavities via interval subtraction. Returns `[{"box": [x1, y1, x2, y2], "width": w, "height": h, "area": a}, ...]`. |
-| [`pipe.get_macro_pin_terminals(inst_name)`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `Dict[str, Any]` | Inspects pin terminals via OpenDB / LEF, calculates pin Center-of-Gravity (COG), and returns `dominant_face` (`NORTH`, `SOUTH`, `EAST`, `WEST`), `pin_count`, and `metal_layers`. |
-| [`pipe.get_channel_metrics(inst_a, inst_b)`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `Dict[str, Any]` | Evaluates routing gap distance, routing tracks (`tracks_h`, `tracks_v`), standard cell row alignment (`row_aligned`), and legality (`gap >= 35.0 µm`). |
-| [`pipe.simulate_floorplan_patch(mutations)`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py) | `Dict[str, Any]` | Simulates proposed macro location changes `[{"inst": str, "loc": [x, y], "orient": str}]` in memory in < 5ms with grid snapping (0.005 µm) and row snapping (2.72 µm). |
+| [`pipe.get_empty_cavities(min_w=40.0, min_h=40.0)`](../core/sdk/pipeline.py) | `List[Dict[str, Any]]` | Calculates maximal open 2D rectilinear rectangular cavities via interval subtraction. Returns `[{"box": [x1, y1, x2, y2], "width": w, "height": h, "area": a}, ...]`. |
+| [`pipe.get_macro_pin_terminals(inst_name)`](../core/sdk/pipeline.py) | `Dict[str, Any]` | Inspects pin terminals via OpenDB / LEF, calculates pin Center-of-Gravity (COG), and returns `dominant_face` (`NORTH`, `SOUTH`, `EAST`, `WEST`), `pin_count`, and `metal_layers`. |
+| [`pipe.get_channel_metrics(inst_a, inst_b)`](../core/sdk/pipeline.py) | `Dict[str, Any]` | Evaluates routing gap distance, routing tracks (`tracks_h`, `tracks_v`), standard cell row alignment (`row_aligned`), and legality (`gap >= 35.0 µm`). |
+| [`pipe.simulate_floorplan_patch(mutations)`](../core/sdk/pipeline.py) | `Dict[str, Any]` | Simulates proposed macro location changes `[{"inst": str, "loc": [x, y], "orient": str}]` in memory in < 5ms with grid snapping (0.005 µm) and row snapping (2.72 µm). |
 
 #### Example Spatial Reasoning Loop:
 ```python
@@ -1121,54 +1121,54 @@ Before disk emission or downstream OpenROAD handoff, Silis enforces three physic
 
 | Symbol / Endpoint | Signature / Syntax | Description |
 |:---|:---|:---|
-| [`create_project`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L182) | `(name, top_module, pdk, root_dir) -> Project` | Programmatically instantiates a new project on disk. |
-| [`DFTBuilder`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L378) | `class DFTBuilder(pipeline)` | Fluent builder for configuring and executing Tier-1 DFT. |
-| [`DFTConfig`](file:///home/econsystems/silisfoundation/silis/core/sdk/dft_config.py) | `class DFTConfig` | Canonical configuration dataclass for Tier-1 DFT. |
-| [`DFTSignoffReport`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py#L450) | `class DFTSignoffReport` | ATPG test coverage, scan chain, compression, and MBIST report container. |
-| [`DRCReport`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py#L200) | `class DRCReport` | Geometric Magic DRC violation container. |
-| [`GLSSignoffReport`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py#L400) | `class GLSSignoffReport` | Gate-level back-annotated SDF simulation report. |
-| [`GridLegalizationError`](file:///home/econsystems/silisfoundation/silis/core/sdk/exceptions.py) | `class GridLegalizationError` | Raised when coordinates violate foundry manufacturing grid quantization. |
-| [`LVSSignoffReport`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py#L350) | `class LVSSignoffReport` | Netgen layout vs. schematic report. |
-| [`Pipeline`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L430) | `class Pipeline(project, headless=True)` | Main programmatic PnR flow executor. |
-| [`Pipeline.dft`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L3650) | `(tcl=None, config=None, **kwargs) -> DFTSignoffReport` | Unified DFT scan, compression, MBIST, and JTAG signoff. |
-| [`Pipeline.dft_builder`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L3647) | `() -> DFTBuilder` | Returns a fluent builder for configuring and executing Tier-1 DFT. |
-| [`Pipeline.spec_floorplan`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L526) | `(die_area, core_margin, macros, regions, power_domains) -> Pipeline` | Declaratively stages die bounds, macros, and domains. |
-| [`Pipeline.spec_iopins`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L566) | `(hor_layers, ver_layers, corner_avoidance, pad_ring) -> Pipeline` | Declaratively stages pin assignment and pad rings. |
-| [`Pipeline.spec_pdn`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L605) | `(core_grid, trunk_width, enable_regional_rails) -> Pipeline` | Declaratively stages PDN mesh and strap parameters. |
-| [`Pipeline.spec_tapcells`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L636) | `(distance, tapcell_master, endcap_cpp) -> Pipeline` | Declaratively stages well-tap and endcap rules. |
-| [`Pipeline.spec_power_switches`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L657) | `(cell_master, columns, pitch_um, domains, adaptive_placement) -> Pipeline` | Declaratively stages physical power switch columns. |
-| [`Pipeline.spec_level_shifters`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L678) | `(cell_master, rules) -> Pipeline` | Declaratively stages IEEE 1801 level shifter boundary insertion. |
-| [`Pipeline.run_fps`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L695) | `(tcl_out_path=None) -> bool` | Single-pass holistic floorplan, pad, tap, and switch synthesis. |
-| [`Pipeline.cts`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L276) | `(root_buf, buf_list, sink_clustering) -> bool` | Clock tree synthesis & buffer row legalization. |
-| [`Pipeline.fill`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L355) | `(tcl=None) -> bool` | Decap and standard cell filler insertion. |
-| [`Pipeline.floorplan`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L129) | `(die_area, core_margin, macros, regions, blockages) -> bool` | Physical floorplan and macro positioning. |
-| [`Pipeline.gds`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L361) | `(tcl=None) -> bool` | Magic GDSII stream-out. |
-| [`Pipeline.gls`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L415) | `(tcl=None) -> GLSSignoffReport` | Back-annotated gate-level simulation. |
-| [`Pipeline.init`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L121) | `(tcl=None) -> bool` | OpenROAD backend linking & netlist loading. |
-| [`Pipeline.iopins`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L203) | `(hor_layers, ver_layers, corner_avoidance, pin_constraints) -> bool` | Symmetrical peripheral IO pin placement. |
-| [`Pipeline.lvs`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L411) | `(tcl=None) -> LVSSignoffReport` | Netgen LVS comparison. |
-| [`Pipeline.pdn`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L197) | `(tcl=None) -> bool` | Power distribution network grid synthesis. |
-| [`Pipeline.place`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L255) | `(density, pad_left, pad_right, timing_driven) -> bool` | Global placement and detailed legalization. |
-| [`Pipeline.route`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L299) | `(congestion_iterations, bottom_layer, top_layer, layer_adjustments) -> bool` | FastRoute global and TritonRoute detailed routing. |
-| [`Pipeline.signoff`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L367) | `(step="pat", tcl=None) -> ReportObject` | Comprehensive signoff verification dispatcher. |
-| [`Pipeline.synthesis`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L115) | `(tcl=None, dft=False) -> bool` | Yosys frontend RTL synthesis. |
-| [`Pipeline.tapcells`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L179) | `(distance=14, endcap_cpp=1) -> bool` | Well-tap and boundary endcap insertion. |
-| [`Pipeline.tapeout`](file:///home/econsystems/silisfoundation/silis/core/sdk/pipeline.py#L426) | `(tcl=None) -> TapeoutManifestReport` | Final GDS packaging and tapeout checklist. |
-| [`Project`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L40) | `class Project(path)` | Represents an ASIC design project directory. |
-| [`Project.get_module_area`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L346) | `(module="core") -> float` | Returns module standard cell area in $\mu\text{m}^2$. |
-| [`Project.get_modules`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L341) | `() -> List[str]` | Lists all hierarchical blocks in the netlist. |
-| [`Project.get_required_area`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L444) | `(module, target_density) -> float` | Computes needed area in $\mu\text{m}^2$ for target utilization. |
-| [`Project.get_sizes`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L314) | `() -> Dict[str, Any]` | Returns parsed `{top}_sizes.json` dictionary. |
-| [`Project.get_utilization`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L388) | `(module_or_region, area=None) -> float` | Computes density ($0.0 - 1.0$) for block or bounding box. |
-| [`Project.load`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L156) | `(path) -> Project` | Factory method to load existing project. |
-| [`Project.save`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L493) | `(path=None) -> str` | Persists `.silisproj` state to disk. |
-| [`Project.suggest_box`](file:///home/econsystems/silisfoundation/silis/core/sdk/project.py#L459) | `(module, origin, target_density, aspect_ratio) -> List[float]` | Computes grid-snapped bounding box `[x1, y1, x2, y2]`. |
-| [`SignoffHandoffIntegrityError`](file:///home/econsystems/silisfoundation/silis/core/sdk/exceptions.py) | `class SignoffHandoffIntegrityError` | Raised when exported tapeout package violates structural completeness. |
-| [`SignoffReport`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py#L104) | `class SignoffReport` | Post-route Power, Area, Timing (PAT) report container. |
-| [`SynthesisReport`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py#L15) | `class SynthesisReport` | Post-synthesis gate-level metrics container. |
-| [`TapeoutManifestReport`](file:///home/econsystems/silisfoundation/silis/core/sdk/report.py#L500) | `class TapeoutManifestReport` | Foundry tapeout packaging and checklist container. |
-| [`view_gds3d`](file:///home/econsystems/silisfoundation/silis/core/sdk/viewers.py#L45) | `(project_or_gds) -> QMainWindow` | Launches 3D silicon inspection viewer. |
-| [`view_layout`](file:///home/econsystems/silisfoundation/silis/core/sdk/viewers.py#L15) | `(project_or_def) -> QMainWindow` | Launches FastSiliconPeeker 2D DEF layout viewer. |
-| [`view_schematic`](file:///home/econsystems/silisfoundation/silis/core/sdk/viewers.py#L75) | `(html_path) -> QMainWindow` | Launches DigitalJS logic schematic inspector. |
-| [`view_waveforms`](file:///home/econsystems/silisfoundation/silis/core/sdk/viewers.py#L60) | `(vcd_path) -> QMainWindow` | Launches SignalPeeker VCD waveform viewer. |
+| [`create_project`](../core/sdk/project.py#L182) | `(name, top_module, pdk, root_dir) -> Project` | Programmatically instantiates a new project on disk. |
+| [`DFTBuilder`](../core/sdk/pipeline.py#L378) | `class DFTBuilder(pipeline)` | Fluent builder for configuring and executing Tier-1 DFT. |
+| [`DFTConfig`](../core/sdk/dft_config.py) | `class DFTConfig` | Canonical configuration dataclass for Tier-1 DFT. |
+| [`DFTSignoffReport`](../core/sdk/report.py#L450) | `class DFTSignoffReport` | ATPG test coverage, scan chain, compression, and MBIST report container. |
+| [`DRCReport`](../core/sdk/report.py#L200) | `class DRCReport` | Geometric Magic DRC violation container. |
+| [`GLSSignoffReport`](../core/sdk/report.py#L400) | `class GLSSignoffReport` | Gate-level back-annotated SDF simulation report. |
+| [`GridLegalizationError`](../core/sdk/exceptions.py) | `class GridLegalizationError` | Raised when coordinates violate foundry manufacturing grid quantization. |
+| [`LVSSignoffReport`](../core/sdk/report.py#L350) | `class LVSSignoffReport` | Netgen layout vs. schematic report. |
+| [`Pipeline`](../core/sdk/pipeline.py#L430) | `class Pipeline(project, headless=True)` | Main programmatic PnR flow executor. |
+| [`Pipeline.dft`](../core/sdk/pipeline.py#L3650) | `(tcl=None, config=None, **kwargs) -> DFTSignoffReport` | Unified DFT scan, compression, MBIST, and JTAG signoff. |
+| [`Pipeline.dft_builder`](../core/sdk/pipeline.py#L3647) | `() -> DFTBuilder` | Returns a fluent builder for configuring and executing Tier-1 DFT. |
+| [`Pipeline.spec_floorplan`](../core/sdk/pipeline.py#L526) | `(die_area, core_margin, macros, regions, power_domains) -> Pipeline` | Declaratively stages die bounds, macros, and domains. |
+| [`Pipeline.spec_iopins`](../core/sdk/pipeline.py#L566) | `(hor_layers, ver_layers, corner_avoidance, pad_ring) -> Pipeline` | Declaratively stages pin assignment and pad rings. |
+| [`Pipeline.spec_pdn`](../core/sdk/pipeline.py#L605) | `(core_grid, trunk_width, enable_regional_rails) -> Pipeline` | Declaratively stages PDN mesh and strap parameters. |
+| [`Pipeline.spec_tapcells`](../core/sdk/pipeline.py#L636) | `(distance, tapcell_master, endcap_cpp) -> Pipeline` | Declaratively stages well-tap and endcap rules. |
+| [`Pipeline.spec_power_switches`](../core/sdk/pipeline.py#L657) | `(cell_master, columns, pitch_um, domains, adaptive_placement) -> Pipeline` | Declaratively stages physical power switch columns. |
+| [`Pipeline.spec_level_shifters`](../core/sdk/pipeline.py#L678) | `(cell_master, rules) -> Pipeline` | Declaratively stages IEEE 1801 level shifter boundary insertion. |
+| [`Pipeline.run_fps`](../core/sdk/pipeline.py#L695) | `(tcl_out_path=None) -> bool` | Single-pass holistic floorplan, pad, tap, and switch synthesis. |
+| [`Pipeline.cts`](../core/sdk/pipeline.py#L276) | `(root_buf, buf_list, sink_clustering) -> bool` | Clock tree synthesis & buffer row legalization. |
+| [`Pipeline.fill`](../core/sdk/pipeline.py#L355) | `(tcl=None) -> bool` | Decap and standard cell filler insertion. |
+| [`Pipeline.floorplan`](../core/sdk/pipeline.py#L129) | `(die_area, core_margin, macros, regions, blockages) -> bool` | Physical floorplan and macro positioning. |
+| [`Pipeline.gds`](../core/sdk/pipeline.py#L361) | `(tcl=None) -> bool` | Magic GDSII stream-out. |
+| [`Pipeline.gls`](../core/sdk/pipeline.py#L415) | `(tcl=None) -> GLSSignoffReport` | Back-annotated gate-level simulation. |
+| [`Pipeline.init`](../core/sdk/pipeline.py#L121) | `(tcl=None) -> bool` | OpenROAD backend linking & netlist loading. |
+| [`Pipeline.iopins`](../core/sdk/pipeline.py#L203) | `(hor_layers, ver_layers, corner_avoidance, pin_constraints) -> bool` | Symmetrical peripheral IO pin placement. |
+| [`Pipeline.lvs`](../core/sdk/pipeline.py#L411) | `(tcl=None) -> LVSSignoffReport` | Netgen LVS comparison. |
+| [`Pipeline.pdn`](../core/sdk/pipeline.py#L197) | `(tcl=None) -> bool` | Power distribution network grid synthesis. |
+| [`Pipeline.place`](../core/sdk/pipeline.py#L255) | `(density, pad_left, pad_right, timing_driven) -> bool` | Global placement and detailed legalization. |
+| [`Pipeline.route`](../core/sdk/pipeline.py#L299) | `(congestion_iterations, bottom_layer, top_layer, layer_adjustments) -> bool` | FastRoute global and TritonRoute detailed routing. |
+| [`Pipeline.signoff`](../core/sdk/pipeline.py#L367) | `(step="pat", tcl=None) -> ReportObject` | Comprehensive signoff verification dispatcher. |
+| [`Pipeline.synthesis`](../core/sdk/pipeline.py#L115) | `(tcl=None, dft=False) -> bool` | Yosys frontend RTL synthesis. |
+| [`Pipeline.tapcells`](../core/sdk/pipeline.py#L179) | `(distance=14, endcap_cpp=1) -> bool` | Well-tap and boundary endcap insertion. |
+| [`Pipeline.tapeout`](../core/sdk/pipeline.py#L426) | `(tcl=None) -> TapeoutManifestReport` | Final GDS packaging and tapeout checklist. |
+| [`Project`](../core/sdk/project.py#L40) | `class Project(path)` | Represents an ASIC design project directory. |
+| [`Project.get_module_area`](../core/sdk/project.py#L346) | `(module="core") -> float` | Returns module standard cell area in $\mu\text{m}^2$. |
+| [`Project.get_modules`](../core/sdk/project.py#L341) | `() -> List[str]` | Lists all hierarchical blocks in the netlist. |
+| [`Project.get_required_area`](../core/sdk/project.py#L444) | `(module, target_density) -> float` | Computes needed area in $\mu\text{m}^2$ for target utilization. |
+| [`Project.get_sizes`](../core/sdk/project.py#L314) | `() -> Dict[str, Any]` | Returns parsed `{top}_sizes.json` dictionary. |
+| [`Project.get_utilization`](../core/sdk/project.py#L388) | `(module_or_region, area=None) -> float` | Computes density ($0.0 - 1.0$) for block or bounding box. |
+| [`Project.load`](../core/sdk/project.py#L156) | `(path) -> Project` | Factory method to load existing project. |
+| [`Project.save`](../core/sdk/project.py#L493) | `(path=None) -> str` | Persists `.silisproj` state to disk. |
+| [`Project.suggest_box`](../core/sdk/project.py#L459) | `(module, origin, target_density, aspect_ratio) -> List[float]` | Computes grid-snapped bounding box `[x1, y1, x2, y2]`. |
+| [`SignoffHandoffIntegrityError`](../core/sdk/exceptions.py) | `class SignoffHandoffIntegrityError` | Raised when exported tapeout package violates structural completeness. |
+| [`SignoffReport`](../core/sdk/report.py#L104) | `class SignoffReport` | Post-route Power, Area, Timing (PAT) report container. |
+| [`SynthesisReport`](../core/sdk/report.py#L15) | `class SynthesisReport` | Post-synthesis gate-level metrics container. |
+| [`TapeoutManifestReport`](../core/sdk/report.py#L500) | `class TapeoutManifestReport` | Foundry tapeout packaging and checklist container. |
+| [`view_gds3d`](../core/sdk/viewers.py#L45) | `(project_or_gds) -> QMainWindow` | Launches 3D silicon inspection viewer. |
+| [`view_layout`](../core/sdk/viewers.py#L15) | `(project_or_def) -> QMainWindow` | Launches FastSiliconPeeker 2D DEF layout viewer. |
+| [`view_schematic`](../core/sdk/viewers.py#L75) | `(html_path) -> QMainWindow` | Launches DigitalJS logic schematic inspector. |
+| [`view_waveforms`](../core/sdk/viewers.py#L60) | `(vcd_path) -> QMainWindow` | Launches SignalPeeker VCD waveform viewer. |
 

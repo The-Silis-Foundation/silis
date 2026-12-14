@@ -15,8 +15,8 @@ v_vhdl = pipe.convert("rtl/cpu_core.vhd", src_lang="vhdl", std="08", fsynopsys=T
 # Lower SystemVerilog to standard Verilog using sv2v
 v_sv = pipe.convert("rtl/bus_interconnect.sv", src_lang="sv")
 
-# High-Level Synthesis (HLS) from C/C++ to Verilog using Bambu
-v_c = pipe.convert("src/fir_filter.c", src_lang="c", hls_top="fir_filter")
+# High-Level Synthesis (HLS) from C/C++ to Verilog using Bambu (COMING SOON - not yet supported)
+# v_c = pipe.convert("src/fir_filter.c", src_lang="c", hls_top="fir_filter")
 ```
 
 ### Supported Languages & Compilers
@@ -25,7 +25,7 @@ v_c = pipe.convert("src/fir_filter.c", src_lang="c", hls_top="fir_filter")
 | :--- | :--- | :--- | :--- |
 | **VHDL-2008** | `.vhd`, `.vhdl` | GHDL (`--synth --std=08`) | Synthesizes complex generic packages, arrays, and standard libraries. |
 | **SystemVerilog** | `.sv`, `.svh` | `sv2v` | Lowers interfaces, packages, structs, and multi-dimensional arrays. |
-| **C / C++ HLS** | `.c`, `.cpp` | Bambu HLS | Generates hardware FSMs, pipelines, and register interfaces from C code. |
+| **C / C++ HLS** *(Coming Soon)* | `.c`, `.cpp` | Bambu HLS *(not yet supported)* | Planned C-to-RTL synthesis support. |
 
 ---
 

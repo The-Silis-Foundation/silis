@@ -10,7 +10,7 @@ Welcome to the **Silis Foundation Engineering Manual**. Silis is an integrated s
 - **[Chapter 1: Architecture & Platform Overview](book/01_architecture_overview.md)**
   - Core philosophy: GUI, CLI, and Python SDK parity
   - Native C++ acceleration engines (Pybind11, OpenGL, Qt6)
-  - PDK management and auto-resolution (Sky130, GF180, Volare)
+  - PDK management and auto-resolution (Sky130, GF180, ASAP7, SSAForge)
 - **[Chapter 2: The Silis Python SDK Reference](book/02_python_sdk_reference.md)**
   - `silis.Project`: Netlist introspection, cell area estimation, and path resolution
   - `silis.Pipeline`: End-to-end execution (`init`, `synth`, `floorplan`, `place`, `cts`, `route`, `signoff`)
@@ -30,7 +30,7 @@ Welcome to the **Silis Foundation Engineering Manual**. Silis is an integrated s
   - Ergonomic helpers: `place_macro(..., halo=10)`, `add_fence()`, `add_blockage()`
   - Auto Region Shaper and Hierarchical Cavity Placer
 - **[Chapter 6: Polyglot RTL Lowering & Formal Verification](book/06_polyglot_and_formal.md)**
-  - Multi-language synthesis: VHDL-2008 (`ghdl`), SystemVerilog (`sv2v`), and C/C++ HLS (`bambu`)
+  - Multi-language synthesis: VHDL-2008 (`ghdl`), SystemVerilog (`sv2v`), and C/C++ HLS (`bambu`, *coming soon — not yet supported*)
   - Formal property verification with SymbiYosys (`pipe.formal()`)
 - **[Chapter 7: End-to-End Reference Examples](book/07_reference_examples.md)**
   - Pure Python SDK Quad-Core SRAM SoC (`run_pure_python_sdk.py`)

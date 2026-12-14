@@ -8,10 +8,10 @@ The Silis platform provides a suite of high-throughput CLI entrypoints designed 
 
 | Command | Entry File | Purpose |
 | :--- | :--- | :--- |
-| `silis-flow` | `cli_flow.py` | Headless execution of individual or full ASIC flow steps. |
-| `silis-project` | `cli_project.py` | Project creation, manifest scaffolding, and dependency inspection. |
-| `silis-main` | `cli_main.py` | Unified CLI router dispatching GUI, TUI, and batch tasks. |
-| `silis-tui` | `tui_repl.py` | Full-screen interactive terminal REPL and code editor. |
+| `silis-flow` | `core/cli/flow.py` | Headless execution of individual or full ASIC flow steps. |
+| `silis-project` | `core/cli/project.py` | Project creation, manifest scaffolding, and dependency inspection. |
+| `silis-main` | `core/cli/main.py` | Unified CLI router dispatching GUI, TUI, and batch tasks. |
+| `silis-tui` | `core/cli/tui_repl.py` | Full-screen interactive terminal REPL and code editor. |
 
 ---
 
@@ -21,15 +21,15 @@ Execute steps directly without launching a graphical window:
 
 ```bash
 # Run complete end-to-end flow
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step all
+python3 core/cli/flow.py --project projects/sram_soc_system --step all
 
 # Run specific individual steps
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step synth
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step floorplan
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step place
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step route
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step gds
-python3 silis/cli_flow.py --project silis/projects/sram_soc_system --step signoff
+python3 core/cli/flow.py --project projects/sram_soc_system --step synth
+python3 core/cli/flow.py --project projects/sram_soc_system --step floorplan
+python3 core/cli/flow.py --project projects/sram_soc_system --step place
+python3 core/cli/flow.py --project projects/sram_soc_system --step route
+python3 core/cli/flow.py --project projects/sram_soc_system --step gds
+python3 core/cli/flow.py --project projects/sram_soc_system --step signoff
 ```
 
 ### Flow CLI Arguments
