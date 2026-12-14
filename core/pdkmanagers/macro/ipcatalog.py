@@ -67,16 +67,21 @@ class MacroPickerWidget(QDialog):
         splitter.setSizes([300, 700])
 
     def scan_macros(self):
-        # 1. Scan active PDK extra_lefs via SSAForge
+        # 1. Scan active PDK macro_lefs / extra_lefs via SSAForge (+ libs.ref/*sram* fallback)
         if self.pdk_cfg:
             try:
                 from pdkmanagers.pdk.manager import SSAForge
                 pdk_n = self.pdk_cfg.get("variant") or self.pdk_cfg.get("name") or SSAForge.DEFAULT_PDK
                 std_lef = os.path.abspath(self.pdk_cfg.get("lef", "") or "")
-                for lef in SSAForge.get_pdk_paths(pdk_n, pdk_base=self.pdk_cfg.get("root")).get("extra_lefs", []):
+                pdk_paths = SSAForge.get_pdk_paths(pdk_n, pdk_base=self.pdk_cfg.get("root"))
+                cand_lefs = list(pdk_paths.get("macro_lefs", [])) + list(pdk_paths.get("extra_lefs", []))
+                pdk_root = pdk_paths.get("pdk_root") or self.pdk_cfg.get("root") or ""
+                if pdk_root and os.path.isdir(os.path.join(pdk_root, "libs.ref")):
+                    cand_lefs.extend(sorted(glob.glob(os.path.join(pdk_root, "libs.ref", "*sram*", "lef", "*.lef"))))
+                for lef in cand_lefs:
                     if os.path.isfile(lef) and os.path.abspath(lef) != std_lef:
                         name = os.path.basename(lef).replace(".lef", "")
-                        self.macros[name] = lef
+                        self.macros.setdefault(name, lef)
             except Exception:
                 pass
 

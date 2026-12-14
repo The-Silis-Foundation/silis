@@ -120,7 +120,7 @@ def handle_cli(args_list):
     if not args_list:
         return False
 
-    if args_list[0] == "lspdk":
+    if args_list[0] in ("lspdk", "-lspdk", "--lspdk"):
         from pdkmanagers.pdk.setup_agent import PDKSetupAgent
         ap_ls = argparse.ArgumentParser(prog="silis lspdk")
         ap_ls.add_argument("--remote", action="store_true")

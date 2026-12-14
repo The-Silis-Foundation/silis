@@ -850,6 +850,7 @@ class SSAForge:
                 netgen_setup = alt_ng
 
         extra_lefs = _expand_patterns(paths_cfg.get("extra_lefs", []))
+        macro_lefs = _expand_patterns(paths_cfg.get("macro_lefs", []))
         gds_dirs = []
         for gd in paths_cfg.get("gds_dirs", []):
             rp = _resolve_path(gd)
@@ -940,6 +941,7 @@ class SSAForge:
             "std_cell_lef": std_cell_lef if os.path.isfile(std_cell_lef) else "",
             "liberty": liberty if os.path.isfile(liberty) else "",
             "extra_lefs": extra_lefs,
+            "macro_lefs": macro_lefs,
             "magic_tech": magic_tech if os.path.isfile(magic_tech) else "",
             "netgen_setup": netgen_setup if os.path.isfile(netgen_setup) else "",
             "gds_dirs": gds_dirs,
