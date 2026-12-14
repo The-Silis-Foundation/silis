@@ -76,3 +76,4 @@ silis.view_layout("results/temp.def", title="SRAM SoC Signoff Layout")
 Runnable reference scripts are located in [`silis/docs/reference/`](reference/):
 - [`run_pure_python_sdk.py`](reference/run_pure_python_sdk.py) — 100% headless Python script building an SRAM SoC.
 - [`run_gemm_pentium_e2e.py`](reference/run_gemm_pentium_e2e.py) — Signoff-clean GEMM accelerator SoC flow.
+- [`MCP_GUIDE.md`](MCP_GUIDE.md) — Remote & local MCP server setup, OAuth 2.1 DCR, and tool guide.
