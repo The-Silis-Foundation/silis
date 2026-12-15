@@ -499,11 +499,14 @@ class PDKSetupAgent:
         v_hash = version_hash or f"local:{fp}"
         v_dir = self.store_dir / pdk_id / v_hash
         v_dir.parent.mkdir(parents=True, exist_ok=True)
-        if v_dir.is_symlink() or v_dir.exists():
-            if v_dir.is_symlink():
-                v_dir.unlink()
+        if v_dir.is_symlink():
+            v_dir.unlink()
         if not v_dir.exists():
-            os.symlink(str(src), str(v_dir))
+            # Never symlink to ephemeral /tmp/.mount_* AppImage FUSE mounts (breaks after exit)
+            if str(src).startswith("/tmp/.mount_") or "/.mount_" in str(src):
+                shutil.copytree(str(src), str(v_dir), symlinks=True)
+            else:
+                os.symlink(str(src), str(v_dir))
         active_link = self.pdks_dir / pdk_id
         if active_link.is_symlink():
             active_link.unlink()

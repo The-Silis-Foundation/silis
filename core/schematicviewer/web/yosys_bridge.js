@@ -8628,6 +8628,8 @@
       }
 
       function _collapse_core_primitives_in_block_mode(output) {
+        if (typeof window !== "undefined" && window._silisExpandCoreLogic)
+          return output;
         if (!output || !output.devices || !Array.isArray(output.connectors))
           return output;
         const keepTopTypes = new Set(["Input", "Output", "Clock", "Subcircuit"]);

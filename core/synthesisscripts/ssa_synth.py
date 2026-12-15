@@ -169,10 +169,22 @@ def build_ssa_synthesis_scripts(
         or pdk_paths.get("liberty")
         or ""
     )
+    if not typ_lib or not os.path.isfile(typ_lib):
+        _env_root = os.environ.get("PDK_ROOT", "")
+        if _env_root:
+            _alt_paths = SSAForge.get_pdk_paths(canon_pdk, pdk_base=_env_root)
+            typ_lib = _alt_paths.get("liberty") or typ_lib
+    if not typ_lib or not os.path.isfile(typ_lib):
+        raise FileNotFoundError(
+            f"Liberty (.lib) file not found for PDK '{canon_pdk}' (resolved='{typ_lib}'). "
+            f"Install/sync the PDK via PDK Manager or 'silis -pdk install {canon_pdk}'."
+        )
     v_net = os.path.join(root, "netlist", f"{base}_netlist.v")
 
     macro_lib_paths = _resolve_macro_libs(root, canon_pdk, list(macros or []), pdk_paths)
-    macro_lib_cmds_yosys = "".join(f"read_liberty -lib {lib}\n        " for lib in macro_lib_paths)
+    macro_lib_cmds_yosys = "".join(
+        f"read_liberty -lib {lib}\n        " for lib in macro_lib_paths if lib and os.path.isfile(lib)
+    )
 
     latch_techmap_cmd = ""
     if "sky130" in canon_pdk.lower():

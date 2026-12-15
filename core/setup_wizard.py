@@ -58,9 +58,12 @@ def _has_installed_ssa_pdk(silis_home: str) -> bool:
         agent = PDKSetupAgent(silis_home=silis_home)
         installed = agent.list_installed()
         if isinstance(installed, dict):
-            for info in installed.values():
-                if isinstance(info, dict) and info.get("installed"):
-                    return True
+            for pid, info in installed.items():
+                if isinstance(info, dict):
+                    r = info.get("root") or ""
+                    pdir = os.path.join(pdks_dir, pid)
+                    if (r and os.path.isdir(r)) or (os.path.isdir(pdir) and any(os.scandir(pdir))):
+                        return True
     except Exception:
         pass
     for entry in os.listdir(pdks_dir):
@@ -162,13 +165,20 @@ class SetupWorker(QThread):
 
         if not _has_installed_ssa_pdk(dot_silis):
             target_pdk = self.selected_pdk or "sky130A"
-            local_cands = _find_pdk_source_candidates(target_pdk, source_pdk_dir=self.source_pdk_dir)
-            if local_cands:
-                self.progress_updated.emit(60, f"Installing {target_pdk} from {local_cands[0]}...")
-                agent.install_from_path(target_pdk, local_cands[0], set_default=True)
-            else:
-                self.progress_updated.emit(60, f"Installing {target_pdk} via SSA setup agent...")
-                agent.install(target_pdk, set_default=True)
+            bundled_root = os.path.join(appdir, "assets", "pdk") if appdir else ""
+            variants = [target_pdk]
+            if bundled_root and os.path.isdir(bundled_root):
+                for d in sorted(os.listdir(bundled_root)):
+                    if d not in variants and os.path.isdir(os.path.join(bundled_root, d)) and any(os.scandir(os.path.join(bundled_root, d))):
+                        variants.append(d)
+            for p_var in variants:
+                local_cands = _find_pdk_source_candidates(p_var, source_pdk_dir=self.source_pdk_dir)
+                if local_cands:
+                    self.progress_updated.emit(60, f"Installing {p_var} from {local_cands[0]}...")
+                    agent.install_from_path(p_var, local_cands[0], set_default=(p_var == target_pdk))
+                elif p_var == target_pdk:
+                    self.progress_updated.emit(60, f"Installing {p_var} via SSA setup agent...")
+                    agent.install(p_var, set_default=True)
         else:
             self.progress_updated.emit(75, "Existing SSA PDK installation verified.")
 

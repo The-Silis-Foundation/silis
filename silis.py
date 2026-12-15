@@ -4620,6 +4620,9 @@ if __name__ == "__main__":
     try:
         from core.setup_wizard import run_first_boot_if_needed
         run_first_boot_if_needed(app=app)
+        _user_pdks = os.path.join(os.path.expanduser("~/.silis"), "pdks")
+        if os.path.isdir(_user_pdks) and "/.mount_" in os.environ.get("PDK_ROOT", ""):
+            os.environ["PDK_ROOT"] = _user_pdks
     except Exception as _e_init:
         print(f"[Silis Init] Note on first-boot check: {_e_init}")
 

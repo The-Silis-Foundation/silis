@@ -592,7 +592,26 @@ class SchematicTab(QWidget):
 
             if action == "stepInto":
                 target = celltype or leaf
-                if target:
+                if target == "Core_Logic_Control":
+                    if hasattr(self, "view") and hasattr(self.view, "fast_view") and self.view.fast_view:
+                        try:
+                            self.view.fast_view.page().runJavaScript("window._silisExpandCoreLogic = true;")
+                        except Exception:
+                            pass
+                        self.view._last_loaded_schem = None
+                    if 0 <= self.current_idx < len(self.history_stack):
+                        curr = self.history_stack[self.current_idx]
+                        jp = curr.get("json_path")
+                        if jp and os.path.isfile(jp):
+                            self.load_from_path(jp, curr["module"], "block")
+                        else:
+                            self.invoke_engine(curr["module"], "block")
+                elif target:
+                    if hasattr(self, "view") and hasattr(self.view, "fast_view") and self.view.fast_view:
+                        try:
+                            self.view.fast_view.page().runJavaScript("window._silisExpandCoreLogic = false;")
+                        except Exception:
+                            pass
                     self.on_module_clicked(target, force_mode="block")
 
             elif action == "gotoDefinition":
@@ -621,6 +640,12 @@ class SchematicTab(QWidget):
                     self.ide.add_waveform_signal(target_sig)
 
         elif mtype == "goToParent":
+            if hasattr(self, "view") and hasattr(self.view, "fast_view") and self.view.fast_view:
+                try:
+                    self.view.fast_view.page().runJavaScript("window._silisExpandCoreLogic = false;")
+                except Exception:
+                    pass
+                self.view._last_loaded_schem = None
             self.go_back()
 
         elif mtype == "schemNavBack" or msg.get("command") == "schemNavBack":
