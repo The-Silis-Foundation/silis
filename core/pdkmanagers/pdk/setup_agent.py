@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -60,13 +61,52 @@ class FetchHelpers:
                 shutil.rmtree(tmp_old, ignore_errors=True)
 
     @staticmethod
+    def _render_tui_progress(label: str, done_bytes: int, total_bytes: int, final: bool = False) -> None:
+        mb_done = done_bytes / (1024 * 1024)
+        is_tty = sys.stderr.isatty()
+        if total_bytes > 0:
+            pct = min(100, int(done_bytes * 100 / total_bytes))
+            filled = int(pct * 24 / 100)
+            bar = "#" * filled + "-" * (24 - filled)
+            mb_tot = total_bytes / (1024 * 1024)
+            msg = f"[PDK PULL] {label} [{bar}] {pct:3d}% ({mb_done:.1f}/{mb_tot:.1f} MB)"
+        else:
+            spin = "|/-\\"[int(done_bytes / 262144) % 4]
+            msg = f"[PDK PULL] {label} [{spin}] {mb_done:.1f} MB"
+        end = "\n" if (final or not is_tty) else "\r"
+        sys.stderr.write(("\r\033[K" if is_tty else "") + msg + end)
+        sys.stderr.flush()
+
+    @staticmethod
     def _download_file(url: str, out_path: Path, expected_sha256: Optional[str] = None) -> None:
         last_err: Optional[Exception] = None
+        label = out_path.name
         for attempt in range(3):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "silis-pdk-setup"})
                 with urllib.request.urlopen(req, timeout=300) as resp, open(out_path, "wb") as fh:
-                    shutil.copyfileobj(resp, fh)
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    done = 0
+                    last_step = -1
+                    last_t = 0.0
+                    while True:
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if sys.stderr.isatty():
+                            if now - last_t >= 0.12 or (total > 0 and done >= total):
+                                FetchHelpers._render_tui_progress(label, done, total, final=(total > 0 and done >= total))
+                                last_t = now
+                        else:
+                            step = int(done * 5 / total) if total > 0 else int(done / (10 * 1024 * 1024))
+                            if step > last_step:
+                                FetchHelpers._render_tui_progress(label, done, total, final=False)
+                                last_step = step
+                    if total <= 0 or sys.stderr.isatty():
+                        FetchHelpers._render_tui_progress(label, done, total, final=True)
                 last_err = None
                 break
             except Exception as exc:
@@ -484,9 +524,14 @@ class PDKSetupAgent:
         spec.loader.exec_module(mod)
         dest = self.pdks_dir / "_downloads" / pdk_id / (ver_name or "default")
         dest.mkdir(parents=True, exist_ok=True)
+        sys.stderr.write(f"[PDK] Pulling '{pdk_id}' (version={ver_name or 'default'})...\n")
+        sys.stderr.flush()
         helpers = FetchHelpers(pdk_id=pdk_id)
         mod.fetch(dest, ver_dict, helpers)
-        return self.install_from_path(pdk_id, str(dest), version_hash=ver_name or None, set_default=set_default)
+        res = self.install_from_path(pdk_id, str(dest), version_hash=ver_name or None, set_default=set_default)
+        sys.stderr.write(f"[PDK] Installed '{pdk_id}' -> {self.pdks_dir / pdk_id}\n")
+        sys.stderr.flush()
+        return res
 
     def install_from_path(self, pdk_id: str, src_path: str, version_hash: Optional[str] = None, set_default: bool = False) -> Dict[str, Any]:
         self.ensure_layout()
