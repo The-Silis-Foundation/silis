@@ -927,10 +927,18 @@ class SSAForge:
                             verilog_models.append(vf)
 
         corners = {}
-        for c_key, c_rel in (paths_cfg.get("corners", {}) or {}).items():
+        raw_corners = cfg.get("corners") or paths_cfg.get("corners") or {}
+        for c_key, c_val in raw_corners.items():
+            c_rel = c_val.get("lib", "") if isinstance(c_val, dict) else c_val
             c_abs = _resolve_path(c_rel)
             if c_abs and os.path.isfile(c_abs):
                 corners[c_key] = c_abs
+        if not liberty or not os.path.isfile(liberty):
+            def_corner = cfg.get("default_corner", "")
+            if def_corner and def_corner in corners:
+                liberty = corners[def_corner]
+            elif corners:
+                liberty = next(iter(corners.values()))
         if liberty and os.path.isfile(liberty) and "nominal" not in corners:
             corners["nominal"] = liberty
 
