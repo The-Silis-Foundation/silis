@@ -2701,15 +2701,30 @@ class Pipeline:
                 fp_blockages.append(blk)
         if state.get("site") and "site" not in fp_blk:
             fp_blk["site"] = state["site"]
+        die_dict = state.get("die") or {}
+        if die_dict and "die_area" not in fp_blk:
+            w = float(die_dict.get("w", 2400.0))
+            h = float(die_dict.get("h", 2400.0))
+            fp_blk["die_area"] = [0.0, 0.0, w, h]
+            if "core_margin" not in fp_blk:
+                fp_blk["core_margin"] = [
+                    float(die_dict.get("ml", 20.0)),
+                    float(die_dict.get("mr", 20.0)),
+                    float(die_dict.get("mb", 20.0)),
+                    float(die_dict.get("mt", 20.0)),
+                ]
         if state.get("macros") is not None and "macros" not in fp_blk:
             fp_blk["macros"] = list(state.get("macros") or [])
         if regions and "regions" not in fp_blk:
             fp_blk["regions"] = regions
         if fp_blockages and "blockages" not in fp_blk:
             fp_blk["blockages"] = fp_blockages
+        io_cfg = dict(state.get("io_config") or state.get("iopins") or {})
+        if "mode" not in io_cfg:
+            io_cfg["mode"] = "chip" if state.get("is_pad_mode", True) else "block"
         self._spec_fps = {
             "floorplan": fp_blk,
-            "iopins": dict(state.get("io_config") or state.get("iopins") or {"mode": "chip"}),
+            "iopins": io_cfg,
             "pdn": dict(state.get("pdn_config") or state.get("pdn") or {"enable_ring": True, "enable_trunks": True, "trunk_width": 3.2}),
             "tapcells": dict(state.get("tapcells") or {}),
         }

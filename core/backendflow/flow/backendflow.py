@@ -1972,41 +1972,7 @@ puts "SILIS_INIT_DONE"
                     except Exception:
                         pass
                 if os.path.isfile(run_fp_tcl):
-                    fp_def = os.path.join(results_dir, f"{base}_floorplan.def").replace("\\", "/")
-                    fp_odb = os.path.join(results_dir, "floorplan.odb").replace("\\", "/")
-                    fp_log = os.path.join(reports_dir, "floorplan.log").replace("\\", "/")
-                    tcl_abs = run_fp_tcl.replace("\\", "/")
-                    init_tcl = ""
-                    for _icand in ("run_init.tcl", "run_resume_init.tcl"):
-                        _ip = os.path.join(proj_root, _icand)
-                        if os.path.isfile(_ip):
-                            init_tcl = _ip.replace("\\", "/")
-                            break
-                    _auto_init_tcl = ""
-                    if init_tcl:
-                        _auto_init_tcl = (
-                            f'if {{[catch {{set _c [ord::get_db_chip]}}] || $_c eq "NULL" || $_c eq ""}} {{ '
-                            f'puts "SILIS: Auto-initializing design from {os.path.basename(init_tcl)}..."; '
-                            f'source "{init_tcl}"; '
-                            f'}}; '
-                        )
-                    cmd = (
-                        f'log_begin "{fp_log}"; '
-                        f'if {{[catch {{ '
-                        f'{_auto_init_tcl}'
-                        f'source "{tcl_abs}"; '
-                        f'write_def "{fp_def}"; '
-                        f'write_def "{def_abs_path}"; '
-                        f'write_db "{fp_odb}"; '
-                        f'}} _silis_fp_err]}} {{ '
-                        f'catch {{log_end}}; '
-                        f'puts stderr "\\[ERROR\\] Floorplan failed: $_silis_fp_err"; '
-                        f'error $_silis_fp_err; '
-                        f'}}; '
-                        f'catch {{log_end}}; '
-                        f'puts "SILIS_FLOORPLAN_DONE"'
-                    )
-                    self.send_command_internal(cmd)
+                    self._execute_floorplan_tcl(run_fp_tcl)
                     return
             self.floorplanner_dialog = InteractiveFloorplannerWidget(self.ide.project_config, self.pdk_mgr, self)
             if bypass_prompt or getattr(self.ide, 'headless', False):
@@ -2687,6 +2653,51 @@ foreach net [$blk getNets] {
             self._tcl_history.reset_cursor()
         self.send_command_internal(cmd)
         
+    def _execute_floorplan_tcl(self, run_fp_tcl: str):
+        """Source a floorplan Tcl script in OpenROAD with auto-init, logging, and DEF/ODB export."""
+        proj_root = self.ide.get_proj_root(self.ide.get_context()[0] or "design")
+        base = self.ide.get_context()[1] or "design"
+        results_dir = os.path.join(proj_root, "results")
+        reports_dir = os.path.join(proj_root, "reports")
+        os.makedirs(results_dir, exist_ok=True)
+        os.makedirs(reports_dir, exist_ok=True)
+        def_abs_path = os.path.join(results_dir, "temp.def").replace("\\", "/")
+        fp_def = os.path.join(results_dir, f"{base}_floorplan.def").replace("\\", "/")
+        fp_odb = os.path.join(results_dir, "floorplan.odb").replace("\\", "/")
+        fp_log = os.path.join(reports_dir, "floorplan.log").replace("\\", "/")
+        tcl_abs = run_fp_tcl.replace("\\", "/")
+        init_tcl = ""
+        for _icand in ("run_init.tcl", "run_resume_init.tcl"):
+            _ip = os.path.join(proj_root, _icand)
+            if os.path.isfile(_ip):
+                init_tcl = _ip.replace("\\", "/")
+                break
+        _auto_init_tcl = ""
+        if init_tcl:
+            _auto_init_tcl = (
+                f'if {{[catch {{set _c [ord::get_db_chip]}}] || $_c eq "NULL" || $_c eq ""}} {{ '
+                f'puts "SILIS: Auto-initializing design from {os.path.basename(init_tcl)}..."; '
+                f'source "{init_tcl}"; '
+                f'}}; '
+            )
+        cmd = (
+            f'log_begin "{fp_log}"; '
+            f'if {{[catch {{ '
+            f'{_auto_init_tcl}'
+            f'source "{tcl_abs}"; '
+            f'write_def "{fp_def}"; '
+            f'write_def "{def_abs_path}"; '
+            f'write_db "{fp_odb}"; '
+            f'}} _silis_fp_err]}} {{ '
+            f'catch {{log_end}}; '
+            f'puts stderr "\\[ERROR\\] Floorplan failed: $_silis_fp_err"; '
+            f'error $_silis_fp_err; '
+            f'}}; '
+            f'catch {{log_end}}; '
+            f'puts "SILIS_FLOORPLAN_DONE"'
+        )
+        self.send_command_internal(cmd)
+
     def send_command_internal(self, cmd):
         self._append_term_rich(f"openroad> {cmd}")
         # Preemptive Command Flight Recorder: record session commands
