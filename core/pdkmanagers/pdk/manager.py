@@ -774,8 +774,9 @@ class SSAForge:
         cfg_id = str(cfg.get("id") or family)
         variant_dir = "sky130B" if "sky130b" in req_lower else ("sky130A" if str(family).lower() in ("sky130a", "stdcell_lib") else cfg_id)
         cfg_root = paths_cfg.get("pdk_root", "")
+        silis_home = os.path.abspath(os.path.expanduser(os.environ.get("SILIS_HOME") or "~/.silis"))
         if "sky130b" in req_lower:
-            cand_b = os.path.expanduser("~/.silis/pdks/sky130B")
+            cand_b = os.path.join(silis_home, "pdks", "sky130B")
             if os.path.isdir(cand_b):
                 cfg_root = cand_b
         if cfg_root:
@@ -794,14 +795,14 @@ class SSAForge:
                     cfg_root = pdk_base
         elif not cfg_root or not os.path.isdir(cfg_root):
             for base_cand in [
-                os.path.expanduser(f"~/.silis/pdks/{variant_dir}"),
-                os.path.expanduser(f"~/.silis/pdks/{family}"),
+                os.path.join(silis_home, "pdks", variant_dir),
+                os.path.join(silis_home, "pdks", str(family)),
             ]:
                 if os.path.isdir(base_cand):
                     cfg_root = base_cand
                     break
             else:
-                cfg_root = os.path.expanduser("~/.silis/pdks")
+                cfg_root = os.path.join(silis_home, "pdks")
 
         def _resolve_path(rel_or_abs):
             if not rel_or_abs:
@@ -1105,13 +1106,14 @@ class PDKManager:
         if not os.path.exists(master_path):
             appdir = os.environ.get("APPDIR", "")
             appdir_master = os.path.join(appdir, "assets", "pdk", "pdk_master.json") if appdir else ""
-            user_master = os.path.expanduser("~/.silis/pdks/pdk_master.json")
+            _sh = os.path.abspath(os.path.expanduser(os.environ.get("SILIS_HOME") or "~/.silis"))
+            user_master = os.path.join(_sh, "pdks", "pdk_master.json")
             if appdir_master and os.path.exists(appdir_master):
                 master_path = appdir_master
                 base_dir = os.path.join(appdir, "assets", "pdk")
             elif os.path.exists(user_master):
                 master_path = user_master
-                base_dir = os.path.expanduser("~/.silis/pdks")
+                base_dir = os.path.join(_sh, "pdks")
             else:
                 return False
 
@@ -1350,7 +1352,8 @@ class PDKManager:
         pdk_roots_to_scan = []
         if os.environ.get("PDK_ROOT") and os.path.isdir(os.environ["PDK_ROOT"]):
             pdk_roots_to_scan.append(os.environ["PDK_ROOT"])
-        silis_pdks = os.path.expanduser("~/.silis/pdks")
+        _sh = os.path.abspath(os.path.expanduser(os.environ.get("SILIS_HOME") or "~/.silis"))
+        silis_pdks = os.path.join(_sh, "pdks")
         if os.path.isdir(silis_pdks) and silis_pdks not in pdk_roots_to_scan:
             pdk_roots_to_scan.append(silis_pdks)
         bundled_pdks = os.path.join(repo_root, "assets", "pdk")

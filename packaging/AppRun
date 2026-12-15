@@ -12,12 +12,13 @@ fi
 export APPDIR
 export REPO_ROOT="$APPDIR"
 
-# 1. PDK Root resolution (SSA-neutral: prefer populated user ~/.silis/pdks, fallback to AppDir assets/pdk)
+# 1. PDK Root resolution (SSA-neutral: prefer populated $SILIS_HOME/pdks or ~/.silis/pdks, fallback to AppDir assets/pdk)
+_SILIS_HOME_DIR="${SILIS_HOME:-$HOME/.silis}"
 if [ -z "${PDK_ROOT:-}" ]; then
     _SILIS_PDK_FOUND=""
     for _p in sky130A sky130B gf180mcuD asap7 freepdk45; do
-        if [ -d "$HOME/.silis/pdks/$_p" ] && [ -n "$(ls -A "$HOME/.silis/pdks/$_p" 2>/dev/null)" ]; then
-            export PDK_ROOT="$HOME/.silis/pdks"
+        if [ -d "$_SILIS_HOME_DIR/pdks/$_p" ] && [ -n "$(ls -A "$_SILIS_HOME_DIR/pdks/$_p" 2>/dev/null)" ]; then
+            export PDK_ROOT="$_SILIS_HOME_DIR/pdks"
             _SILIS_PDK_FOUND=1
             break
         fi
