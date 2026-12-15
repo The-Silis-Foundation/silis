@@ -19,6 +19,16 @@ from backendflow.floorplanner.power_domain_manager import (
 from pdkmanagers.pdk.manager import SSAForge
 
 
+def _halo_4(val, default=(10.0, 10.0, 10.0, 10.0)):
+    """Normalize missing, scalar, or 4-element macro halo into (l, r, b, t)."""
+    if isinstance(val, (list, tuple)) and len(val) >= 4:
+        return tuple(float(x) for x in val[:4])
+    if isinstance(val, (int, float)):
+        h = float(val)
+        return (h, h, h, h)
+    return default
+
+
 class InteractiveGraphicsView(QGraphicsView):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -5504,7 +5514,7 @@ class InteractiveFloorplannerWidget(QDialog):
                 m_item = MacroItem(m['name'], mw, mh, self.core_rect, self)
                 m_item.set_inst_name(m['inst_name'])
                 m_item.set_orientation(m['orientation'])
-                m_item.update_halo(*m['halo'])
+                m_item.update_halo(*_halo_4(m.get('halo')))
 
                 # Keep cleanly inside new core bounds
                 swapped = ["R90", "R270", "MX90", "MY90", "MXR90", "MYR90"]
@@ -5605,7 +5615,7 @@ class InteractiveFloorplannerWidget(QDialog):
                         m_item = MacroItem(pm['name'], pm['w'], pm['h'], self.core_rect, self)
                         m_item.set_inst_name(pm['inst_name'])
                         m_item.set_orientation(pm['orientation'])
-                        m_item.update_halo(*pm['halo'])
+                        m_item.update_halo(*_halo_4(pm.get('halo')))
                         m_item.setPos(pm['x'], pm['y'])
                         self.scene.addItem(m_item)
                         existing_insts_in_scene.add(pm['inst_name'])
@@ -5664,7 +5674,7 @@ class InteractiveFloorplannerWidget(QDialog):
                     m_item = MacroItem(pm['name'], pm['w'], pm['h'], self.core_rect, self)
                     m_item.set_inst_name(pm['inst_name'])
                     m_item.set_orientation(pm['orientation'])
-                    m_item.update_halo(*pm['halo'])
+                    m_item.update_halo(*_halo_4(pm.get('halo')))
                     m_item.setPos(pm['x'], pm['y'])
                     self.scene.addItem(m_item)
                     existing_insts_in_scene.add(pm['inst_name'])
@@ -6235,7 +6245,7 @@ class InteractiveFloorplannerWidget(QDialog):
                 m_item = MacroItem(m['master_name'], m['w'], m['h'], self.core_rect, self)
                 m_item.set_inst_name(m['inst_name'])
                 m_item.set_orientation(m['orient'])
-                m_item.update_halo(*m['halo'])
+                m_item.update_halo(*_halo_4(m.get('halo')))
                 m_item.setPos(cx, cy)
                 self.scene.addItem(m_item)
                 cx += m['w'] + 30.0
@@ -6372,13 +6382,13 @@ class InteractiveFloorplannerWidget(QDialog):
                         break
                 if target_item:
                     target_item.set_orientation(pm['orientation'])
-                    target_item.update_halo(*pm['halo'])
+                    target_item.update_halo(*_halo_4(pm.get('halo')))
                     target_item.setPos(pm['x'], pm['y'])
                 else:
                     m_item = MacroItem(pm['name'], pm['w'], pm['h'], self.core_rect, self)
                     m_item.set_inst_name(pm['inst_name'])
                     m_item.set_orientation(pm['orientation'])
-                    m_item.update_halo(*pm['halo'])
+                    m_item.update_halo(*_halo_4(pm.get('halo')))
                     m_item.setPos(pm['x'], pm['y'])
                     self.scene.addItem(m_item)
                     # Mark placed in list
@@ -7137,7 +7147,7 @@ class InteractiveFloorplannerWidget(QDialog):
                 for m in unlocked_macros:
                     if m.inst_name == pm['inst_name']:
                         m.set_orientation(pm['orientation'])
-                        m.update_halo(*pm['halo'])
+                        m.update_halo(*_halo_4(pm.get('halo')))
                         m.setPos(pm['x'], pm['y'])
                         break
 
