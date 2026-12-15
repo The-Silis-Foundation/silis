@@ -4967,7 +4967,12 @@ puts "SILIS_FILL_DONE"
         if os.path.isdir(uvm_dir):
             v_inc_args.extend([f"-I{uvm_dir}", f"-I{os.path.join(uvm_dir, 'macros')}"])
 
-        trace_flag = "--trace-fst" if trace_format.lower() == "fst" else "--trace"
+        _has_lz4 = any(
+            os.path.isfile(os.path.join(d, "lz4.h"))
+            for d in ["/usr/include", "/usr/local/include"] + os.environ.get("CPLUS_INCLUDE_PATH", "").split(os.pathsep)
+            if d
+        )
+        trace_flag = "--trace-fst" if (trace_format.lower() == "fst" and _has_lz4) else "--trace"
         cov_flags = ["--coverage"] if coverage else []
 
         cmd = [
