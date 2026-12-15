@@ -241,6 +241,12 @@ StartupWMClass=silis
                     pass
             if os.environ.get("APPIMAGE"):
                 os.symlink(os.environ["APPIMAGE"], cli_symlink)
+            elif appdir and os.path.isfile(os.path.join(appdir, "AppRun")):
+                launcher_script = f"#!/bin/bash\nexec \"{os.path.join(appdir, 'AppRun')}\" \"$@\"\n"
+                with open(cli_symlink, "w") as f:
+                    f.write(launcher_script)
+                st = os.stat(cli_symlink)
+                os.chmod(cli_symlink, st.st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
             else:
                 launcher_script = f"#!/bin/bash\nexec python3 \"{os.path.join(repo_root, 'silis.py')}\" \"$@\"\n"
                 with open(cli_symlink, "w") as f:
