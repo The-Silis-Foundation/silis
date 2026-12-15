@@ -2,7 +2,7 @@ import os
 import json
 import shutil
 
-SILIS_HOME = os.path.expanduser("~/.silis")
+SILIS_HOME = os.path.abspath(os.path.expanduser(os.environ.get("SILIS_HOME") or "~/.silis"))
 SILIS_CONFIG_DIR = os.path.join(SILIS_HOME, "config")
 SILIS_PDK_DIR = os.path.join(SILIS_HOME, "pdks")
 SILIS_MACRO_DIR = os.path.join(SILIS_HOME, "macrocache")

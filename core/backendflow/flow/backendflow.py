@@ -2272,12 +2272,11 @@ foreach net [$blk getNets] {
             pdk_root=pdk_root,
         )
         if magicrc and os.path.isfile(magicrc):
-            if not magic_env.get("PDK_ROOT"):
-                if pdk_root and os.path.isdir(pdk_root):
-                    magic_env["PDK_ROOT"] = os.path.dirname(os.path.abspath(pdk_root))
-                else:
-                    # .../PDK_ROOT/<pdk>/libs.tech/magic/<pdk>.magicrc
-                    magic_env["PDK_ROOT"] = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(magicrc)))))
+            if pdk_root and os.path.isdir(pdk_root):
+                magic_env["PDK_ROOT"] = os.path.dirname(os.path.abspath(pdk_root))
+            elif not magic_env.get("PDK_ROOT"):
+                # .../PDK_ROOT/<pdk>/libs.tech/magic/<pdk>.magicrc
+                magic_env["PDK_ROOT"] = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(magicrc)))))
             return [magic_bin, "-noconsole", "-dnull", "-rcfile", magicrc, script_path]
         return [magic_bin, "-noconsole", "-dnull", "-T", pdk_tech, script_path]
 
