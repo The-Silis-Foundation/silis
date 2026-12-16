@@ -1920,9 +1920,10 @@ puts "SILIS_INIT_DONE"
                 
             try:
                 with open(tcl_path, 'w') as f: f.write(tcl_content)
-                self.pending_init = f"source {tcl_path}"
-                self.term_log.append("[SYS] Rebooting OpenROAD...")
-                self.reset_backend() 
+                if not getattr(self, "_generate_init_only", False):
+                    self.pending_init = f"source {tcl_path}"
+                    self.term_log.append("[SYS] Rebooting OpenROAD...")
+                    self.reset_backend()
             except Exception as e: self.term_log.append(f"[ERR] File Error: {e}")
             return
 
@@ -2667,11 +2668,20 @@ foreach net [$blk getNets] {
         fp_log = os.path.join(reports_dir, "floorplan.log").replace("\\", "/")
         tcl_abs = run_fp_tcl.replace("\\", "/")
         init_tcl = ""
-        for _icand in ("run_init.tcl", "run_resume_init.tcl"):
+        for _icand in ("init_pdk.tcl", "run_init.tcl", "run_resume_init.tcl"):
             _ip = os.path.join(proj_root, _icand)
             if os.path.isfile(_ip):
                 init_tcl = _ip.replace("\\", "/")
                 break
+        if not init_tcl:
+            try:
+                self._generate_init_only = True
+                self.run_flow_step("Init", bypass_prompt=True)
+            finally:
+                self._generate_init_only = False
+            _ip = os.path.join(proj_root, "init_pdk.tcl")
+            if os.path.isfile(_ip):
+                init_tcl = _ip.replace("\\", "/")
         _auto_init_tcl = ""
         if init_tcl:
             _auto_init_tcl = (

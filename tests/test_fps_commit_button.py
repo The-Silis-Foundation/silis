@@ -87,6 +87,42 @@ class TestFPSCommitButton(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(tmp, ".silis_fp_session.json")))
             self.assertEqual(accepted, [True])
 
+    def test_execute_floorplan_tcl_generates_init_pdk_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "results"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "reports"), exist_ok=True)
+            fp_tcl = os.path.join(tmp, "run_floorplan.tcl")
+            with open(fp_tcl, "w", encoding="utf-8") as f:
+                f.write("# fp\n")
+
+            class DummyIde:
+                def get_context(self):
+                    return ("proj", "top")
+
+                def get_proj_root(self, _name):
+                    return tmp
+
+            class DummyBackend:
+                def __init__(self):
+                    self.ide = DummyIde()
+                    self.cmds = []
+                    self.init_called = []
+
+                def run_flow_step(self, step_name, bypass_prompt=False):
+                    self.init_called.append((step_name, bypass_prompt, getattr(self, "_generate_init_only", False)))
+                    with open(os.path.join(tmp, "init_pdk.tcl"), "w", encoding="utf-8") as f:
+                        f.write("# generated init_pdk\n")
+
+                def send_command_internal(self, cmd):
+                    self.cmds.append(cmd)
+
+            bw = DummyBackend()
+            BackendWidget._execute_floorplan_tcl(bw, fp_tcl)
+            self.assertEqual(bw.init_called, [("Init", True, True)])
+            self.assertEqual(len(bw.cmds), 1)
+            self.assertIn("init_pdk.tcl", bw.cmds[0])
+            self.assertIn("ord::get_db_chip", bw.cmds[0])
+
 
 if __name__ == "__main__":
     unittest.main()
