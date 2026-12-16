@@ -374,6 +374,101 @@ class _HeadlessMonacoCore:
         pass
 
 
+class _PyQtMonacoCore:
+    """Pure-PyQt6 QWebEngineView controller (avoids C++ Qt6.4/6.10 ABI mismatch in editor_engine)."""
+
+    def __init__(self, parent=None):
+        import base64
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtWebEngineWidgets import QWebEngineView
+
+        self._base64 = base64
+        self._QUrl = QUrl
+        self.web_view = QWebEngineView(parent)
+        self._is_loaded = False
+        self._pending_theme = ""
+        self._pending_lang = ""
+        self._pending_text = None
+        self._pending_js = []
+        self.web_view.loadFinished.connect(self._on_load_finished)
+
+    def _alive(self):
+        try:
+            from PyQt6 import sip
+            return not sip.isdeleted(self.web_view) and self.web_view.page() is not None
+        except Exception:
+            return False
+
+    def _on_load_finished(self, ok):
+        if not ok or not self._alive():
+            return
+        self._is_loaded = True
+        if self._pending_theme:
+            self.set_theme(self._pending_theme)
+            self._pending_theme = ""
+        if self._pending_lang:
+            self.set_language(self._pending_lang)
+            self._pending_lang = ""
+        if self._pending_text is not None:
+            self.set_text(self._pending_text)
+            self._pending_text = None
+        if self._pending_js:
+            pending = list(self._pending_js)
+            self._pending_js.clear()
+            for js in pending:
+                self.run_js(js)
+
+    def load_html(self, html, base_url=""):
+        if not self._alive():
+            return
+        self._is_loaded = False
+        self.web_view.page().setHtml(html, self._QUrl(base_url))
+
+    def set_text(self, text):
+        text = "" if text is None else str(text)
+        if self._is_loaded and self._alive():
+            b64 = self._base64.b64encode(text.encode("utf-8")).decode("ascii")
+            self.web_view.page().runJavaScript(f"setText('{b64}');")
+        else:
+            self._pending_text = text
+
+    def get_text(self):
+        if not self._is_loaded or not self._alive():
+            return self._pending_text or ""
+        from PyQt6.QtCore import QEventLoop
+        result = [""]
+        done = [False]
+
+        def _cb(val):
+            result[0] = "" if val is None else str(val)
+            done[0] = True
+
+        self.web_view.page().runJavaScript("getText();", _cb)
+        while not done[0] and self._alive():
+            QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        return result[0]
+
+    def set_language(self, lang):
+        if self._is_loaded and self._alive():
+            self.web_view.page().runJavaScript(f"setLanguage('{lang}');")
+        else:
+            self._pending_lang = lang
+
+    def set_theme(self, theme):
+        if self._is_loaded and self._alive():
+            self.web_view.page().runJavaScript(f"setTheme('{theme}');")
+        else:
+            self._pending_theme = theme
+
+    def run_js(self, script):
+        if not script:
+            return
+        if self._is_loaded and self._alive():
+            self.web_view.page().runJavaScript(script)
+        elif self._alive():
+            self._pending_js.append(script)
+
+
 class MonacoEditorWrapper(QWidget):
     def __init__(self, parent=None, ext='.v', font_family='Consolas', font_size=11, theme_name='Catppuccin Mocha'):
         super().__init__(parent)
@@ -395,13 +490,10 @@ class MonacoEditorWrapper(QWidget):
             self._layout.addWidget(self.web_view)
             return
 
-        import editor_engine, json
-        from PyQt6.sip import wrapinstance
-        self.core = editor_engine.MonacoViewerCore()
-        ptr = self.core.get_ptr()
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
+        import json
         from PyQt6.QtWebEngineCore import QWebEngineSettings
-        self.web_view = wrapinstance(ptr, QWebEngineView)
+        self.core = _PyQtMonacoCore(self)
+        self.web_view = self.core.web_view
         _ws = self.web_view.settings()
         _ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, True)
         _ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanPaste, True)
@@ -595,13 +687,8 @@ class MonacoMarkdownPreviewTab(QWidget):
         self.web_view = None
 
         try:
-            import editor_engine
-            from PyQt6.sip import wrapinstance
-            from PyQt6.QtWebEngineWidgets import QWebEngineView
-
-            self.core = editor_engine.MonacoViewerCore()
-            ptr = self.core.get_ptr()
-            self.web_view = wrapinstance(ptr, QWebEngineView)
+            self.core = _PyQtMonacoCore(self)
+            self.web_view = self.core.web_view
             self.layout.addWidget(self.web_view)
 
             if hasattr(self.web_view, "titleChanged"):
