@@ -2727,6 +2727,7 @@ class Pipeline:
             "iopins": io_cfg,
             "pdn": dict(state.get("pdn_config") or state.get("pdn") or {"enable_ring": True, "enable_trunks": True, "trunk_width": 3.2}),
             "tapcells": dict(state.get("tapcells") or {}),
+            "pin_count": len(state.get("pins") or {}),
         }
         if state.get("power_domains") is not None or state.get("power_switches") is not None:
             self._spec_power = {
@@ -2736,6 +2737,109 @@ class Pipeline:
                 "domain_pdn": dict(state.get("domain_pdn") or {}),
             }
         return self
+
+    def _count_top_ports(self) -> int:
+        """Return top-module signal port count from FPS spec or synthesized netlist/RTL."""
+        spec_cnt = int((getattr(self, "_spec_fps", {}) or {}).get("pin_count") or 0)
+        if spec_cnt > 0:
+            return spec_cnt
+        top = getattr(self.project, "top_module", "") or ""
+        if not top:
+            return 0
+        cands = [
+            os.path.join(self.project.netlist_dir, f"{top}_netlist.v"),
+            os.path.join(self.project.results_dir, "synth.v"),
+        ] + list(getattr(self.project, "rtl_files", []) or [])
+        for cand in cands:
+            if not cand or not os.path.isfile(cand):
+                continue
+            try:
+                with open(cand, "r", errors="ignore") as f:
+                    content = f.read()
+                m_top = re.search(rf"module\s+{re.escape(top)}\b(?:\s*#\s*\(.*?\))?\s*\((.*?)\);(.*?)(?:endmodule)", content, re.DOTALL)
+                if not m_top:
+                    continue
+                text_block = m_top.group(1) + "\n" + m_top.group(2)
+                seen = set()
+                for pm in re.finditer(r"(?:^|[;,(\s])\s*(input|output|inout)\s+(?:wire\s+|reg\s+)?(?:signed\s+)?(?:\[(\d+):(\d+)\]\s+)?([^;,)]+)", text_block, re.MULTILINE):
+                    msb, lsb = pm.group(2), pm.group(3)
+                    for pn in [n.strip() for n in pm.group(4).split(",") if n.strip()]:
+                        pn = re.sub(r"//.*$", "", pn).strip()
+                        if not pn:
+                            continue
+                        if msb is not None and lsb is not None:
+                            h, l = int(msb), int(lsb)
+                            for idx in range(min(h, l), max(h, l) + 1):
+                                seen.add(f"{pn}[{idx}]")
+                        else:
+                            seen.add(pn)
+                if seen:
+                    return len(seen)
+            except Exception:
+                pass
+        return 0
+
+    def _ensure_padring_die_size(
+        self,
+        die_w: float,
+        die_h: float,
+        io_spec: Dict[str, Any],
+        resolved_power: Dict[str, Any],
+    ) -> Tuple[float, float]:
+        """Auto-expand chip die_w/die_h when perimeter pad capacity is smaller than required IO + UPF pads."""
+        n_ports = self._count_top_ports()
+        if n_ports <= 0:
+            return die_w, die_h
+        pdk_name = getattr(self.project, "pdk", SSAForge.DEFAULT_PDK) or SSAForge.DEFAULT_PDK
+        pad_cfg = SSAForge.get_padring_config(pdk_name)
+        _corner_off = float(pad_cfg["corner_offset"])
+        _pad_w = float(pad_cfg["pad_width"])
+        _pad_pitch = float(pad_cfg["pad_pitch"])
+        _dual_thresh = float(pad_cfg["edge_dual_pwr_threshold"])
+        _sig_end_pad = _pad_w - 2.0 if _pad_w > 2.0 else _pad_w
+        supply_pairs = (io_spec or {}).get("supply_pairs_per_edge")
+        upf_aware = bool((io_spec or {}).get("upf_aware", True))
+        import math
+
+        def _cap_for_size(w: float, h: float) -> int:
+            starts: Dict[str, float] = {}
+            ends: Dict[str, float] = {}
+            for row_name, elen in (("IO_NORTH", w), ("IO_SOUTH", w), ("IO_WEST", h), ("IO_EAST", h)):
+                cur = _corner_off
+                sp_mode = 0 if supply_pairs == 0 else (1 if supply_pairs == 1 else (2 if supply_pairs == 2 else (2 if elen >= _dual_thresh else 1)))
+                if sp_mode == 2:
+                    cur += 3 * _pad_w + _pad_pitch
+                elif sp_mode == 1:
+                    cur += _pad_w + _pad_pitch
+                starts[row_name] = cur
+                ends[row_name] = elen - _corner_off - _sig_end_pad
+            if upf_aware:
+                for pd_info in (resolved_power or {}).get("active_pds", []) or []:
+                    if pd_info.get("enable_physical_switch", False) or pd_info.get("name") == "PD_TOP":
+                        continue
+                    d_area = pd_info.get("box")
+                    cx, cy = w / 2.0, h / 2.0
+                    if d_area and len(d_area) == 4:
+                        cx = (float(d_area[0]) + float(d_area[2])) / 2.0
+                        cy = (float(d_area[1]) + float(d_area[3])) / 2.0
+                    closest = min({"bottom": cy, "top": h - cy, "left": cx, "right": w - cx}, key=lambda k: {"bottom": cy, "top": h - cy, "left": cx, "right": w - cx}[k])
+                    rn = {"bottom": "IO_SOUTH", "top": "IO_NORTH", "left": "IO_WEST", "right": "IO_EAST"}[closest]
+                    starts[rn] += _pad_w + _pad_pitch
+            tot = 0
+            for rn in ("IO_SOUTH", "IO_EAST", "IO_NORTH", "IO_WEST"):
+                sp = ends[rn] - starts[rn]
+                tot += int(math.floor(sp / _pad_pitch)) + 1 if sp >= 0 else 0
+            return tot
+
+        cur_w, cur_h = float(die_w), float(die_h)
+        for _ in range(40):
+            if _cap_for_size(cur_w, cur_h) >= n_ports:
+                break
+            cur_w = round(cur_w + _pad_pitch, 1)
+            cur_h = round(cur_h + _pad_pitch, 1)
+        if cur_w != die_w or cur_h != die_h:
+            print(f"[FPS AUTO-FIT] Expanded die {die_w:.1f}x{die_h:.1f} -> {cur_w:.1f}x{cur_h:.1f} um to fit {n_ports} IO pads.")
+        return cur_w, cur_h
 
     def render_fps_tcl(self, explicit_pin_coords: Optional[Dict[str, Tuple[float, float]]] = None) -> str:
         """
@@ -2804,6 +2908,9 @@ class Pipeline:
             die_area = [float(x) for x in die_area.replace('"', '').replace(',', ' ').split()]
         die_w = die_area[2] - die_area[0]
         die_h = die_area[3] - die_area[1]
+        if (io_spec or {}).get("mode", "chip") == "chip":
+            die_w, die_h = self._ensure_padring_die_size(die_w, die_h, io_spec, resolved)
+            die_area = [die_area[0], die_area[1], die_area[0] + die_w, die_area[1] + die_h]
 
         core_margin = fp_spec.get("core_margin", 20.0)
         if isinstance(core_margin, (int, float)):

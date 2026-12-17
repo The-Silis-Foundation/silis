@@ -1415,6 +1415,18 @@ class DieCoreSetupDialog(QDialog):
         new_die_w = round(side + ml + mr + 10.0, 1)
         new_die_h = round(side + mt + mb + 10.0, 1)
 
+        is_pad = getattr(self.fp, "pad_ring_enabled", False) or (hasattr(self.fp, "rb_chip") and self.fp.rb_chip.isChecked())
+        if is_pad and hasattr(self.fp, "compute_minimum_die_for_pads"):
+            num_pads = len(getattr(self.fp, "pins_data", {}) or {})
+            extra_pwr = 8 + 2 * sum(
+                1 for pd in getattr(getattr(self.fp, "pdm", None), "domains", [])
+                if not getattr(pd, "is_top", False) and getattr(pd, "name", "") != "PD_TOP" and not getattr(pd, "enable_physical_switch", False)
+            )
+            opt = self.fp.compute_minimum_die_for_pads(num_pads + extra_pwr, side, side)
+            if opt:
+                new_die_w = max(new_die_w, float(opt["die_w"]))
+                new_die_h = max(new_die_h, float(opt["die_h"]))
+
         self.sp_die_w.setValue(new_die_w)
         self.sp_die_h.setValue(new_die_h)
         self.update_util_preview()
@@ -1431,6 +1443,19 @@ class DieCoreSetupDialog(QDialog):
         if cw <= 0 or ch <= 0:
             QMessageBox.critical(self, "Invalid Dimensions", "Margins exceed Die dimensions! Core area would be negative.")
             return
+        is_pad = getattr(self.fp, "pad_ring_enabled", False) or (hasattr(self.fp, "rb_chip") and self.fp.rb_chip.isChecked())
+        if is_pad and hasattr(self.fp, "compute_minimum_die_for_pads"):
+            num_pads = len(getattr(self.fp, "pins_data", {}) or {})
+            extra_pwr = 8 + 2 * sum(
+                1 for pd in getattr(getattr(self.fp, "pdm", None), "domains", [])
+                if not getattr(pd, "is_top", False) and getattr(pd, "name", "") != "PD_TOP" and not getattr(pd, "enable_physical_switch", False)
+            )
+            opt = self.fp.compute_minimum_die_for_pads(num_pads + extra_pwr, cw, ch)
+            if opt and (w < opt["die_w"] or h < opt["die_h"]):
+                w = max(w, float(opt["die_w"]))
+                h = max(h, float(opt["die_h"]))
+                self.sp_die_w.setValue(w)
+                self.sp_die_h.setValue(h)
 
         self.fp._user_custom_dimensions = True
         self.fp.sp_die_w.setValue(w)

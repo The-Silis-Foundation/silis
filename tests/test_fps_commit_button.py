@@ -40,6 +40,20 @@ class TestFPSCommitButton(unittest.TestCase):
             if "_silis_find_via_for_layers" in chip_tcl:
                 self.assertIn("proc _silis_find_via_for_layers", chip_tcl)
 
+            # Undersized die (1086x1086) with 21+ IO pins in chip mode must auto-expand
+            pins_21 = {f"p{i}": {"direction": "input"} for i in range(21)}
+            small_chip_state = {
+                "is_pad_mode": True,
+                "die": {"w": 1086.0, "h": 1086.0, "ml": 250.0, "mr": 250.0, "mb": 250.0, "mt": 250.0},
+                "pins": pins_21,
+                "macros": [],
+                "blockages": [],
+                "regions": [],
+                "power_domains": [{"name": "PD_ALU", "voltage": 1.6, "is_top": False}],
+            }
+            expanded_tcl = Pipeline(proj).load_fps_session(small_chip_state).render_fps_tcl()
+            self.assertNotIn('initialize_floorplan -die_area "0 0 1086.0 1086.0"', expanded_tcl)
+
     def test_commit_floorplan_button_click_executes_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "results"), exist_ok=True)
