@@ -151,7 +151,12 @@ foreach g [$block getGroups] {
 puts "\[SILIS\] Destroyed $destroyed_count empty group(s)."
 
 # --- Step 6: Set wire RC for timing-driven placement ---
-catch { set_wire_rc -layer M2 }
+foreach _rc_lyr {M2 met2 Metal2} {
+    if {[[::ord::get_db_tech] findLayer $_rc_lyr] ne "NULL"} {
+        catch { set_wire_rc -layer $_rc_lyr }
+        break
+    }
+}
 
 # --- Step 7: Global placement ---
 # -density 0.50              : Conservative target density for macro-dense regions.

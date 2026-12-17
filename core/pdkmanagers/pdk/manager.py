@@ -976,8 +976,8 @@ class SSAForge:
     def get_cts_cmd(pdk_name, lib_path=None):
         root = SSAForge.get(pdk_name, "cts_root", lib_path)
         leaf = SSAForge.get(pdk_name, "cts_leaf", lib_path)
-        if not root: return "clock_tree_synthesis; detailed_placement"
-        return f"clock_tree_synthesis -root_buf {root} -buf_list {leaf}; detailed_placement"
+        if not root: return "clock_tree_synthesis; if {[catch {detailed_placement}]} { catch {detailed_placement -max_displacement {500 100}} }"
+        return f"clock_tree_synthesis -root_buf {root} -buf_list {leaf}; if {{[catch {{detailed_placement}}]}} {{ catch {{detailed_placement -max_displacement {{500 100}}}} }}"
 
 
 
