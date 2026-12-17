@@ -307,6 +307,36 @@ proc place_macro {args} {
         "MY90"  { set orient "MYR90" }
     }
 
+    # Resolve hierarchical instance name (e.g. u_sram -> u_sram_1k/u_sram) if leaf name passed
+    set _blk [::ord::get_db_block]
+    if {$_blk ne "NULL" && $_blk ne ""} {
+        set _found [$_blk findInst $inst]
+        if {$_found eq "NULL" || $_found eq ""} {
+            set _cand ""
+            foreach _io [$_blk getInsts] {
+                set _in [$_io getName]
+                set _mn [[$_io getMaster] getName]
+                if {[string match "*/$inst" $_in] && ($cell eq "" || $_mn eq $cell)} {
+                    set _cand $_in
+                    break
+                }
+            }
+            if {$_cand eq "" && $cell ne ""} {
+                foreach _io [$_blk getInsts] {
+                    set _mn [[$_io getMaster] getName]
+                    if {$_mn eq $cell && [$_io getPlacementStatus] eq "NONE"} {
+                        set _cand [$_io getName]
+                        break
+                    }
+                }
+            }
+            if {$_cand ne ""} {
+                puts "\[SILIS\] Resolved hierarchical macro '$inst' -> '$_cand'"
+                set inst $_cand
+            }
+        }
+    }
+
     # Execute firm placement in OpenROAD using -location so (ox, oy) is the exact lower-left of the box
     set place_err ""
     if {$cell ne ""} {
