@@ -34,6 +34,12 @@ class TestFPSCommitButton(unittest.TestCase):
             self.assertIn("0 0 600.0 500.0", tcl)
             self.assertIn("15.0 15.0 585.0 485.0", tcl)
 
+            # Chip/pad-ring mode must define _silis_find_via_for_layers before calling it
+            chip_state = dict(state, is_pad_mode=True)
+            chip_tcl = Pipeline(proj).load_fps_session(chip_state).render_fps_tcl()
+            if "_silis_find_via_for_layers" in chip_tcl:
+                self.assertIn("proc _silis_find_via_for_layers", chip_tcl)
+
     def test_commit_floorplan_button_click_executes_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "results"), exist_ok=True)
